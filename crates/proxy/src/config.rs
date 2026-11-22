@@ -108,7 +108,7 @@ pub struct UpstreamDefaults {
     /// Extra connection attempts (on another backend) when connecting fails.
     pub connect_retries: u8,
     pub health_check_interval_secs: u64,
-    /// Send the client's JA3 / JA4 / HTTP/2 fingerprints to the backend as request headers.
+    /// Send the client's bot score and JA3 / JA4 / HTTP/2 fingerprints to the backend as request headers.
     pub forward_fingerprints: bool,
 }
 

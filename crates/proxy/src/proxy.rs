@@ -1,3 +1,4 @@
+use crate::bot::{self, Verdict};
 use crate::config::{Limits, UpstreamDefaults};
 use crate::fingerprint::ClientInfo;
 use crate::hostmap::HostMap;
@@ -32,6 +33,7 @@ pub struct WafProxy {
 #[derive(Default)]
 pub struct Ctx {
     site: Option<Arc<Site>>,
+    bot: Option<Verdict>,
     connect_tries: u8,
     body_bytes: u64,
 }
@@ -68,6 +70,9 @@ impl ProxyHttp for WafProxy {
         session.set_keepalive(Some(limits.keepalive_timeout_secs));
 
         let req = session.req_header();
+        let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
+        ctx.bot = Some(bot::classify(user_agent, client_info(session)));
+
         let host = request_host(req);
         let Some(site) = host
             .and_then(|h| self.sites.get(h))
@@ -170,7 +175,7 @@ impl ProxyHttp for WafProxy {
         &self,
         session: &mut Session,
         upstream_request: &mut RequestHeader,
-        _ctx: &mut Ctx,
+        ctx: &mut Ctx,
     ) -> Result<()> {
         // We are the edge: client-supplied forwarding headers are untrusted and get overwritten.
         if let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()) {
@@ -181,9 +186,14 @@ impl ProxyHttp for WafProxy {
         let proto = if is_tls(session) { "https" } else { "http" };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
 
-        // Never let a client claim its own fingerprint
-        let info = client_info(session).filter(|_| self.upstream.forward_fingerprints);
+        // Never let a client claim its own fingerprint or score
+        let forward = self.upstream.forward_fingerprints;
+        let info = client_info(session).filter(|_| forward);
+        let bot = ctx.bot.filter(|_| forward);
+        let score = bot.map(|b| b.score.to_string());
         let fingerprints = [
+            ("X-Bot-Score", score.as_deref()),
+            ("X-Bot-Class", bot.map(|b| b.class)),
             ("X-JA3", info.map(|i| i.ja3.as_str())),
             ("X-JA4", info.map(|i| i.ja4.as_str())),
             ("X-H2-Fingerprint", info.and_then(|i| i.h2.get()).map(String::as_str)),
@@ -197,7 +207,7 @@ impl ProxyHttp for WafProxy {
         Ok(())
     }
 
-    async fn logging(&self, session: &mut Session, e: Option<&Error>, _ctx: &mut Ctx) {
+    async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
         if !self.access_log {
             return;
         }
@@ -209,10 +219,12 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
+            ctx.bot.map_or(0, |b| b.score),
+            ctx.bot.map_or("-", |b| b.class),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),
             info.and_then(|i| i.h2.get()).map_or("-", |s| s),

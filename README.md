@@ -27,9 +27,15 @@ Computed per connection and sent to the backend as request headers
 
 | Header | What |
 |---|---|
+| `X-Bot-Score` | 1 = automated, 99 = human (Cloudflare's scale) |
+| `X-Bot-Class` | Why: `browser`, `declared-bot`, `spoofed-browser`, `tls-mismatch`, `library`, `no-user-agent`, `unverified`, `unknown` |
 | `X-JA4` | TLS ClientHello fingerprint, stable across extension shuffling |
 | `X-JA3` | Legacy TLS fingerprint (MD5), kept for existing threat feeds |
 | `X-H2-Fingerprint` | Akamai-style HTTP/2 fingerprint: `SETTINGS\|WINDOW_UPDATE\|PRIORITY\|pseudo-header order` |
+
+The score checks the `User-Agent` against the TLS and HTTP/2 layers: a client
+that says "Chrome" must also handshake and speak HTTP/2 like Chrome. Nothing is
+blocked yet; the verdict is only forwarded and logged.
 
 ## Branches
 
