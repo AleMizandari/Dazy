@@ -64,6 +64,22 @@ impl IpInfo {
         std::str::from_utf8(&self.country).ok().filter(|c| c.bytes().all(|b| b.is_ascii_uppercase()))
     }
 
+    pub fn as_facts(&self) -> waf_rules::IpFacts<'_> {
+        waf_rules::IpFacts {
+            country: self.country().unwrap_or(""),
+            asn: self.asn,
+            threat_score: self.threat,
+            is_tor: self.has(flag::TOR),
+            is_proxy: self.has(flag::PROXY | flag::RESIDENTIAL_PROXY),
+            is_vpn: self.has(flag::VPN),
+            is_relay: self.has(flag::RELAY),
+            is_datacenter: self.has(flag::DATACENTER),
+            is_attacker: self.has(flag::ATTACKER),
+            is_bot: self.has(flag::BOT),
+            is_verified_bot: self.has(flag::GOOD_BOT),
+        }
+    }
+
     /// Redis value: `flags:threat:country:asn`, e.g. `221:95:DE:60729`.
     fn encode(&self) -> String {
         format!("{:x}:{}:{}:{}", self.flags, self.threat, self.country().unwrap_or("-"), self.asn)

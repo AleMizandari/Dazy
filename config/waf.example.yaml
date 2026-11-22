@@ -29,10 +29,16 @@ upstream:
   idle_timeout_secs: 60
   connect_retries: 1
   health_check_interval_secs: 2
-  forward_fingerprints: true       # X-Bot-*, X-IP-*, X-JA3, X-JA4, X-H2-Fingerprint
+  forward_fingerprints: true       # X-Bot-*, X-IP-*, X-WAF-Rules, X-JA3, X-JA4, X-H2-Fingerprint
 
 # Dropped at accept(), before TLS.
 blocked_ips: []
+
+# Rule engine. Copy config/rules.example.yaml to config/rules.yaml.
+# Edits to the file are picked up while running.
+rules:
+  path: config/rules.yaml
+  reload_secs: 2                      # 0 = load once at startup
 
 # IP reputation (ipgeolocation.io). Needs IPGEO_API_KEY in the environment.
 # Remove this section to turn it off.

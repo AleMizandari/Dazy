@@ -1,0 +1,309 @@
+//! Rule engine: Cloudflare-style expressions matched against facts about a request.
+//!
+//! ```text
+//! http.host eq "example.com" and bot.score lt 30 and not ip.src in {10.0.0.0/8}
+//! ```
+//!
+//! The engine only answers "which rules match?". What a match does is up to the
+//! caller: each rule carries an action name and free-form parameters for that.
+
+mod device;
+mod fields;
+mod functions;
+
+pub use fields::{field_names, Facts, IpFacts};
+
+use fields::{FieldDef, FIELDS, SCHEME};
+use serde::Deserialize;
+use std::collections::HashSet;
+use wirefilter::{ExecutionContext, Field, Filter};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleFile {
+    #[serde(default)]
+    rules: Vec<RuleSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleSource {
+    id: String,
+    #[serde(default)]
+    description: String,
+    expression: String,
+    action: String,
+    #[serde(default)]
+    params: serde_yaml::Value,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub struct Rule {
+    pub id: String,
+    pub description: String,
+    /// Name of the action to run on a match. Not interpreted by the engine.
+    pub action: String,
+    /// Action settings, passed through as written in the rule file.
+    pub params: serde_yaml::Value,
+    filter: Filter,
+}
+
+/// Whether to keep checking the remaining rules after a match.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
+/// A compiled, immutable set of rules. Build a new one to change rules.
+pub struct RuleSet {
+    rules: Vec<Rule>,
+    /// Only fields some rule mentions are computed per request.
+    used_fields: Vec<(Field, &'static FieldDef)>,
+}
+
+impl RuleSet {
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        Self::from_yaml(&text).map_err(|e| format!("{path}: {e}"))
+    }
+
+    pub fn from_yaml(text: &str) -> Result<Self, String> {
+        let file: RuleFile = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+        let mut ids = HashSet::new();
+        let mut rules = Vec::new();
+        let mut used = vec![false; FIELDS.len()];
+
+        for src in file.rules {
+            if src.id.is_empty() {
+                return Err("a rule has an empty id".into());
+            }
+            if !ids.insert(src.id.clone()) {
+                return Err(format!("rule id '{}' is used more than once", src.id));
+            }
+            if src.action.is_empty() {
+                return Err(format!("rule '{}': no action", src.id));
+            }
+            // Disabled rules are still compiled so mistakes surface before they are switched on
+            let ast = SCHEME
+                .parse(&src.expression)
+                .map_err(|e| format!("rule '{}': {e}", src.id))?;
+            if !src.enabled {
+                continue;
+            }
+            for (i, def) in FIELDS.iter().enumerate() {
+                used[i] |= ast.uses(def.name).unwrap_or(false);
+            }
+            rules.push(Rule {
+                id: src.id,
+                description: src.description,
+                action: src.action,
+                params: src.params,
+                filter: ast.compile(),
+            });
+        }
+
+        let used_fields = FIELDS
+            .iter()
+            .zip(used)
+            .filter(|(_, used)| *used)
+            .map(|(def, _)| (SCHEME.get_field(def.name).expect("registered field").to_owned(), def))
+            .collect();
+        Ok(Self { rules, used_fields })
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Calls `on_match` for each matching rule, in file order, until it returns [`Flow::Stop`].
+    pub fn evaluate(&self, facts: &Facts<'_>, mut on_match: impl FnMut(&Rule) -> Flow) {
+        if self.rules.is_empty() {
+            return;
+        }
+        let mut ctx = ExecutionContext::new(&SCHEME);
+        for (field, def) in &self.used_fields {
+            ctx.set_field_value(field.as_ref(), (def.get)(facts))
+                .expect("field getter returns the registered type");
+        }
+        for rule in &self.rules {
+            let matched = rule.filter.execute(&ctx).expect("rules share one scheme");
+            if matched && on_match(rule) == Flow::Stop {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderMap;
+
+    fn headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("accept-language", "en-US,en;q=0.9".parse().unwrap());
+        h.append("x-tag", "one".parse().unwrap());
+        h.append("x-tag", "two".parse().unwrap());
+        h
+    }
+
+    fn facts(headers: &HeaderMap) -> Facts<'_> {
+        Facts {
+            host: "shop.example.com",
+            method: "POST",
+            uri: "/login?next=%2Fadmin",
+            path: "/login",
+            query: "next=%2Fadmin",
+            version: "HTTP/2",
+            user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+            referer: "",
+            cookie: "session=abc",
+            headers,
+            ssl: true,
+            ip: "185.220.101.1".parse().unwrap(),
+            ip_info: Some(IpFacts {
+                country: "DE",
+                asn: 60729,
+                threat_score: 95,
+                is_tor: true,
+                is_attacker: true,
+                ..Default::default()
+            }),
+            bot_score: 2,
+            bot_class: "spoofed-browser",
+            ja3: "375c6162a492dfbf2795909110ce8424",
+            ja4: "t13d1516h2_8daaf6152771_02713d6af862",
+            h2_fingerprint: "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
+        }
+    }
+
+    fn matches(expression: &str) -> bool {
+        let yaml = format!("rules:\n  - id: t\n    action: test\n    expression: '{expression}'\n");
+        let set = RuleSet::from_yaml(&yaml).unwrap_or_else(|e| panic!("{expression}: {e}"));
+        let headers = headers();
+        let mut hit = false;
+        set.evaluate(&facts(&headers), |_| {
+            hit = true;
+            Flow::Continue
+        });
+        hit
+    }
+
+    #[test]
+    fn every_getter_matches_its_registered_type() {
+        let headers = headers();
+        let f = facts(&headers);
+        let mut ctx = ExecutionContext::<()>::new(&SCHEME);
+        for def in FIELDS {
+            let field = SCHEME.get_field(def.name).unwrap();
+            ctx.set_field_value(field, (def.get)(&f)).unwrap_or_else(|e| panic!("{}: {e}", def.name));
+        }
+        assert_eq!(field_names().count(), SCHEME.field_count());
+    }
+
+    #[test]
+    fn expressions() {
+        for expr in [
+            r#"http.host eq "shop.example.com""#,
+            r#"http.host wildcard "*.example.com" and http.request.method in {"POST" "PUT"}"#,
+            r#"http.request.uri.path eq "/login" and http.request.uri.query contains "admin""#,
+            r#"http.request.uri matches "^/log(in|out)""#,
+            r#"starts_with(http.request.uri.path, "/log") and ends_with(http.host, ".com")"#,
+            r#"len(http.request.uri.path) eq 6 and lower(http.request.method) eq "post""#,
+            r#"ssl and http.request.version eq "HTTP/2""#,
+            r#"http.cookie contains "session=" and http.referer eq """#,
+            r#"http.request.headers["accept-language"][0] contains "en""#,
+            r#"any(http.request.headers["x-tag"][*] eq "two")"#,
+            r#"not all(http.request.headers["x-tag"][*] eq "two")"#,
+            r#"ip.src in {185.220.101.0/24 10.0.0.0/8}"#,
+            r#"ip.src.country in {"DE" "NL"} and ip.src.asnum eq 60729"#,
+            r#"ip.src.known and ip.src.is_tor and ip.src.threat_score ge 80 and not ip.src.is_vpn"#,
+            r#"bot.score lt 30 and bot.class eq "spoofed-browser""#,
+            r#"tls.ja4 contains "_8daaf6152771_" and http2.fingerprint contains "m,a,s,p""#,
+            r#"device.type eq "mobile" and device.os eq "ios" and device.browser eq "safari""#,
+            r#"(bot.score lt 5 or ip.src.is_attacker) and not http.request.uri.path in {"/health"}"#,
+        ] {
+            assert!(matches(expr), "{expr}");
+        }
+        for expr in [
+            r#"http.host eq "other.com""#,
+            r#"bot.score ge 30"#,
+            r#"ip.src in {10.0.0.0/8}"#,
+            r#"http.request.headers["missing"][0] eq "x""#,
+            r#"any(http.request.headers["x-tag"][*] eq "three")"#,
+        ] {
+            assert!(!matches(expr), "{expr}");
+        }
+    }
+
+    #[test]
+    fn order_stop_and_disabled() {
+        let yaml = r#"
+rules:
+  - id: first
+    expression: bot.score lt 50
+    action: log
+  - id: off
+    expression: bot.score lt 50
+    action: block
+    enabled: false
+  - id: second
+    description: tor on login
+    expression: ip.src.is_tor
+    action: block
+    params: { status: 403 }
+  - id: no-match
+    expression: not ssl
+    action: block
+"#;
+        let set = RuleSet::from_yaml(yaml).unwrap();
+        assert_eq!(set.len(), 3);
+        let headers = headers();
+        let f = facts(&headers);
+
+        let mut seen = Vec::new();
+        set.evaluate(&f, |r| {
+            seen.push(r.id.clone());
+            Flow::Continue
+        });
+        assert_eq!(seen, ["first", "second"]);
+        assert_eq!(set.rules()[1].params["status"], 403);
+
+        let mut seen = Vec::new();
+        set.evaluate(&f, |r| {
+            seen.push(r.id.clone());
+            Flow::Stop
+        });
+        assert_eq!(seen, ["first"]);
+    }
+
+    #[test]
+    fn bad_rules_are_rejected() {
+        let rule = |body: &str| RuleSet::from_yaml(&format!("rules:\n  - {body}\n")).err();
+        let err = rule("{ id: a, action: block, expression: 'http.hots eq \"x\"' }").unwrap();
+        assert!(err.contains("rule 'a'") && err.contains("unknown identifier"), "{err}");
+        // type errors are caught at load time, not per request
+        assert!(rule("{ id: a, action: block, expression: 'bot.score eq \"high\"' }").is_some());
+        // also inside disabled rules
+        assert!(rule("{ id: a, action: block, enabled: false, expression: 'nope' }").is_some());
+        assert!(rule("{ id: a, expression: ssl }").is_some());
+        assert!(rule("{ id: a, action: block, expression: ssl, typo: 1 }").is_some());
+        let dup = "rules:\n  - { id: a, action: x, expression: ssl }\n  - { id: a, action: x, expression: ssl }\n";
+        assert!(RuleSet::from_yaml(dup).err().unwrap().contains("more than once"));
+        assert!(RuleSet::from_yaml("rules: []").unwrap().is_empty());
+    }
+}

@@ -8,6 +8,8 @@ name = "waf-proxy"
 path = "src/main.rs"
 
 [dependencies]
+waf-rules = { path = "../rules" }
+arc-swap = "1"
 pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

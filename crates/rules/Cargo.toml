@@ -1,0 +1,11 @@
+[package]
+name = "waf-rules"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+# Cloudflare's rule language. The crates.io release is years behind, so pin the repo.
+wirefilter = { package = "wirefilter-engine", git = "https://github.com/cloudflare/wirefilter", rev = "a101f7c0fc60012803ee23432b5514644d9fbe4f", default-features = false, features = ["regex"] }

@@ -8,6 +8,7 @@ that analyze traffic and manage the rules.
 
 ```
 crates/proxy/   reverse proxy engine (HTTP/HTTPS, TLS, routing, limits, fingerprints)
+crates/rules/   rule engine: Cloudflare-style expressions over request facts
 config/         waf.example.yaml — copy to waf.yaml
 ```
 
@@ -55,6 +56,25 @@ cp .env.example .env        # put your IPGEO_API_KEY in it
 set -a; . ./.env; set +a
 ./target/release/waf-proxy -c config/waf.yaml --check-ip 185.220.101.1   # try a lookup
 ```
+
+## Rules
+
+Rules live in a YAML file (`rules.path` in the config) and are reloaded when it
+changes. Expressions use Cloudflare's rule language, via their
+[wirefilter](https://github.com/cloudflare/wirefilter) engine:
+
+```yaml
+rules:
+  - id: login-bots
+    expression: http.request.uri.path eq "/login" and bot.score lt 30
+    action: block
+    params: { status: 403 }
+```
+
+`config/rules.example.yaml` lists every field and function. Actions are not
+implemented yet: matched rule ids go to the access log and the `X-WAF-Rules`
+request header. To add a field, extend `Facts` and `FIELDS` in
+`crates/rules/src/fields.rs`.
 
 ## Branches
 

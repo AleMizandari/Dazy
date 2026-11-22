@@ -1,8 +1,9 @@
 use crate::bot::{self, Verdict};
 use crate::config::{Limits, UpstreamDefaults};
 use crate::fingerprint::ClientInfo;
-use crate::hostmap::HostMap;
+use crate::hostmap::{strip_port, HostMap};
 use crate::ipintel::{IpInfo, IpIntel};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
@@ -15,6 +16,7 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 use std::sync::Arc;
 use std::time::Duration;
+use waf_rules::{Facts, Flow, RuleSet};
 
 pub struct Site {
     pub lb: Arc<LoadBalancer<RoundRobin>>,
@@ -30,6 +32,8 @@ pub struct WafProxy {
     pub upstream: UpstreamDefaults,
     pub access_log: bool,
     pub ip_intel: Option<Arc<IpIntel>>,
+    /// Swapped as a whole when the rules file changes.
+    pub rules: Option<Arc<ArcSwap<RuleSet>>>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,8 @@ pub struct Ctx {
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
     signals: String,
     ip: Option<IpInfo>,
+    /// Ids of the rules this request matched, comma-separated.
+    matched_rules: String,
     connect_tries: u8,
     body_bytes: u64,
 }
@@ -87,6 +93,46 @@ impl ProxyHttp for WafProxy {
             verdict = bot::combine(verdict, ip);
         }
         ctx.bot = Some(verdict);
+
+        if let Some(rules) = &self.rules {
+            let rules = rules.load();
+            let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let tls = client_info(session);
+            let facts = Facts {
+                host: strip_port(request_host(req).unwrap_or("")),
+                method: req.method.as_str(),
+                uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
+                path: req.uri.path(),
+                query: req.uri.query().unwrap_or(""),
+                version: match req.version {
+                    http::Version::HTTP_2 => "HTTP/2",
+                    http::Version::HTTP_10 => "HTTP/1.0",
+                    http::Version::HTTP_3 => "HTTP/3",
+                    _ => "HTTP/1.1",
+                },
+                user_agent: user_agent.unwrap_or(""),
+                referer: header(http::header::REFERER),
+                cookie: header(http::header::COOKIE),
+                headers: &req.headers,
+                ssl: is_tls(session),
+                ip: client_ip.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical()),
+                ip_info: ctx.ip.as_ref().map(IpInfo::as_facts),
+                bot_score: verdict.score,
+                bot_class: verdict.class,
+                ja3: tls.map_or("", |t| &t.ja3),
+                ja4: tls.map_or("", |t| &t.ja4),
+                h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
+            };
+            // No actions exist yet: matches are recorded, the request carries on
+            let matched = &mut ctx.matched_rules;
+            rules.evaluate(&facts, |rule| {
+                if !matched.is_empty() {
+                    matched.push(',');
+                }
+                matched.push_str(&rule.id);
+                Flow::Continue
+            });
+        }
 
         let host = request_host(req);
         let Some(site) = host
@@ -209,7 +255,9 @@ impl ProxyHttp for WafProxy {
         let ip = ctx.ip.filter(|_| forward);
         let asn = ip.filter(|i| i.asn != 0).map(|i| i.asn.to_string());
         let threat = ip.map(|i| i.threat.to_string());
+        let rules = Some(ctx.matched_rules.as_str()).filter(|r| forward && !r.is_empty());
         let fingerprints = [
+            ("X-WAF-Rules", rules),
             ("X-IP-Country", ip.as_ref().and_then(|i| i.country())),
             ("X-IP-ASN", asn.as_deref()),
             ("X-IP-Threat", threat.as_deref()),
@@ -241,13 +289,14 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} rules={} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
             ctx.bot.map_or(0, |b| b.score),
             ctx.bot.map_or("-", |b| b.class),
             ctx.signals,
+            if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),

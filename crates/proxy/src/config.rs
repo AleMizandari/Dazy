@@ -17,7 +17,24 @@ pub struct Config {
     /// IP reputation lookups. Omit the section to turn them off.
     #[serde(default)]
     pub ip_intel: Option<IpIntelConfig>,
+    /// Rule engine. Omit the section to run without rules.
+    #[serde(default)]
+    pub rules: Option<RulesConfig>,
     pub sites: Vec<SiteConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct RulesConfig {
+    /// YAML file with the rules.
+    pub path: String,
+    /// How often to check the file for changes and reload it. 0 = never.
+    #[serde(default = "default_rules_reload_secs")]
+    pub reload_secs: u64,
+}
+
+fn default_rules_reload_secs() -> u64 {
+    2
 }
 
 #[derive(Debug, Deserialize)]

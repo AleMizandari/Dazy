@@ -1,0 +1,45 @@
+# Rules are checked in order against every request. Expressions use Cloudflare's
+# rule language (wirefilter).
+#
+# Actions are not implemented yet: a match is recorded in the access log and sent
+# to the backend in the X-WAF-Rules header, and the request carries on.
+#
+# Operators   eq ne lt le gt ge  contains  matches (regex)  wildcard  in {...}
+#             and or not xor  ( )
+# Functions   lower() upper() len() starts_with() ends_with() any() all()
+#
+# Fields
+#   http.host  http.request.method  http.request.version  ssl
+#   http.request.uri  http.request.uri.path  http.request.uri.query
+#   http.user_agent  http.referer  http.cookie
+#   http.request.headers["name"][0]      any(http.request.headers["name"][*] eq "x")
+#   ip.src  ip.src.known  ip.src.country  ip.src.asnum  ip.src.threat_score
+#   ip.src.is_tor  ip.src.is_proxy  ip.src.is_vpn  ip.src.is_relay
+#   ip.src.is_datacenter  ip.src.is_attacker  ip.src.is_bot  ip.src.is_verified_bot
+#   bot.score (1 = automated, 99 = human)  bot.class
+#   tls.ja3  tls.ja4  http2.fingerprint
+#   device.type (desktop mobile tablet other)  device.os  device.browser
+
+rules:
+  - id: login-bots
+    description: Automated clients on the login page
+    expression: http.request.uri.path eq "/login" and bot.score lt 30
+    action: block
+    params: { status: 403 }
+
+  - id: scanner-paths
+    description: Probing for files that should never be requested
+    expression: >-
+      http.request.uri.path matches "(?i)\.(env|git|bak|sql)(/|$)"
+      or starts_with(http.request.uri.path, "/wp-admin")
+    action: block
+
+  - id: bad-reputation
+    expression: ip.src.threat_score ge 80 or (ip.src.is_tor and http.request.method ne "GET")
+    action: challenge
+
+  - id: api-from-datacenters
+    expression: http.host eq "api.example.com" and ip.src.is_datacenter and not ip.src.is_verified_bot
+    action: rate_limit
+    params: { requests: 60, per_seconds: 60 }
+    enabled: false

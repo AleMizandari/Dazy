@@ -6,6 +6,7 @@ mod h2fp;
 mod hostmap;
 mod ipintel;
 mod proxy;
+mod reload;
 mod tls;
 
 use clap::Parser;
@@ -145,6 +146,16 @@ fn run(cli: Cli) -> Result<(), String> {
         return check_ips(&cfg, &cli.check_ip);
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
+    // Loaded before the server starts so a bad rule fails -t instead of going live
+    let rules = match &cfg.rules {
+        Some(rc) => {
+            let loaded = reload::modified(&rc.path);
+            let set = waf_rules::RuleSet::load(&rc.path)?;
+            info!("rules: {} active from {}", set.len(), rc.path);
+            Some((Arc::new(arc_swap::ArcSwap::from_pointee(set)), loaded))
+        }
+        None => None,
+    };
 
     // Certificates are loaded before the server is created so config errors surface with -t
     let mut certs = HostMap::default();
@@ -217,6 +228,20 @@ fn run(cli: Cli) -> Result<(), String> {
         intel
     });
 
+    let rules = rules.map(|(rules, loaded)| {
+        let rc = cfg.rules.as_ref().expect("rules imply their config");
+        if rc.reload_secs > 0 {
+            let reloader = reload::RulesReloader {
+                path: rc.path.clone(),
+                interval: Duration::from_secs(rc.reload_secs),
+                rules: rules.clone(),
+                loaded,
+            };
+            server.add_service(background_service("rules-reload", reloader));
+        }
+        rules
+    });
+
     let waf = proxy::WafProxy {
         sites,
         default_site,
@@ -224,6 +249,7 @@ fn run(cli: Cli) -> Result<(), String> {
         upstream: cfg.upstream.clone(),
         access_log: cfg.server.access_log,
         ip_intel,
+        rules,
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();

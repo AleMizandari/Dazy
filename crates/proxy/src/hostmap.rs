@@ -51,7 +51,7 @@ impl<T> HostMap<T> {
     }
 }
 
-fn strip_port(host: &str) -> &str {
+pub fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
         // IPv6 literal: keep through the closing bracket
         return host.find(']').map_or(host, |i| &host[..=i]);

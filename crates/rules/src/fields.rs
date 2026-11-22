@@ -1,0 +1,147 @@
+//! The fields rules can refer to. To add one: put the data in [`Facts`] and add a line to [`FIELDS`].
+
+use crate::{device, functions};
+use http::HeaderMap;
+use std::net::IpAddr;
+use std::sync::LazyLock;
+use wirefilter::{Bytes, CompoundType, LhsValue, Map, Scheme, SchemeBuilder, Type, TypedArray, TypedMap};
+
+/// Everything known about one request. Borrowed, so building it copies nothing.
+pub struct Facts<'a> {
+    /// Without port.
+    pub host: &'a str,
+    pub method: &'a str,
+    /// Path and query string.
+    pub uri: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    /// `HTTP/1.1`, `HTTP/2`, ...
+    pub version: &'a str,
+    pub user_agent: &'a str,
+    pub referer: &'a str,
+    pub cookie: &'a str,
+    pub headers: &'a HeaderMap,
+    pub ssl: bool,
+    pub ip: IpAddr,
+    /// `None` until the IP's reputation lookup has completed.
+    pub ip_info: Option<IpFacts<'a>>,
+    /// 1 = automated, 99 = human.
+    pub bot_score: u8,
+    pub bot_class: &'a str,
+    /// Empty on plain-HTTP connections.
+    pub ja3: &'a str,
+    pub ja4: &'a str,
+    /// Empty unless the connection is HTTP/2.
+    pub h2_fingerprint: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IpFacts<'a> {
+    pub country: &'a str,
+    pub asn: u32,
+    pub threat_score: u8,
+    pub is_tor: bool,
+    pub is_proxy: bool,
+    pub is_vpn: bool,
+    pub is_relay: bool,
+    pub is_datacenter: bool,
+    pub is_attacker: bool,
+    pub is_bot: bool,
+    pub is_verified_bot: bool,
+}
+
+pub(crate) struct FieldDef {
+    pub name: &'static str,
+    ty: fn() -> Type,
+    pub get: for<'a> fn(&Facts<'a>) -> LhsValue<'a>,
+}
+
+fn bytes() -> Type {
+    Type::Bytes
+}
+
+fn int() -> Type {
+    Type::Int
+}
+
+fn boolean() -> Type {
+    Type::Bool
+}
+
+fn ip() -> Type {
+    Type::Ip
+}
+
+/// Header name -> all its values, as in Cloudflare: `http.request.headers["accept"][0]`.
+fn header_map() -> Type {
+    Type::Map(CompoundType::from(Type::Array(CompoundType::from(Type::Bytes))))
+}
+
+fn text(s: &str) -> LhsValue<'_> {
+    LhsValue::Bytes(s.into())
+}
+
+fn headers<'a>(f: &Facts<'a>) -> LhsValue<'a> {
+    let mut map: TypedMap<'a, TypedArray<'a, Bytes<'a>>> = TypedMap::new();
+    for (name, value) in f.headers {
+        map.get_or_insert(name.as_str().into(), TypedArray::new())
+            .push(value.as_bytes().into());
+    }
+    LhsValue::Map(Map::from(map))
+}
+
+/// Shorthand for the `ip.src.*` fields, which fall back to empty/zero/false while unknown.
+macro_rules! ip_info {
+    ($f:ident, $field:ident) => {
+        $f.ip_info.map(|i| i.$field).unwrap_or_default()
+    };
+}
+
+pub(crate) static FIELDS: &[FieldDef] = &[
+    FieldDef { name: "http.host", ty: bytes, get: |f| text(f.host) },
+    FieldDef { name: "http.request.method", ty: bytes, get: |f| text(f.method) },
+    FieldDef { name: "http.request.uri", ty: bytes, get: |f| text(f.uri) },
+    FieldDef { name: "http.request.uri.path", ty: bytes, get: |f| text(f.path) },
+    FieldDef { name: "http.request.uri.query", ty: bytes, get: |f| text(f.query) },
+    FieldDef { name: "http.request.version", ty: bytes, get: |f| text(f.version) },
+    FieldDef { name: "http.request.headers", ty: header_map, get: headers },
+    FieldDef { name: "http.user_agent", ty: bytes, get: |f| text(f.user_agent) },
+    FieldDef { name: "http.referer", ty: bytes, get: |f| text(f.referer) },
+    FieldDef { name: "http.cookie", ty: bytes, get: |f| text(f.cookie) },
+    FieldDef { name: "ssl", ty: boolean, get: |f| LhsValue::Bool(f.ssl) },
+    FieldDef { name: "ip.src", ty: ip, get: |f| LhsValue::Ip(f.ip) },
+    FieldDef { name: "ip.src.known", ty: boolean, get: |f| LhsValue::Bool(f.ip_info.is_some()) },
+    FieldDef { name: "ip.src.country", ty: bytes, get: |f| text(ip_info!(f, country)) },
+    FieldDef { name: "ip.src.asnum", ty: int, get: |f| LhsValue::Int(ip_info!(f, asn).into()) },
+    FieldDef { name: "ip.src.threat_score", ty: int, get: |f| LhsValue::Int(ip_info!(f, threat_score).into()) },
+    FieldDef { name: "ip.src.is_tor", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_tor)) },
+    FieldDef { name: "ip.src.is_proxy", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_proxy)) },
+    FieldDef { name: "ip.src.is_vpn", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_vpn)) },
+    FieldDef { name: "ip.src.is_relay", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_relay)) },
+    FieldDef { name: "ip.src.is_datacenter", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_datacenter)) },
+    FieldDef { name: "ip.src.is_attacker", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_attacker)) },
+    FieldDef { name: "ip.src.is_bot", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_bot)) },
+    FieldDef { name: "ip.src.is_verified_bot", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_verified_bot)) },
+    FieldDef { name: "bot.score", ty: int, get: |f| LhsValue::Int(f.bot_score.into()) },
+    FieldDef { name: "bot.class", ty: bytes, get: |f| text(f.bot_class) },
+    FieldDef { name: "tls.ja3", ty: bytes, get: |f| text(f.ja3) },
+    FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
+    FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
+    FieldDef { name: "device.type", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
+    FieldDef { name: "device.os", ty: bytes, get: |f| text(device::os(f.user_agent)) },
+    FieldDef { name: "device.browser", ty: bytes, get: |f| text(device::browser(f.user_agent)) },
+];
+
+pub(crate) static SCHEME: LazyLock<Scheme> = LazyLock::new(|| {
+    let mut builder = SchemeBuilder::new();
+    for def in FIELDS {
+        builder.add_field(def.name, (def.ty)()).expect("unique field name");
+    }
+    functions::register(&mut builder);
+    builder.build()
+});
+
+/// Names of all fields usable in expressions.
+pub fn field_names() -> impl Iterator<Item = &'static str> {
+    FIELDS.iter().map(|def| def.name)
+}
