@@ -28,7 +28,8 @@ Computed per connection and sent to the backend as request headers
 | Header | What |
 |---|---|
 | `X-Bot-Score` | 1 = automated, 99 = human (Cloudflare's scale) |
-| `X-Bot-Class` | Why: `browser`, `declared-bot`, `spoofed-browser`, `tls-mismatch`, `library`, `no-user-agent`, `unverified`, `unknown`, `verified-bot`, `bad-ip`, `bot-ip`, `anonymizer`, `datacenter-ip`, `risky-ip`, `vpn` |
+| `X-Bot-Class` | The combined verdict, e.g. `browser`, `spoofed-browser`, `datacenter-browser`, `corporate-proxy`, `verified-bot`, `bad-ip` (full list in `bot.rs`) |
+| `X-Bot-Signals` | The two layers behind it: fingerprint class and IP kind, e.g. `tls-mismatch,datacenter` |
 | `X-IP-Country`, `X-IP-ASN`, `X-IP-Threat` | IP reputation, once known |
 | `X-JA4` | TLS ClientHello fingerprint, stable across extension shuffling |
 | `X-JA3` | Legacy TLS fingerprint (MD5), kept for existing threat feeds |
@@ -37,6 +38,10 @@ Computed per connection and sent to the backend as request headers
 The score checks the `User-Agent` against the TLS and HTTP/2 layers: a client
 that says "Chrome" must also handshake and speak HTTP/2 like Chrome. Nothing is
 blocked yet; the verdict is only forwarded and logged.
+
+Fingerprints and IP reputation are judged together, because each explains the
+other: a foreign TLS stack is innocent behind a corporate gateway and damning
+on a proxy, and a perfect browser fingerprint means little from a datacenter.
 
 ## IP reputation
 

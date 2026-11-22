@@ -112,15 +112,18 @@ fn check_ips(cfg: &Config, ips: &[std::net::IpAddr]) -> Result<(), String> {
         while !pending.is_empty() && started.elapsed() < Duration::from_secs(15) {
             pending.retain(|ip| match intel.lookup(*ip) {
                 Some(info) => {
-                    let verdict = bot::apply_ip(bot::BROWSER, &info);
+                    let browser = bot::combine(bot::BROWSER, &info);
+                    let mismatch = bot::combine(bot::TLS_MISMATCH, &info);
                     println!(
-                        "{ip}: country={} asn={} threat={} flags={:#x} -> a browser from here scores {}/{} ({} ms)",
+                        "{ip}: {} network, country={} asn={} threat={} -> real browser {}/{}, browser with foreign TLS {}/{} ({} ms)",
+                        bot::IpKind::of(&info).name(),
                         info.country().unwrap_or("-"),
                         info.asn,
                         info.threat,
-                        info.flags,
-                        verdict.score,
-                        verdict.class,
+                        browser.score,
+                        browser.class,
+                        mismatch.score,
+                        mismatch.class,
                         started.elapsed().as_millis()
                     );
                     false

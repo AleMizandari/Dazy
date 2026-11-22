@@ -6,7 +6,7 @@
 use crate::fingerprint::ClientInfo;
 use crate::ipintel::{flag, IpInfo};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verdict {
     pub score: u8,
     pub class: &'static str,
@@ -41,11 +41,20 @@ pub const BAD_IP: Verdict = verdict(1, "bad-ip");
 pub const BOT_IP: Verdict = verdict(10, "bot-ip");
 /// Tor exit or open/residential proxy.
 pub const ANONYMIZER: Verdict = verdict(15, "anonymizer");
-/// Claims to be a person's browser but connects from a server network.
-pub const DATACENTER_IP: Verdict = verdict(15, "datacenter-ip");
+/// Claims to be a person's browser, with nothing to back it, from a server network.
+pub const DATACENTER_IP: Verdict = verdict(10, "datacenter-ip");
+/// A genuine browser stack running on a server: Puppeteer, Playwright, Selenium and friends.
+pub const DATACENTER_BROWSER: Verdict = verdict(20, "datacenter-browser");
 pub const RISKY_IP: Verdict = verdict(25, "risky-ip");
-/// Plenty of real people use VPNs; a mild penalty only.
-pub const VPN: Verdict = verdict(40, "vpn");
+/// Real people use VPNs, so this is only as bad as the rest of the picture.
+pub const VPN: Verdict = verdict(30, "vpn");
+pub const VPN_BROWSER: Verdict = verdict(60, "vpn-browser");
+/// Foreign TLS stack, but from a known corporate gateway that intercepts TLS: explained.
+pub const CORPORATE_PROXY: Verdict = verdict(60, "corporate-proxy");
+/// Foreign TLS stack from an ordinary home or mobile line: most likely antivirus.
+pub const TLS_MISMATCH_RESIDENTIAL: Verdict = verdict(35, "tls-mismatch");
+/// Browser fingerprints match and the address is an ordinary, clean one.
+pub const TRUSTED_BROWSER: Verdict = verdict(90, "browser");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Engine {
@@ -150,29 +159,95 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     }
 }
 
-/// Folds IP reputation into a verdict. Reputation can only lower a score, with one
-/// exception: it can vouch for a declared bot.
-pub fn apply_ip(base: Verdict, ip: &IpInfo) -> Verdict {
-    if base == DECLARED_BOT && ip.has(flag::GOOD_BOT) {
-        return VERIFIED_BOT;
+/// What kind of network an address belongs to, worst finding first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IpKind {
+    Bad,
+    Bot,
+    Anonymizer,
+    Datacenter,
+    Risky,
+    Vpn,
+    Corporate,
+    /// Nothing against it: an ordinary home, office or mobile line.
+    Clean,
+    /// Neither suspicious nor clearly clean (privacy relays, middling threat scores).
+    Neutral,
+}
+
+impl IpKind {
+    pub fn of(ip: &IpInfo) -> Self {
+        // Corporate gateways, VPNs and privacy relays sit in datacenters but carry real people
+        let people_behind = ip.has(flag::CORPORATE_GATEWAY | flag::VPN | flag::RELAY);
+        if ip.threat >= 80 || (ip.has(flag::ATTACKER) && ip.threat >= 50) {
+            IpKind::Bad
+        } else if ip.has(flag::BOT) && !ip.has(flag::GOOD_BOT) {
+            IpKind::Bot
+        } else if ip.has(flag::TOR | flag::PROXY | flag::RESIDENTIAL_PROXY) {
+            IpKind::Anonymizer
+        } else if ip.has(flag::DATACENTER) && !people_behind {
+            IpKind::Datacenter
+        } else if ip.has(flag::SPAM | flag::ATTACKER) || ip.threat >= 50 {
+            IpKind::Risky
+        } else if ip.has(flag::VPN) {
+            IpKind::Vpn
+        } else if ip.has(flag::CORPORATE_GATEWAY) {
+            IpKind::Corporate
+        } else if ip.threat < 30 && !ip.has(flag::RELAY | flag::DATACENTER) {
+            IpKind::Clean
+        } else {
+            IpKind::Neutral
+        }
     }
-    // Corporate gateways, VPNs and privacy relays sit in datacenters but carry real people
-    let people_behind = ip.has(flag::CORPORATE_GATEWAY | flag::VPN | flag::RELAY);
-    let claims_human = base.score >= TLS_MISMATCH.score;
-    let findings = [
-        (ip.threat >= 80 || (ip.has(flag::ATTACKER) && ip.threat >= 50), BAD_IP),
-        (ip.has(flag::BOT) && !ip.has(flag::GOOD_BOT), BOT_IP),
-        (ip.has(flag::TOR | flag::PROXY | flag::RESIDENTIAL_PROXY), ANONYMIZER),
-        (ip.has(flag::DATACENTER) && !people_behind && claims_human, DATACENTER_IP),
-        (ip.has(flag::SPAM | flag::ATTACKER) || ip.threat >= 50, RISKY_IP),
-        (ip.has(flag::VPN), VPN),
-    ];
-    findings
-        .into_iter()
-        .filter(|(hit, v)| *hit && v.score < base.score)
-        .map(|(_, v)| v)
-        .min_by_key(|v| v.score)
-        .unwrap_or(base)
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IpKind::Bad => "bad",
+            IpKind::Bot => "bot",
+            IpKind::Anonymizer => "anonymizer",
+            IpKind::Datacenter => "datacenter",
+            IpKind::Risky => "risky",
+            IpKind::Vpn => "vpn",
+            IpKind::Corporate => "corporate",
+            IpKind::Clean => "clean",
+            IpKind::Neutral => "neutral",
+        }
+    }
+}
+
+fn lower(a: Verdict, b: Verdict) -> Verdict {
+    if b.score < a.score { b } else { a }
+}
+
+/// Joins the two independent views of a client: what its fingerprints say it is
+/// (`identity`, from [`classify`]) and where it connects from. Each explains the other:
+/// a foreign TLS stack is innocent behind a corporate gateway and damning on a proxy,
+/// and a perfect browser fingerprint means little when it runs in a datacenter.
+pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
+    use IpKind::*;
+    let kind = IpKind::of(ip);
+    match (identity, kind) {
+        (_, Bad) => BAD_IP,
+        (DECLARED_BOT, _) if ip.has(flag::GOOD_BOT) => VERIFIED_BOT,
+        // Already known to be automated; the address adds nothing
+        (DECLARED_BOT | NO_USER_AGENT | LIBRARY | SPOOFED_BROWSER, _) => identity,
+
+        (TLS_MISMATCH, Corporate) => CORPORATE_PROXY,
+        (TLS_MISMATCH, Bot | Anonymizer | Datacenter) => SPOOFED_BROWSER,
+        (TLS_MISMATCH, Clean) => TLS_MISMATCH_RESIDENTIAL,
+        (TLS_MISMATCH, _) => TLS_MISMATCH,
+
+        (BROWSER, Clean) => TRUSTED_BROWSER,
+        (BROWSER, Datacenter) => DATACENTER_BROWSER,
+        (BROWSER, Vpn) => VPN_BROWSER,
+
+        (_, Bot) => BOT_IP,
+        (_, Anonymizer) => ANONYMIZER,
+        (_, Datacenter) => DATACENTER_IP,
+        (_, Risky) => lower(identity, RISKY_IP),
+        (_, Vpn) => lower(identity, VPN),
+        _ => identity,
+    }
 }
 
 #[cfg(test)]
@@ -245,28 +320,63 @@ mod tests {
         assert_eq!(classify(Some(CHROME_UA), None), UNVERIFIED);
     }
 
+    fn ip(flags: u16, threat: u8) -> IpInfo {
+        IpInfo { flags, threat, ..Default::default() }
+    }
+
     #[test]
-    fn ip_reputation() {
-        let ip = |flags, threat| IpInfo { flags, threat, ..Default::default() };
+    fn ip_kinds() {
+        assert_eq!(IpKind::of(&ip(0, 5)), IpKind::Clean);
+        assert_eq!(IpKind::of(&ip(0, 40)), IpKind::Neutral);
+        assert_eq!(IpKind::of(&ip(flag::RELAY, 5)), IpKind::Neutral);
+        assert_eq!(IpKind::of(&ip(flag::TOR | flag::ATTACKER, 95)), IpKind::Bad);
+        assert_eq!(IpKind::of(&ip(0, 85)), IpKind::Bad);
+        // the attacker flag alone is not enough
+        assert_eq!(IpKind::of(&ip(flag::ATTACKER, 35)), IpKind::Risky);
+        assert_eq!(IpKind::of(&ip(flag::BOT | flag::DATACENTER, 20)), IpKind::Bot);
+        assert_eq!(IpKind::of(&ip(flag::RESIDENTIAL_PROXY, 20)), IpKind::Anonymizer);
+        assert_eq!(IpKind::of(&ip(flag::DATACENTER, 5)), IpKind::Datacenter);
+        assert_eq!(IpKind::of(&ip(flag::DATACENTER | flag::VPN, 5)), IpKind::Vpn);
+        assert_eq!(IpKind::of(&ip(flag::DATACENTER | flag::CORPORATE_GATEWAY, 5)), IpKind::Corporate);
+    }
+
+    #[test]
+    fn fingerprints_and_ip_together() {
         let clean = ip(0, 5);
-        assert_eq!(apply_ip(BROWSER, &clean), BROWSER);
-        assert_eq!(apply_ip(DECLARED_BOT, &clean), DECLARED_BOT);
+        let datacenter = ip(flag::DATACENTER, 5);
+        let corporate = ip(flag::DATACENTER | flag::CORPORATE_GATEWAY, 5);
+        let vpn = ip(flag::DATACENTER | flag::VPN, 5);
+        let res_proxy = ip(flag::RESIDENTIAL_PROXY, 30);
+
+        // A matching browser is trusted more on a home line, far less on a server
+        assert_eq!(combine(BROWSER, &clean), TRUSTED_BROWSER);
+        assert_eq!(combine(BROWSER, &datacenter), DATACENTER_BROWSER);
+        assert_eq!(combine(BROWSER, &vpn), VPN_BROWSER);
+        assert_eq!(combine(BROWSER, &res_proxy), ANONYMIZER);
+        assert_eq!(combine(BROWSER, &corporate), BROWSER);
+
+        // The same TLS mismatch reads three different ways
+        assert_eq!(combine(TLS_MISMATCH, &corporate), CORPORATE_PROXY);
+        assert_eq!(combine(TLS_MISMATCH, &clean), TLS_MISMATCH_RESIDENTIAL);
+        assert_eq!(combine(TLS_MISMATCH, &datacenter), SPOOFED_BROWSER);
+        assert_eq!(combine(TLS_MISMATCH, &res_proxy), SPOOFED_BROWSER);
+        assert_eq!(combine(TLS_MISMATCH, &vpn), TLS_MISMATCH);
+
+        // Unbacked browser claims
+        assert_eq!(combine(UNVERIFIED, &datacenter), DATACENTER_IP);
+        assert_eq!(combine(UNVERIFIED, &clean), UNVERIFIED);
+        assert_eq!(combine(UNVERIFIED, &vpn), VPN);
+        assert_eq!(combine(UNKNOWN, &ip(flag::SPAM, 30)), RISKY_IP);
 
         // Googlebot from Google's crawler range vs. "Googlebot" from anywhere else
         let crawler = ip(flag::BOT | flag::GOOD_BOT | flag::DATACENTER, 15);
-        assert_eq!(apply_ip(DECLARED_BOT, &crawler), VERIFIED_BOT);
-        assert_eq!(apply_ip(DECLARED_BOT, &ip(flag::DATACENTER, 5)), DECLARED_BOT);
+        assert_eq!(combine(DECLARED_BOT, &crawler), VERIFIED_BOT);
+        assert_eq!(combine(DECLARED_BOT, &datacenter), DECLARED_BOT);
 
-        assert_eq!(apply_ip(BROWSER, &ip(flag::TOR | flag::ATTACKER, 95)), BAD_IP);
-        assert_eq!(apply_ip(BROWSER, &ip(0, 85)), BAD_IP);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::ATTACKER, 35)), RISKY_IP);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::TOR, 40)), ANONYMIZER);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER, 5)), DATACENTER_IP);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER | flag::VPN, 5)), VPN);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER | flag::CORPORATE_GATEWAY, 5)), BROWSER);
-        assert_eq!(apply_ip(BROWSER, &ip(flag::SPAM, 30)), RISKY_IP);
-        // never raises a score that is already lower
-        assert_eq!(apply_ip(SPOOFED_BROWSER, &ip(flag::VPN, 5)), SPOOFED_BROWSER);
-        assert_eq!(apply_ip(DECLARED_BOT, &ip(flag::DATACENTER, 5)), DECLARED_BOT);
+        // A bad address overrides everything; known automation is never raised
+        assert_eq!(combine(BROWSER, &ip(flag::TOR, 95)), BAD_IP);
+        assert_eq!(combine(VERIFIED_BOT, &ip(0, 90)), BAD_IP);
+        assert_eq!(combine(SPOOFED_BROWSER, &clean), SPOOFED_BROWSER);
+        assert_eq!(combine(LIBRARY, &clean), LIBRARY);
     }
 }

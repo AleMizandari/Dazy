@@ -36,6 +36,8 @@ pub struct WafProxy {
 pub struct Ctx {
     site: Option<Arc<Site>>,
     bot: Option<Verdict>,
+    /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
+    signals: String,
     ip: Option<IpInfo>,
     connect_tries: u8,
     body_bytes: u64,
@@ -78,8 +80,11 @@ impl ProxyHttp for WafProxy {
         let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
+        ctx.signals.push_str(verdict.class);
         if let Some(ip) = &ctx.ip {
-            verdict = bot::apply_ip(verdict, ip);
+            ctx.signals.push(',');
+            ctx.signals.push_str(bot::IpKind::of(ip).name());
+            verdict = bot::combine(verdict, ip);
         }
         ctx.bot = Some(verdict);
 
@@ -210,6 +215,7 @@ impl ProxyHttp for WafProxy {
             ("X-IP-Threat", threat.as_deref()),
             ("X-Bot-Score", score.as_deref()),
             ("X-Bot-Class", bot.map(|b| b.class)),
+            ("X-Bot-Signals", bot.map(|_| ctx.signals.as_str())),
             ("X-JA3", info.map(|i| i.ja3.as_str())),
             ("X-JA4", info.map(|i| i.ja4.as_str())),
             ("X-H2-Fingerprint", info.and_then(|i| i.h2.get()).map(String::as_str)),
@@ -235,12 +241,13 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
             ctx.bot.map_or(0, |b| b.score),
             ctx.bot.map_or("-", |b| b.class),
+            ctx.signals,
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),
