@@ -1,4 +1,5 @@
 use crate::config::{Limits, UpstreamDefaults};
+use crate::fingerprint::ClientInfo;
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -46,6 +47,10 @@ fn is_tls(session: &Session) -> bool {
     session
         .digest()
         .is_some_and(|d| d.ssl_digest.is_some())
+}
+
+fn client_info(session: &Session) -> Option<&ClientInfo> {
+    session.digest()?.ssl_digest.as_ref()?.extension.get()
 }
 
 #[async_trait]
@@ -175,6 +180,20 @@ impl ProxyHttp for WafProxy {
         }
         let proto = if is_tls(session) { "https" } else { "http" };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
+
+        // Never let a client claim its own fingerprint
+        let info = client_info(session).filter(|_| self.upstream.forward_fingerprints);
+        let fingerprints = [
+            ("X-JA3", info.map(|i| i.ja3.as_str())),
+            ("X-JA4", info.map(|i| i.ja4.as_str())),
+            ("X-H2-Fingerprint", info.and_then(|i| i.h2.get()).map(String::as_str)),
+        ];
+        for (name, value) in fingerprints {
+            match value {
+                Some(v) => upstream_request.insert_header(name, v)?,
+                None => drop(upstream_request.remove_header(name)),
+            }
+        }
         Ok(())
     }
 
@@ -188,11 +207,15 @@ impl ProxyHttp for WafProxy {
             .client_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
+        let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} {}",
+            "{client} \"{} {} {}\" {status} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
+            info.map_or("-", |i| &i.ja3),
+            info.map_or("-", |i| &i.ja4),
+            info.and_then(|i| i.h2.get()).map_or("-", |s| s),
             e.map(|e| e.to_string()).unwrap_or_default(),
         );
     }

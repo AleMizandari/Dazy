@@ -1,5 +1,6 @@
 //! Downstream TLS: certificates are picked per connection from the ClientHello SNI.
 
+use crate::fingerprint;
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
 use log::error;
@@ -9,6 +10,7 @@ use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::ssl::NameType;
 use pingora::tls::x509::X509;
+use std::any::Any;
 use std::sync::Arc;
 
 pub struct CertKey {
@@ -64,5 +66,11 @@ impl TlsAccept for SniResolver {
         if let Err(e) = res {
             error!("failed to install certificate for handshake: {e}");
         }
+    }
+
+    /// Hands the fingerprints taken at ClientHello over to the HTTP layer.
+    async fn handshake_complete_callback(&self, ssl: &TlsRef) -> Option<Arc<dyn Any + Send + Sync>> {
+        let info: Arc<dyn Any + Send + Sync> = fingerprint::client_info(ssl)?;
+        Some(info)
     }
 }

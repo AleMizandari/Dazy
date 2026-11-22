@@ -14,10 +14,13 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 log = "0.4"
 env_logger = "0.11"
+# only for the ex_data index type, which pingora does not re-export
+boring = "5"
 bytes = "1"
 http = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+tokio = "1"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"

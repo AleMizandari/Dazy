@@ -7,7 +7,7 @@ that analyze traffic and manage the rules.
 ## Layout
 
 ```
-crates/proxy/   reverse proxy engine (HTTP/HTTPS, TLS, routing, limits)
+crates/proxy/   reverse proxy engine (HTTP/HTTPS, TLS, routing, limits, fingerprints)
 config/         waf.example.yaml — copy to waf.yaml
 ```
 
@@ -19,6 +19,17 @@ cargo build --release
 ./target/release/waf-proxy -c config/waf.yaml -t   # validate config
 ./target/release/waf-proxy -c config/waf.yaml
 ```
+
+## Client fingerprints
+
+Computed per connection and sent to the backend as request headers
+(client-supplied copies are stripped):
+
+| Header | What |
+|---|---|
+| `X-JA4` | TLS ClientHello fingerprint, stable across extension shuffling |
+| `X-JA3` | Legacy TLS fingerprint (MD5), kept for existing threat feeds |
+| `X-H2-Fingerprint` | Akamai-style HTTP/2 fingerprint: `SETTINGS\|WINDOW_UPDATE\|PRIORITY\|pseudo-header order` |
 
 ## Branches
 

@@ -108,6 +108,8 @@ pub struct UpstreamDefaults {
     /// Extra connection attempts (on another backend) when connecting fails.
     pub connect_retries: u8,
     pub health_check_interval_secs: u64,
+    /// Send the client's JA3 / JA4 / HTTP/2 fingerprints to the backend as request headers.
+    pub forward_fingerprints: bool,
 }
 
 impl Default for UpstreamDefaults {
@@ -119,6 +121,7 @@ impl Default for UpstreamDefaults {
             idle_timeout_secs: 60,
             connect_retries: 1,
             health_check_interval_secs: 2,
+            forward_fingerprints: true,
         }
     }
 }

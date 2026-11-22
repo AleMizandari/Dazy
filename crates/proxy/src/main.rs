@@ -1,5 +1,7 @@
 mod config;
 mod filter;
+mod fingerprint;
+mod h2fp;
 mod hostmap;
 mod proxy;
 mod tls;
@@ -13,7 +15,7 @@ use pingora::lb::health_check::TcpHealthCheck;
 use pingora::lb::LoadBalancer;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::TcpSocketOptions;
-use pingora::proxy::ProxyServiceBuilder;
+use pingora::services::listening::Service;
 use pingora::server::configuration::{Opt, ServerConf};
 use pingora::server::Server;
 use pingora::services::background::background_service;
@@ -173,10 +175,10 @@ fn run(cli: Cli) -> Result<(), String> {
     server_options.keepalive_request_limit =
         (limits.keepalive_requests > 0).then_some(limits.keepalive_requests);
     server_options.h2_idle_timeout = Some(Duration::from_secs(limits.h2_idle_timeout_secs));
-    let mut service = ProxyServiceBuilder::new(&server.configuration, waf)
-        .name("waf-proxy")
-        .server_options(server_options)
-        .build();
+    let mut http = pingora::proxy::http_proxy(&server.configuration, waf);
+    http.server_options = Some(server_options);
+    let app = h2fp::FingerprintApp(Arc::new(http));
+    let mut service = Service::new("waf-proxy".to_string(), app);
 
     let mut sock_opt = TcpSocketOptions::default();
     sock_opt.so_reuseport = Some(cfg.listeners.reuseport);
@@ -190,6 +192,10 @@ fn run(cli: Cli) -> Result<(), String> {
         let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store)))
             .map_err(|e| format!("tls setup: {e}"))?;
         settings.enable_h2();
+        settings.set_select_certificate_callback(|hello| {
+            fingerprint::on_client_hello(hello);
+            Ok(())
+        });
         service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
     }
     if !cfg.blocked_ips.is_empty() {
