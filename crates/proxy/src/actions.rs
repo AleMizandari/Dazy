@@ -8,9 +8,40 @@ use waf_ratelimit::{Limit, RateLimiter};
 use waf_rules::{Facts, RuleSet};
 
 pub enum Action {
+    /// Refuse the request. Later rules are not checked.
+    Block(Block),
+    /// Let the request through and skip the remaining rules.
+    Allow,
+    /// Write a log line and carry on.
+    Log,
+    /// Count the request; refuse it if its counter is over the limit.
     RateLimit(RateLimit),
-    /// Not implemented yet: the match is recorded and the request carries on.
-    RecordOnly,
+}
+
+impl Action {
+    fn compile(name: &str, params: &serde_yaml::Value) -> Result<Self, String> {
+        match name {
+            "block" => Block::from_params(params).map(Action::Block),
+            "allow" => no_params(name, params).map(|_| Action::Allow),
+            "log" => no_params(name, params).map(|_| Action::Log),
+            "rate_limit" => RateLimit::from_params(params).map(Action::RateLimit),
+            // A typo here would otherwise leave a rule silently doing nothing
+            other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit)")),
+        }
+    }
+}
+
+fn no_params(action: &str, params: &serde_yaml::Value) -> Result<(), String> {
+    let empty = params.is_null() || params.as_mapping().is_some_and(|m| m.is_empty());
+    empty.then_some(()).ok_or_else(|| format!("{action} takes no params"))
+}
+
+fn error_status(action: &str, status: u16) -> Result<u16, String> {
+    if (400..=599).contains(&status) {
+        Ok(status)
+    } else {
+        Err(format!("{action}: status {status} is not an error status"))
+    }
 }
 
 /// The rules plus the action each one resolved to, swapped in as one unit.
@@ -26,14 +57,48 @@ impl Policy {
         let actions = rules
             .rules()
             .iter()
-            .map(|rule| match rule.action.as_str() {
-                "rate_limit" => RateLimit::from_params(&rule.params)
-                    .map(Action::RateLimit)
-                    .map_err(|e| format!("{path}: rule '{}': {e}", rule.id)),
-                _ => Ok(Action::RecordOnly),
+            .map(|rule| {
+                Action::compile(&rule.action, &rule.params)
+                    .map_err(|e| format!("{path}: rule '{}': {e}", rule.id))
             })
             .collect::<Result<_, _>>()?;
         Ok(Self { rules, actions })
+    }
+}
+
+pub struct Block {
+    pub status: u16,
+    /// Plain-text response body.
+    pub body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BlockParams {
+    status: u16,
+    body: String,
+}
+
+impl Default for BlockParams {
+    fn default() -> Self {
+        Self {
+            status: 403,
+            body: "Forbidden\n".into(),
+        }
+    }
+}
+
+impl Block {
+    fn from_params(params: &serde_yaml::Value) -> Result<Self, String> {
+        let p = if params.is_null() {
+            BlockParams::default()
+        } else {
+            serde_yaml::from_value(params.clone()).map_err(|e| format!("block params: {e}"))?
+        };
+        Ok(Self {
+            status: error_status("block", p.status)?,
+            body: p.body,
+        })
     }
 }
 
@@ -86,9 +151,7 @@ impl RateLimit {
         if p.requests == 0 || p.period == 0 {
             return Err("rate_limit: `requests` and `period` must be at least 1".into());
         }
-        if !(400..=599).contains(&p.status) {
-            return Err(format!("rate_limit: status {} is not an error status", p.status));
-        }
+        error_status("rate_limit", p.status)?;
         if p.by.is_empty() {
             return Err("rate_limit: `by` is empty".into());
         }
@@ -174,6 +237,22 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn compile() {
+        let action = |name, params: &str| Action::compile(name, &serde_yaml::from_str(params).unwrap());
+        assert!(matches!(action("block", "~"), Ok(Action::Block(b)) if b.status == 403 && b.body == "Forbidden\n"));
+        assert!(matches!(action("block", "{ status: 451, body: gone }"), Ok(Action::Block(b)) if b.status == 451 && b.body == "gone"));
+        assert!(matches!(action("allow", "~"), Ok(Action::Allow)));
+        assert!(matches!(action("log", "{}"), Ok(Action::Log)));
+        assert!(matches!(action("rate_limit", "{ requests: 1, period: 1 }"), Ok(Action::RateLimit(_))));
+
+        assert!(action("block", "{ status: 200 }").is_err());
+        assert!(action("block", "{ stauts: 403 }").is_err());
+        assert!(action("allow", "{ status: 403 }").is_err());
+        assert!(action("blok", "~").err().unwrap().contains("unknown action"));
+        assert!(action("challenge", "~").is_err());
     }
 
     #[test]

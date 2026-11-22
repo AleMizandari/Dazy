@@ -67,6 +67,13 @@ fn is_tls(session: &Session) -> bool {
         .is_some_and(|d| d.ssl_digest.is_some())
 }
 
+/// How rule evaluation ended, when a rule decided the request's fate.
+enum Outcome<'a> {
+    Allow,
+    /// Label for the log, status, body, and when to retry.
+    Refuse(&'static str, u16, &'a str, Option<Duration>),
+}
+
 fn ip_facts(ip: &IpInfo) -> IpFacts<'_> {
     IpFacts {
         country: ip.country().unwrap_or(""),
@@ -145,31 +152,59 @@ impl ProxyHttp for WafProxy {
                 h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
             };
             let matched = &mut ctx.matched_rules;
-            let mut limited = None;
+            let mut outcome = None;
             policy.rules.evaluate(&facts, |index, rule| {
                 if !matched.is_empty() {
                     matched.push(',');
                 }
                 matched.push_str(&rule.id);
-                if let Action::RateLimit(rl) = &policy.actions[index] {
-                    let key = rl.key(&self.limiter, &rule.id, &facts);
-                    if let Decision::Limited { retry_after } = self.limiter.check(key, &rl.limit) {
-                        limited = Some((rl.status, retry_after));
-                        return Flow::Stop;
+                match &policy.actions[index] {
+                    Action::Block(block) => {
+                        outcome = Some(Outcome::Refuse("blocked", block.status, &block.body, None));
+                        Flow::Stop
+                    }
+                    Action::Allow => {
+                        outcome = Some(Outcome::Allow);
+                        Flow::Stop
+                    }
+                    Action::Log => {
+                        info!(
+                            "rule {} matched: {} \"{} {}{}\" bot={}/{}",
+                            rule.id, facts.ip, facts.method, facts.host, facts.uri, facts.bot_score, facts.bot_class
+                        );
+                        Flow::Continue
+                    }
+                    Action::RateLimit(rl) => {
+                        let key = rl.key(&self.limiter, &rule.id, &facts);
+                        match self.limiter.check(key, &rl.limit) {
+                            Decision::Allow => Flow::Continue,
+                            Decision::Limited { retry_after } => {
+                                outcome = Some(Outcome::Refuse("rate-limited", rl.status, "", Some(retry_after)));
+                                Flow::Stop
+                            }
+                        }
                     }
                 }
-                Flow::Continue
             });
 
-            if let Some((status, retry_after)) = limited {
-                ctx.action = Some("rate-limited");
-                let mut resp = ResponseHeader::build(status, Some(2))?;
-                // whole seconds, rounded up so the client does not retry a moment too early
-                let secs = retry_after.as_millis().div_ceil(1000).max(1);
-                resp.insert_header(http::header::RETRY_AFTER, secs.to_string())?;
-                resp.insert_header(http::header::CONTENT_LENGTH, "0")?;
-                session.write_response_header(Box::new(resp), true).await?;
-                return Ok(true);
+            match outcome {
+                Some(Outcome::Refuse(label, status, body, retry_after)) => {
+                    ctx.action = Some(label);
+                    let mut resp = ResponseHeader::build(status, Some(3))?;
+                    if let Some(retry_after) = retry_after {
+                        // whole seconds, rounded up so the client does not retry a moment too early
+                        let secs = retry_after.as_millis().div_ceil(1000).max(1);
+                        resp.insert_header(http::header::RETRY_AFTER, secs.to_string())?;
+                    }
+                    resp.insert_header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")?;
+                    resp.insert_header(http::header::CONTENT_LENGTH, body.len().to_string())?;
+                    let body = Bytes::copy_from_slice(body.as_bytes());
+                    session.write_response_header(Box::new(resp), false).await?;
+                    session.write_response_body(Some(body), true).await?;
+                    return Ok(true);
+                }
+                Some(Outcome::Allow) => ctx.action = Some("allowed"),
+                None => {}
             }
         }
 

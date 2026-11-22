@@ -5,14 +5,17 @@
 # X-WAF-Rules header.
 #
 # Actions
-#   rate_limit   Count matching requests; refuse the ones over the limit.
+#   block        Refuse the request and stop.
+#                  status: 403   body: "Forbidden"
+#   allow        Let the request through and skip all remaining rules.
+#   log          Write a log line and continue with the next rule.
+#   rate_limit   Count matching requests; refuse the ones over the limit and stop.
 #                  requests: 100          allowed per period
 #                  period: 60             seconds
 #                  timeout: 0             seconds to keep refusing once over (default 0)
 #                  by: [ip]               one counter per: ip host path ja4 country asn
 #                                         user_agent header:<name>   (default [ip])
 #                  status: 429
-#   anything else is not implemented yet: the match is only recorded.
 #
 # Operators   eq ne lt le gt ge  contains  matches (regex)  wildcard  in {...}
 #             and or not xor  ( )
@@ -31,6 +34,29 @@
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
 rules:
+  - id: health-checks
+    description: Monitoring from our own network skips everything below
+    expression: ip.src in {10.0.0.0/8 192.168.0.0/16} and http.request.uri.path eq "/health"
+    action: allow
+
+  - id: scanner-paths
+    description: Probing for files that should never be requested
+    expression: >-
+      http.request.uri.path matches "(?i)\.(env|git|bak|sql)(/|$)"
+      or starts_with(http.request.uri.path, "/wp-admin")
+    action: block
+
+  - id: fake-browsers
+    description: Says it is a browser, proven otherwise by its TLS or HTTP/2 stack
+    expression: bot.class eq "spoofed-browser"
+    action: block
+    params: { status: 403, body: "Access denied\n" }
+
+  - id: bad-reputation
+    description: Watch first; switch to block once the matches look right
+    expression: ip.src.threat_score ge 80
+    action: log
+
   - id: login-attempts
     description: 5 login attempts a minute per client, then locked out for 10 minutes
     expression: http.request.uri.path eq "/login" and http.request.method eq "POST"
@@ -54,15 +80,3 @@ rules:
     expression: not ip.src.is_verified_bot
     action: rate_limit
     params: { requests: 1200, period: 60 }
-
-  - id: scanner-paths
-    description: Probing for files that should never be requested
-    expression: >-
-      http.request.uri.path matches "(?i)\.(env|git|bak|sql)(/|$)"
-      or starts_with(http.request.uri.path, "/wp-admin")
-    action: block
-
-  - id: bad-reputation
-    expression: ip.src.threat_score ge 80 or (ip.src.is_tor and http.request.method ne "GET")
-    action: challenge
-    enabled: false

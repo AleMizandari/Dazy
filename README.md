@@ -82,6 +82,11 @@ rules:
 ids go to the access log and the `X-WAF-Rules` request header. To add a field,
 extend `Facts` and `FIELDS` in `crates/rules/src/fields.rs`.
 
+Actions: `block` (refuse, default 403), `allow` (skip the remaining rules),
+`log` (record and continue) and `rate_limit`. Rules run in file order; `block`,
+`allow` and a tripped `rate_limit` end evaluation. An unknown action name is a
+load error.
+
 ### Rate limiting
 
 The `rate_limit` action counts the requests a rule matches and refuses the ones
