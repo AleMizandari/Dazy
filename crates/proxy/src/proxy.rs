@@ -1,8 +1,6 @@
-use crate::bot::{self, Verdict};
+use crate::actions::{Action, Policy};
 use crate::config::{Limits, UpstreamDefaults};
-use crate::fingerprint::ClientInfo;
 use crate::hostmap::{strip_port, HostMap};
-use crate::ipintel::{IpInfo, IpIntel};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,7 +14,11 @@ use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 use std::sync::Arc;
 use std::time::Duration;
-use waf_rules::{Facts, Flow, RuleSet};
+use waf_ratelimit::{Decision, RateLimiter};
+use waf_rules::{Facts, Flow, IpFacts};
+use waf_security::bot::{self, Verdict};
+use waf_security::ipintel::{flag, IpInfo, IpIntel};
+use waf_security::tls_fingerprint::ClientInfo;
 
 pub struct Site {
     pub lb: Arc<LoadBalancer<RoundRobin>>,
@@ -33,7 +35,8 @@ pub struct WafProxy {
     pub access_log: bool,
     pub ip_intel: Option<Arc<IpIntel>>,
     /// Swapped as a whole when the rules file changes.
-    pub rules: Option<Arc<ArcSwap<RuleSet>>>,
+    pub policy: Option<Arc<ArcSwap<Policy>>>,
+    pub limiter: Arc<RateLimiter>,
 }
 
 #[derive(Default)]
@@ -45,6 +48,8 @@ pub struct Ctx {
     ip: Option<IpInfo>,
     /// Ids of the rules this request matched, comma-separated.
     matched_rules: String,
+    /// What the rules did to this request, for the access log.
+    action: Option<&'static str>,
     connect_tries: u8,
     body_bytes: u64,
 }
@@ -60,6 +65,22 @@ fn is_tls(session: &Session) -> bool {
     session
         .digest()
         .is_some_and(|d| d.ssl_digest.is_some())
+}
+
+fn ip_facts(ip: &IpInfo) -> IpFacts<'_> {
+    IpFacts {
+        country: ip.country().unwrap_or(""),
+        asn: ip.asn,
+        threat_score: ip.threat,
+        is_tor: ip.has(flag::TOR),
+        is_proxy: ip.has(flag::PROXY | flag::RESIDENTIAL_PROXY),
+        is_vpn: ip.has(flag::VPN),
+        is_relay: ip.has(flag::RELAY),
+        is_datacenter: ip.has(flag::DATACENTER),
+        is_attacker: ip.has(flag::ATTACKER),
+        is_bot: ip.has(flag::BOT),
+        is_verified_bot: ip.has(flag::GOOD_BOT),
+    }
 }
 
 fn client_info(session: &Session) -> Option<&ClientInfo> {
@@ -94,8 +115,8 @@ impl ProxyHttp for WafProxy {
         }
         ctx.bot = Some(verdict);
 
-        if let Some(rules) = &self.rules {
-            let rules = rules.load();
+        if let Some(policy) = &self.policy {
+            let policy = policy.load();
             let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let tls = client_info(session);
             let facts = Facts {
@@ -116,22 +137,40 @@ impl ProxyHttp for WafProxy {
                 headers: &req.headers,
                 ssl: is_tls(session),
                 ip: client_ip.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical()),
-                ip_info: ctx.ip.as_ref().map(IpInfo::as_facts),
+                ip_info: ctx.ip.as_ref().map(ip_facts),
                 bot_score: verdict.score,
                 bot_class: verdict.class,
                 ja3: tls.map_or("", |t| &t.ja3),
                 ja4: tls.map_or("", |t| &t.ja4),
                 h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
             };
-            // No actions exist yet: matches are recorded, the request carries on
             let matched = &mut ctx.matched_rules;
-            rules.evaluate(&facts, |rule| {
+            let mut limited = None;
+            policy.rules.evaluate(&facts, |index, rule| {
                 if !matched.is_empty() {
                     matched.push(',');
                 }
                 matched.push_str(&rule.id);
+                if let Action::RateLimit(rl) = &policy.actions[index] {
+                    let key = rl.key(&self.limiter, &rule.id, &facts);
+                    if let Decision::Limited { retry_after } = self.limiter.check(key, &rl.limit) {
+                        limited = Some((rl.status, retry_after));
+                        return Flow::Stop;
+                    }
+                }
                 Flow::Continue
             });
+
+            if let Some((status, retry_after)) = limited {
+                ctx.action = Some("rate-limited");
+                let mut resp = ResponseHeader::build(status, Some(2))?;
+                // whole seconds, rounded up so the client does not retry a moment too early
+                let secs = retry_after.as_millis().div_ceil(1000).max(1);
+                resp.insert_header(http::header::RETRY_AFTER, secs.to_string())?;
+                resp.insert_header(http::header::CONTENT_LENGTH, "0")?;
+                session.write_response_header(Box::new(resp), true).await?;
+                return Ok(true);
+            }
         }
 
         let host = request_host(req);
@@ -289,7 +328,7 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} rules={} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} rules={} action={} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
@@ -297,6 +336,7 @@ impl ProxyHttp for WafProxy {
             ctx.bot.map_or("-", |b| b.class),
             ctx.signals,
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
+            ctx.action.unwrap_or("-"),
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),

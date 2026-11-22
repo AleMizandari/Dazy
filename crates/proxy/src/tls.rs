@@ -1,6 +1,5 @@
 //! Downstream TLS: certificates are picked per connection from the ClientHello SNI.
 
-use crate::fingerprint;
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
 use log::error;
@@ -8,10 +7,24 @@ use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
-use pingora::tls::ssl::NameType;
+use pingora::tls::ssl::{ClientHello, NameType, Ssl};
 use pingora::tls::x509::X509;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use waf_security::tls_fingerprint::ClientInfo;
+
+type InfoIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
+
+/// Slot on each TLS connection where its fingerprints are kept during the handshake.
+static INFO_INDEX: LazyLock<InfoIndex> =
+    LazyLock::new(|| Ssl::new_ex_index().expect("allocate SSL ex_data index"));
+
+/// BoringSSL ClientHello hook: fingerprint and stash the result on the connection.
+pub fn on_client_hello(mut hello: ClientHello<'_>) {
+    if let Some(info) = ClientInfo::from_client_hello(hello.as_bytes()) {
+        hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(info));
+    }
+}
 
 pub struct CertKey {
     leaf: X509,
@@ -70,7 +83,7 @@ impl TlsAccept for SniResolver {
 
     /// Hands the fingerprints taken at ClientHello over to the HTTP layer.
     async fn handshake_complete_callback(&self, ssl: &TlsRef) -> Option<Arc<dyn Any + Send + Sync>> {
-        let info: Arc<dyn Any + Send + Sync> = fingerprint::client_info(ssl)?;
+        let info: Arc<dyn Any + Send + Sync> = ssl.ex_data(*INFO_INDEX).cloned()?;
         Some(info)
     }
 }

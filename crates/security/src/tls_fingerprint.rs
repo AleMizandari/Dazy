@@ -1,14 +1,8 @@
 //! TLS client fingerprints (JA3, JA4) computed from the raw ClientHello.
 
-use pingora::tls::hash::{hash, MessageDigest};
-use pingora::tls::ssl::{ClientHello, Ssl, SslRef};
+use boring::hash::{hash, MessageDigest};
 use std::fmt::Write;
-use std::sync::{Arc, LazyLock, OnceLock};
-
-type SslIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
-
-static INFO_INDEX: LazyLock<SslIndex> =
-    LazyLock::new(|| Ssl::new_ex_index().expect("allocate SSL ex_data index"));
+use std::sync::OnceLock;
 
 /// What we learned about a client connection. Shared by all requests on it.
 #[derive(Debug, Default)]
@@ -19,21 +13,16 @@ pub struct ClientInfo {
     pub h2: OnceLock<String>,
 }
 
-/// BoringSSL ClientHello hook: fingerprint and stash the result on the connection.
-pub fn on_client_hello(mut hello: ClientHello<'_>) {
-    let Some(parsed) = Hello::parse(hello.as_bytes()) else {
-        return;
-    };
-    let info = ClientInfo {
-        ja3: parsed.ja3(),
-        ja4: parsed.ja4(),
-        h2: OnceLock::new(),
-    };
-    hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(info));
-}
-
-pub fn client_info(ssl: &SslRef) -> Option<Arc<ClientInfo>> {
-    ssl.ex_data(*INFO_INDEX).cloned()
+impl ClientInfo {
+    /// `client_hello` is the handshake message body, without its 4-byte header.
+    pub fn from_client_hello(client_hello: &[u8]) -> Option<Self> {
+        let hello = Hello::parse(client_hello)?;
+        Some(Self {
+            ja3: hello.ja3(),
+            ja4: hello.ja4(),
+            h2: OnceLock::new(),
+        })
+    }
 }
 
 const EXT_SNI: u16 = 0;

@@ -130,7 +130,8 @@ impl RuleSet {
     }
 
     /// Calls `on_match` for each matching rule, in file order, until it returns [`Flow::Stop`].
-    pub fn evaluate(&self, facts: &Facts<'_>, mut on_match: impl FnMut(&Rule) -> Flow) {
+    /// The index is the rule's position in [`RuleSet::rules`].
+    pub fn evaluate(&self, facts: &Facts<'_>, mut on_match: impl FnMut(usize, &Rule) -> Flow) {
         if self.rules.is_empty() {
             return;
         }
@@ -139,9 +140,9 @@ impl RuleSet {
             ctx.set_field_value(field.as_ref(), (def.get)(facts))
                 .expect("field getter returns the registered type");
         }
-        for rule in &self.rules {
+        for (index, rule) in self.rules.iter().enumerate() {
             let matched = rule.filter.execute(&ctx).expect("rules share one scheme");
-            if matched && on_match(rule) == Flow::Stop {
+            if matched && on_match(index, rule) == Flow::Stop {
                 break;
             }
         }
@@ -196,7 +197,7 @@ mod tests {
         let set = RuleSet::from_yaml(&yaml).unwrap_or_else(|e| panic!("{expression}: {e}"));
         let headers = headers();
         let mut hit = false;
-        set.evaluate(&facts(&headers), |_| {
+        set.evaluate(&facts(&headers), |_, _| {
             hit = true;
             Flow::Continue
         });
@@ -276,7 +277,8 @@ rules:
         let f = facts(&headers);
 
         let mut seen = Vec::new();
-        set.evaluate(&f, |r| {
+        set.evaluate(&f, |i, r| {
+            assert_eq!(set.rules()[i].id, r.id);
             seen.push(r.id.clone());
             Flow::Continue
         });
@@ -284,7 +286,8 @@ rules:
         assert_eq!(set.rules()[1].params["status"], 403);
 
         let mut seen = Vec::new();
-        set.evaluate(&f, |r| {
+        set.evaluate(&f, |i, r| {
+            assert_eq!(set.rules()[i].id, r.id);
             seen.push(r.id.clone());
             Flow::Stop
         });

@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use waf_security::ipintel::IpIntelConfig;
 use std::net::IpAddr;
 
 #[derive(Debug, Deserialize)]
@@ -17,6 +18,8 @@ pub struct Config {
     /// IP reputation lookups. Omit the section to turn them off.
     #[serde(default)]
     pub ip_intel: Option<IpIntelConfig>,
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
     #[serde(default)]
     pub rules: Option<RulesConfig>,
@@ -31,6 +34,20 @@ pub struct RulesConfig {
     /// How often to check the file for changes and reload it. 0 = never.
     #[serde(default = "default_rules_reload_secs")]
     pub reload_secs: u64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Counters held in memory, across all `rate_limit` rules. The least recently
+    /// used are dropped beyond this.
+    pub max_keys: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self { max_keys: 1_000_000 }
+    }
 }
 
 fn default_rules_reload_secs() -> u64 {
@@ -142,43 +159,6 @@ impl Default for UpstreamDefaults {
             connect_retries: 1,
             health_check_interval_secs: 2,
             forward_fingerprints: true,
-        }
-    }
-}
-
-/// The provider API key is read from the `IPGEO_API_KEY` environment variable.
-#[derive(Debug, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct IpIntelConfig {
-    /// Shared cache across proxy nodes and restarts. Unset = memory only.
-    pub redis_url: Option<String>,
-    /// IPs held in process memory.
-    pub cache_entries: usize,
-    /// How long memory trusts an answer before re-checking Redis.
-    pub ram_ttl_secs: u64,
-    /// How long an answer is reused before the provider is asked again.
-    pub redis_ttl_secs: u64,
-    /// IPs waiting for a lookup; beyond this they are skipped and retried later.
-    pub queue_size: usize,
-    /// IPs per provider request.
-    pub batch_size: usize,
-    /// How long a batch waits to fill up.
-    pub batch_linger_ms: u64,
-    /// Hard cap on provider lookups, to bound cost during an attack.
-    pub max_lookups_per_minute: usize,
-}
-
-impl Default for IpIntelConfig {
-    fn default() -> Self {
-        Self {
-            redis_url: None,
-            cache_entries: 500_000,
-            ram_ttl_secs: 3600,
-            redis_ttl_secs: 7 * 24 * 3600,
-            queue_size: 10_000,
-            batch_size: 100,
-            batch_linger_ms: 50,
-            max_lookups_per_minute: 600,
         }
     }
 }

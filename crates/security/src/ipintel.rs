@@ -4,10 +4,7 @@
 //! background worker drains it in batches, asks Redis first (another node may already
 //! know) and the provider last, then stores the answer in both.
 
-use async_trait::async_trait;
 use log::{info, warn};
-use pingora::server::ShutdownWatch;
-use pingora::services::background::BackgroundService;
 use quick_cache::sync::Cache;
 use redis::aio::ConnectionManager;
 use serde::Deserialize;
@@ -15,14 +12,49 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
-
-use crate::config::IpIntelConfig;
 
 const API_URL: &str = "https://api.ipgeolocation.io/v3/ipgeo-bulk";
 const API_FIELDS: &str = "location.country_code2,asn.as_number,asn.type,security";
 const API_KEY_ENV: &str = "IPGEO_API_KEY";
+/// The provider API key is read from the `IPGEO_API_KEY` environment variable.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpIntelConfig {
+    /// Shared cache across proxy nodes and restarts. Unset = memory only.
+    pub redis_url: Option<String>,
+    /// IPs held in process memory.
+    pub cache_entries: usize,
+    /// How long memory trusts an answer before re-checking Redis.
+    pub ram_ttl_secs: u64,
+    /// How long an answer is reused before the provider is asked again.
+    pub redis_ttl_secs: u64,
+    /// IPs waiting for a lookup; beyond this they are skipped and retried later.
+    pub queue_size: usize,
+    /// IPs per provider request.
+    pub batch_size: usize,
+    /// How long a batch waits to fill up.
+    pub batch_linger_ms: u64,
+    /// Hard cap on provider lookups, to bound cost during an attack.
+    pub max_lookups_per_minute: usize,
+}
+
+impl Default for IpIntelConfig {
+    fn default() -> Self {
+        Self {
+            redis_url: None,
+            cache_entries: 500_000,
+            ram_ttl_secs: 3600,
+            redis_ttl_secs: 7 * 24 * 3600,
+            queue_size: 10_000,
+            batch_size: 100,
+            batch_linger_ms: 50,
+            max_lookups_per_minute: 600,
+        }
+    }
+}
+
 /// Bump when the stored format changes.
 const REDIS_PREFIX: &str = "waf:ip:1:";
 /// How long an IP waits before it may be queued again if its lookup got lost.
@@ -62,22 +94,6 @@ impl IpInfo {
 
     pub fn country(&self) -> Option<&str> {
         std::str::from_utf8(&self.country).ok().filter(|c| c.bytes().all(|b| b.is_ascii_uppercase()))
-    }
-
-    pub fn as_facts(&self) -> waf_rules::IpFacts<'_> {
-        waf_rules::IpFacts {
-            country: self.country().unwrap_or(""),
-            asn: self.asn,
-            threat_score: self.threat,
-            is_tor: self.has(flag::TOR),
-            is_proxy: self.has(flag::PROXY | flag::RESIDENTIAL_PROXY),
-            is_vpn: self.has(flag::VPN),
-            is_relay: self.has(flag::RELAY),
-            is_datacenter: self.has(flag::DATACENTER),
-            is_attacker: self.has(flag::ATTACKER),
-            is_bot: self.has(flag::BOT),
-            is_verified_bot: self.has(flag::GOOD_BOT),
-        }
     }
 
     /// Redis value: `flags:threat:country:asn`, e.g. `221:95:DE:60729`.
@@ -286,7 +302,7 @@ fn redis_key(ip: &IpAddr) -> String {
 }
 
 impl Worker {
-    pub async fn run(&self, mut shutdown: ShutdownWatch) {
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let Some(mut rx) = self.rx.lock().unwrap().take() else {
             return;
         };
@@ -404,13 +420,6 @@ impl Worker {
         }
         // Results come back in request order
         Ok(ips.iter().zip(items).filter_map(|(ip, item)| Some((*ip, item.into_info()?))).collect())
-    }
-}
-
-#[async_trait]
-impl BackgroundService for Worker {
-    async fn start(&self, shutdown: ShutdownWatch) {
-        self.run(shutdown).await
     }
 }
 

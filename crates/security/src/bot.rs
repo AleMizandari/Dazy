@@ -3,7 +3,7 @@
 //! Scores follow Cloudflare's convention: 1 = certainly automated, 99 = certainly human.
 //! Nothing is blocked here; the verdict is forwarded and logged for the layers above.
 
-use crate::fingerprint::ClientInfo;
+use crate::tls_fingerprint::ClientInfo;
 use crate::ipintel::{flag, IpInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2813,15 +2813,20 @@ dependencies = [
  "libc",
  "log",
  "pingora",
- "quick_cache",
- "redis",
- "reqwest",
  "serde",
- "serde_json",
  "serde_yaml",
  "tikv-jemallocator",
  "tokio",
+ "waf-ratelimit",
  "waf-rules",
+ "waf-security",
+]
+
+[[package]]
+name = "waf-ratelimit"
+version = "0.1.0"
+dependencies = [
+ "quick_cache",
 ]
 
 [[package]]
@@ -2832,6 +2837,20 @@ dependencies = [
  "serde",
  "serde_yaml",
  "wirefilter-engine",
+]
+
+[[package]]
+name = "waf-security"
+version = "0.1.0"
+dependencies = [
+ "boring",
+ "log",
+ "quick_cache",
+ "redis",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

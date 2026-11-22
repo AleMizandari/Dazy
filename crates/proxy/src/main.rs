@@ -1,12 +1,10 @@
-mod bot;
+mod actions;
 mod config;
 mod filter;
-mod fingerprint;
-mod h2fp;
+mod h2_capture;
 mod hostmap;
-mod ipintel;
 mod proxy;
-mod reload;
+mod services;
 mod tls;
 
 use clap::Parser;
@@ -24,6 +22,7 @@ use pingora::server::Server;
 use pingora::services::background::background_service;
 use std::sync::Arc;
 use std::time::Duration;
+use waf_security::{bot, ipintel};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -149,10 +148,10 @@ fn run(cli: Cli) -> Result<(), String> {
     // Loaded before the server starts so a bad rule fails -t instead of going live
     let rules = match &cfg.rules {
         Some(rc) => {
-            let loaded = reload::modified(&rc.path);
-            let set = waf_rules::RuleSet::load(&rc.path)?;
-            info!("rules: {} active from {}", set.len(), rc.path);
-            Some((Arc::new(arc_swap::ArcSwap::from_pointee(set)), loaded))
+            let loaded = services::modified(&rc.path);
+            let policy = actions::Policy::load(&rc.path)?;
+            info!("rules: {} active from {}", policy.rules.len(), rc.path);
+            Some((Arc::new(arc_swap::ArcSwap::from_pointee(policy)), loaded))
         }
         None => None,
     };
@@ -224,22 +223,22 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let ip_intel = ip_intel.map(|(intel, worker)| {
-        server.add_service(background_service("ip-intel", worker));
+        server.add_service(background_service("ip-intel", services::IpIntelService(worker)));
         intel
     });
 
-    let rules = rules.map(|(rules, loaded)| {
+    let policy = rules.map(|(policy, loaded)| {
         let rc = cfg.rules.as_ref().expect("rules imply their config");
         if rc.reload_secs > 0 {
-            let reloader = reload::RulesReloader {
+            let reloader = services::RulesReloader {
                 path: rc.path.clone(),
                 interval: Duration::from_secs(rc.reload_secs),
-                rules: rules.clone(),
+                policy: policy.clone(),
                 loaded,
             };
             server.add_service(background_service("rules-reload", reloader));
         }
-        rules
+        policy
     });
 
     let waf = proxy::WafProxy {
@@ -249,7 +248,8 @@ fn run(cli: Cli) -> Result<(), String> {
         upstream: cfg.upstream.clone(),
         access_log: cfg.server.access_log,
         ip_intel,
-        rules,
+        policy,
+        limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
@@ -258,7 +258,7 @@ fn run(cli: Cli) -> Result<(), String> {
     server_options.h2_idle_timeout = Some(Duration::from_secs(limits.h2_idle_timeout_secs));
     let mut http = pingora::proxy::http_proxy(&server.configuration, waf);
     http.server_options = Some(server_options);
-    let app = h2fp::FingerprintApp(Arc::new(http));
+    let app = h2_capture::FingerprintApp(Arc::new(http));
     let mut service = Service::new("waf-proxy".to_string(), app);
 
     let mut sock_opt = TcpSocketOptions::default();
@@ -274,7 +274,7 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("tls setup: {e}"))?;
         settings.enable_h2();
         settings.set_select_certificate_callback(|hello| {
-            fingerprint::on_client_hello(hello);
+            tls::on_client_hello(hello);
             Ok(())
         });
         service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);

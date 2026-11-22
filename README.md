@@ -6,11 +6,18 @@ that analyze traffic and manage the rules.
 
 ## Layout
 
+A modular monolith: one binary, built from crates that each own one concern and
+do not know about the proxy.
+
 ```
-crates/proxy/   reverse proxy engine (HTTP/HTTPS, TLS, routing, limits, fingerprints)
-crates/rules/   rule engine: Cloudflare-style expressions over request facts
-config/         waf.example.yaml — copy to waf.yaml
+crates/proxy/      the binary: Pingora glue, TLS, routing, config, rule actions
+crates/security/   who is the client: JA3/JA4 and HTTP/2 fingerprints, IP reputation, bot score
+crates/rules/      rule engine: Cloudflare-style expressions over request facts
+crates/ratelimit/  sliding-window rate limiter
+config/            waf.example.yaml, rules.example.yaml — copy and edit
 ```
+
+New concerns (caching, challenges, ...) get their own crate; `proxy` only wires them in.
 
 ## Run
 
@@ -71,10 +78,25 @@ rules:
     params: { status: 403 }
 ```
 
-`config/rules.example.yaml` lists every field and function. Actions are not
-implemented yet: matched rule ids go to the access log and the `X-WAF-Rules`
-request header. To add a field, extend `Facts` and `FIELDS` in
-`crates/rules/src/fields.rs`.
+`config/rules.example.yaml` lists every field, function and action. Matched rule
+ids go to the access log and the `X-WAF-Rules` request header. To add a field,
+extend `Facts` and `FIELDS` in `crates/rules/src/fields.rs`.
+
+### Rate limiting
+
+The `rate_limit` action counts the requests a rule matches and refuses the ones
+over the limit with `429` and `Retry-After`:
+
+```yaml
+  - id: login-attempts
+    expression: http.request.uri.path eq "/login" and http.request.method eq "POST"
+    action: rate_limit
+    params: { requests: 5, period: 60, timeout: 600, by: [ip] }
+```
+
+`by` picks what gets its own counter: `ip`, `host`, `path`, `ja4`, `country`,
+`asn`, `user_agent`, `header:<name>`, or several combined. Counters are exact,
+in memory, and per proxy node.
 
 ## Branches
 

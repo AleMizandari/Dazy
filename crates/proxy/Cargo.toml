@@ -8,7 +8,9 @@ name = "waf-proxy"
 path = "src/main.rs"
 
 [dependencies]
+waf-ratelimit = { path = "../ratelimit" }
 waf-rules = { path = "../rules" }
+waf-security = { path = "../security" }
 arc-swap = "1"
 pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }
 async-trait = "0.1"
@@ -22,10 +24,6 @@ bytes = "1"
 http = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-quick_cache = "0.6"
-redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

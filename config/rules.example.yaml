@@ -1,8 +1,18 @@
 # Rules are checked in order against every request. Expressions use Cloudflare's
 # rule language (wirefilter).
 #
-# Actions are not implemented yet: a match is recorded in the access log and sent
-# to the backend in the X-WAF-Rules header, and the request carries on.
+# Every match is recorded in the access log and sent to the backend in the
+# X-WAF-Rules header.
+#
+# Actions
+#   rate_limit   Count matching requests; refuse the ones over the limit.
+#                  requests: 100          allowed per period
+#                  period: 60             seconds
+#                  timeout: 0             seconds to keep refusing once over (default 0)
+#                  by: [ip]               one counter per: ip host path ja4 country asn
+#                                         user_agent header:<name>   (default [ip])
+#                  status: 429
+#   anything else is not implemented yet: the match is only recorded.
 #
 # Operators   eq ne lt le gt ge  contains  matches (regex)  wildcard  in {...}
 #             and or not xor  ( )
@@ -21,11 +31,29 @@
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
 rules:
-  - id: login-bots
-    description: Automated clients on the login page
-    expression: http.request.uri.path eq "/login" and bot.score lt 30
-    action: block
-    params: { status: 403 }
+  - id: login-attempts
+    description: 5 login attempts a minute per client, then locked out for 10 minutes
+    expression: http.request.uri.path eq "/login" and http.request.method eq "POST"
+    action: rate_limit
+    params: { requests: 5, period: 60, timeout: 600 }
+
+  - id: bots-slow-lane
+    description: Likely-automated clients get a much smaller budget than people
+    expression: bot.score lt 30 and not ip.src.is_verified_bot
+    action: rate_limit
+    params: { requests: 30, period: 60 }
+
+  - id: per-fingerprint
+    description: Catches a botnet that rotates IPs but shares one TLS stack
+    expression: ssl and bot.score lt 50
+    action: rate_limit
+    params: { requests: 600, period: 60, by: [ja4, host] }
+
+  - id: everyone
+    description: Ceiling for any single client
+    expression: not ip.src.is_verified_bot
+    action: rate_limit
+    params: { requests: 1200, period: 60 }
 
   - id: scanner-paths
     description: Probing for files that should never be requested
@@ -37,9 +65,4 @@ rules:
   - id: bad-reputation
     expression: ip.src.threat_score ge 80 or (ip.src.is_tor and http.request.method ne "GET")
     action: challenge
-
-  - id: api-from-datacenters
-    expression: http.host eq "api.example.com" and ip.src.is_datacenter and not ip.src.is_verified_bot
-    action: rate_limit
-    params: { requests: 60, per_seconds: 60 }
     enabled: false

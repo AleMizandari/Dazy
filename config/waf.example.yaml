@@ -40,6 +40,10 @@ rules:
   path: config/rules.yaml
   reload_secs: 2                      # 0 = load once at startup
 
+# Memory bound for `rate_limit` rules (one counter per client per rule).
+rate_limit:
+  max_keys: 1000000
+
 # IP reputation (ipgeolocation.io). Needs IPGEO_API_KEY in the environment.
 # Remove this section to turn it off.
 ip_intel:
