@@ -1,4 +1,5 @@
 mod actions;
+mod balancer;
 mod config;
 mod filter;
 mod h2_capture;
@@ -13,7 +14,6 @@ use hostmap::HostMap;
 use log::{info, warn};
 use pingora::apps::HttpServerOptions;
 use pingora::lb::health_check::TcpHealthCheck;
-use pingora::lb::LoadBalancer;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::TcpSocketOptions;
 use pingora::services::listening::Service;
@@ -192,25 +192,24 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut default_site = None;
     for (i, sc) in cfg.sites.iter().enumerate() {
         let sni = sc.upstream_sni.clone().unwrap_or_else(|| sc.hosts[0].clone());
-        let mut lb = LoadBalancer::try_from_iter(sc.upstreams.iter().map(String::as_str))
-            .map_err(|e| format!("sites[{i}]: bad upstream address: {e}"))?;
-        let hc = if sc.upstream_tls {
-            TcpHealthCheck::new_tls(&sni)
-        } else {
-            TcpHealthCheck::new()
+        let health = balancer::HealthCheck {
+            check: if sc.upstream_tls {
+                TcpHealthCheck::new_tls(&sni)
+            } else {
+                TcpHealthCheck::new()
+            },
+            interval: Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)),
         };
-        lb.set_health_check(hc);
-        lb.health_check_frequency =
-            Some(Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)));
-        let health = background_service(&format!("health-check-{i}"), lb);
+        let name = format!("health-check-{i}");
+        let lb = balancer::Balancer::start(sc.load_balancing, &sc.upstreams, health, &name, &mut server)
+            .map_err(|e| format!("sites[{i}]: {e}"))?;
 
         let site = Arc::new(proxy::Site {
-            lb: health.task(),
+            lb,
             upstream_tls: sc.upstream_tls,
             upstream_sni: sni,
             force_https: sc.force_https,
         });
-        server.add_service(health);
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
             if !sites.insert(host, site.clone()) {

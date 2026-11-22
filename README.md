@@ -28,6 +28,20 @@ cargo build --release
 ./target/release/waf-proxy -c config/waf.yaml
 ```
 
+## Load balancing
+
+Per site: `round_robin` (default), `random`, or `ip_hash` (a client IP sticks to
+one backend). All three honour weights and skip backends that fail health checks.
+
+```yaml
+sites:
+  - hosts: ["example.com"]
+    load_balancing: random
+    upstreams:
+      - { addr: "10.0.0.1:8080", weight: 3 }
+      - "10.0.0.2:8080"
+```
+
 ## Client fingerprints
 
 Computed per connection and sent to the backend as request headers

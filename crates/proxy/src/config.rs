@@ -168,8 +168,10 @@ impl Default for UpstreamDefaults {
 pub struct SiteConfig {
     /// Exact names or `*.example.com` wildcards.
     pub hosts: Vec<String>,
-    /// `host:port` backends, load-balanced round-robin.
-    pub upstreams: Vec<String>,
+    /// Backends: `"host:port"`, or `{ addr: "host:port", weight: 3 }`.
+    pub upstreams: Vec<UpstreamConfig>,
+    #[serde(default)]
+    pub load_balancing: LoadBalancing,
     #[serde(default)]
     pub upstream_tls: bool,
     /// SNI / Host verification name for TLS upstreams. Defaults to the first host.
@@ -183,6 +185,53 @@ pub struct SiteConfig {
     pub default: bool,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum UpstreamConfig {
+    Addr(String),
+    Weighted(WeightedUpstream),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightedUpstream {
+    pub addr: String,
+    /// Share of traffic relative to the other upstreams. 0 = configured but idle.
+    #[serde(default = "one")]
+    pub weight: usize,
+}
+
+impl UpstreamConfig {
+    pub fn addr(&self) -> &str {
+        match self {
+            Self::Addr(addr) => addr,
+            Self::Weighted(w) => &w.addr,
+        }
+    }
+
+    pub fn weight(&self) -> usize {
+        match self {
+            Self::Addr(_) => 1,
+            Self::Weighted(w) => w.weight,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalancing {
+    /// Take turns.
+    #[default]
+    RoundRobin,
+    Random,
+    /// The same client IP always goes to the same backend.
+    IpHash,
+}
+
+fn one() -> usize {
+    1
 }
 
 #[derive(Debug, Deserialize)]

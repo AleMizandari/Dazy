@@ -58,7 +58,10 @@ ip_intel:
 
 sites:
   - hosts: ["example.com", "*.example.com"]
-    upstreams: ["127.0.0.1:8080", "127.0.0.1:8081"]
+    load_balancing: round_robin    # round_robin (default), random, ip_hash (sticky per client IP)
+    upstreams:
+      - { addr: "127.0.0.1:8080", weight: 3 }   # gets 3 of every 4 requests
+      - "127.0.0.1:8081"                        # weight 1
     force_https: true
     default: true                  # also serves unknown Host / SNI
     tls:

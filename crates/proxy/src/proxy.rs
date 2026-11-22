@@ -1,4 +1,5 @@
 use crate::actions::{Action, Policy};
+use crate::balancer::Balancer;
 use crate::config::{Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use arc_swap::ArcSwap;
@@ -6,8 +7,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::lb::selection::RoundRobin;
-use pingora::lb::LoadBalancer;
 use pingora::protocols::ALPN;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
@@ -21,7 +20,7 @@ use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::tls_fingerprint::ClientInfo;
 
 pub struct Site {
-    pub lb: Arc<LoadBalancer<RoundRobin>>,
+    pub lb: Balancer,
     pub upstream_tls: bool,
     pub upstream_sni: String,
     pub force_https: bool,
@@ -267,9 +266,10 @@ impl ProxyHttp for WafProxy {
         Ok(())
     }
 
-    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let site = ctx.site.as_ref().expect("site is set by request_filter");
-        let Some(backend) = site.lb.select(b"", 256) else {
+        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        let Some(backend) = site.lb.select(client_ip) else {
             return Error::e_explain(ErrorType::HTTPStatus(502), "no healthy upstream");
         };
 
