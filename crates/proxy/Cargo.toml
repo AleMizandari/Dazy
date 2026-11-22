@@ -22,6 +22,7 @@ env_logger = "0.11"
 boring = "5"
 bytes = "1"
 http = "1"
+flate2 = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

@@ -2,6 +2,7 @@ import { Recorder } from './behavior';
 import { solve } from './challenge';
 import { collect } from './collect';
 import { fromBase64Url, seal, toBase64Url } from './crypto';
+import { callers, watchCallers } from './signals/callers';
 import type { Config } from './types';
 
 const WIRE_VERSION = 1;
@@ -49,6 +50,7 @@ function main(): void {
     const started = Date.now();
     const recorder = new Recorder();
     recorder.start();
+    watchCallers();
 
     // The server may replace these in any response, so a captured key soon stops working.
     let key = fromBase64Url(cfg.key);
@@ -109,7 +111,7 @@ function main(): void {
             if (stopped || beats >= MAX_BEATS) return;
             if (document.visibilityState === 'visible') {
                 beats += 1;
-                await post('beat', { behaviour: recorder.flush() });
+                await post('beat', { behaviour: recorder.flush(), callers: callers() });
             }
             beat(interval);
         }, delay);

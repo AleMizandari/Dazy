@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use waf_security::ipintel::IpIntelConfig;
+use waf_security::sensor::SensorConfig;
 use std::net::IpAddr;
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +19,10 @@ pub struct Config {
     /// IP reputation lookups. Omit the section to turn them off.
     #[serde(default)]
     pub ip_intel: Option<IpIntelConfig>,
+    /// Browser sensor: a script added to HTML pages that reports from inside the
+    /// browser. Omit the section to turn it off.
+    #[serde(default)]
+    pub sensor: Option<SensorConfig>,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.

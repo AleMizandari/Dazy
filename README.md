@@ -11,7 +11,7 @@ do not know about the proxy.
 
 ```
 crates/proxy/      the binary: Pingora glue, TLS, routing, config, rule actions
-crates/security/   who is the client: JA3/JA4 and HTTP/2 fingerprints, IP reputation, bot score
+crates/security/   who is the client: fingerprints, IP reputation, sensor report analysis, bot score
 crates/rules/      rule engine: Cloudflare-style expressions over request facts
 crates/ratelimit/  sliding-window rate limiter
 sensor/            browser script: raw client signals, sealed and reported to the proxy
@@ -27,6 +27,29 @@ cp config/waf.example.yaml config/waf.yaml
 cargo build --release
 ./target/release/waf-proxy -c config/waf.yaml -t   # validate config
 ./target/release/waf-proxy -c config/waf.yaml
+```
+
+## Browser sensor
+
+Optional (`sensor` in the config). The proxy adds a script tag to HTML pages; the
+script (`sensor/`) reports raw facts from inside the browser, sealed under a key
+that changes with every report. The proxy checks the report three ways:
+
+- against what it saw itself: User-Agent and client-hint headers, TLS stack,
+  language, and the time zone of the client's address;
+- against itself: the page, an iframe and a worker must tell the same story, and
+  the JavaScript engine, platform, GPU and fonts must fit the browser claimed;
+- against how people behave: scripted events, clicks with no pointer movement,
+  ruler-straight mouse paths, metronome typing.
+
+The outcome moves the bot score: `verified-browser` (90, or 95 once a person is
+seen using the page), `suspicious-client`, `inconsistent-client` (3),
+`automated-browser` (1), or `no-sensor` for a client that keeps loading pages and
+never runs the script. Findings reach the backend in `X-Bot-Sensor` and rules as
+`sensor.status` and `sensor.findings`. API endpoints are left alone.
+
+```sh
+cd sensor && npm install && npm run build
 ```
 
 ## API endpoints

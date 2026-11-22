@@ -1,0 +1,386 @@
+//! Server side of the browser sensor: hands out per-page keys, opens the sealed
+//! reports that come back, and keeps what they showed about each visitor.
+//!
+//! Nothing the script says is trusted. A report is checked against what the server
+//! itself saw of the client, and a client that is given the script and never
+//! answers is noticed too.
+
+mod analysis;
+
+pub use analysis::{Finding, Kind, ServerView, Severity};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use hmac::{Hmac, Mac};
+use quick_cache::sync::Cache;
+use serde::Deserialize;
+use sha2::Sha256;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SECRET_ENV: &str = "WAF_SENSOR_SECRET";
+/// The script contains this once; it is replaced with the page's config.
+pub const CONFIG_MARKER: &str = "%%WAF_SENSOR_CONFIG%%";
+pub const COOKIE_NAME: &str = "__waf_sid";
+/// Pages of one visitor that can report at the same time (open tabs).
+const MAX_PAGES: usize = 4;
+/// Reports are a few kilobytes; anything much larger is not from the script.
+pub const MAX_REPORT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SensorConfig {
+    /// The built script, `sensor/dist/sensor.js`.
+    pub script: String,
+    /// How long a client may hold the script without reporting before it counts
+    /// as not running it.
+    pub grace_secs: u64,
+    /// Milliseconds between heartbeats from an open page.
+    pub interval_ms: u64,
+    /// Visitors tracked in memory.
+    pub max_sessions: usize,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        Self {
+            script: "sensor/dist/sensor.js".into(),
+            grace_secs: 15,
+            interval_ms: 30_000,
+            max_sessions: 500_000,
+        }
+    }
+}
+
+/// Where a visitor stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outcome {
+    /// Reported, and nothing was wrong.
+    Clean,
+    /// One medium finding.
+    Odd,
+    /// Several medium findings.
+    Suspicious,
+    /// A strong contradiction between sources.
+    Inconsistent,
+    /// Strong evidence of a driven or modified browser.
+    Automation,
+    /// Was given the script repeatedly and never reported.
+    Missing,
+}
+
+impl Outcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Clean => "clean",
+            Outcome::Odd => "odd",
+            Outcome::Suspicious => "suspicious",
+            Outcome::Inconsistent => "inconsistent",
+            Outcome::Automation => "automation",
+            Outcome::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assessment {
+    pub outcome: Outcome,
+    pub findings: Vec<Finding>,
+    /// A person was seen using a page.
+    pub human_input: bool,
+}
+
+impl Assessment {
+    fn from_findings(findings: Vec<Finding>, human_input: bool) -> Self {
+        let strong = |kind: Kind| findings.iter().any(|f| f.severity == Severity::Strong && f.kind == kind);
+        let mediums = findings.iter().filter(|f| f.severity == Severity::Medium).count();
+        let outcome = if strong(Kind::Automation) || strong(Kind::Behaviour) {
+            Outcome::Automation
+        } else if strong(Kind::Mismatch) {
+            Outcome::Inconsistent
+        } else if mediums >= 2 {
+            Outcome::Suspicious
+        } else if mediums == 1 {
+            Outcome::Odd
+        } else {
+            Outcome::Clean
+        };
+        Self { outcome, findings, human_input }
+    }
+
+    pub fn finding_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.findings.iter().map(|f| f.name)
+    }
+}
+
+/// One page load that was handed the script.
+struct Page {
+    nonce: String,
+    last_seq: u32,
+    /// Hash of the TLS fingerprint and User-Agent the script was served to.
+    served_to: u64,
+    touch_device: bool,
+}
+
+struct Session {
+    created: Instant,
+    /// HTML pages that got the script tag.
+    pages_tagged: u32,
+    /// Times the script itself was fetched.
+    scripts_served: u32,
+    first_script: Option<Instant>,
+    pages: Vec<Page>,
+    findings: Vec<Finding>,
+    human_input: bool,
+    reports: u32,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            created: Instant::now(),
+            pages_tagged: 0,
+            scripts_served: 0,
+            first_script: None,
+            pages: Vec::new(),
+            findings: Vec::new(),
+            human_input: false,
+            reports: 0,
+        }
+    }
+}
+
+/// Why a report was turned away. Deliberately not sent to the client.
+#[derive(Debug, PartialEq)]
+pub enum Rejected {
+    Malformed,
+    UnknownSession,
+    /// No key of this session opens it: forged, or sealed for a page long gone.
+    Unopenable,
+    /// Same or lower sequence number than one already seen.
+    Replayed,
+}
+
+pub struct Sensor {
+    secret: [u8; 32],
+    sessions: Cache<String, Arc<Mutex<Session>>>,
+    hasher: RandomState,
+    grace: Duration,
+    interval_ms: u64,
+    /// The script, split around the config marker.
+    script: (String, String),
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes).expect("operating system randomness");
+    bytes
+}
+
+impl Sensor {
+    pub fn new(cfg: &SensorConfig) -> Result<Self, String> {
+        let script = std::fs::read_to_string(&cfg.script)
+            .map_err(|e| format!("sensor.script {}: {e} (build it with `npm run build` in sensor/)", cfg.script))?;
+        let secret = match std::env::var(SECRET_ENV) {
+            Ok(hex) => parse_secret(&hex).ok_or_else(|| format!("{SECRET_ENV} must be 64 hex characters"))?,
+            // Fine for one node; sessions do not survive a restart
+            Err(_) => random(),
+        };
+        Self::with(cfg, &script, secret)
+    }
+
+    fn with(cfg: &SensorConfig, script: &str, secret: [u8; 32]) -> Result<Self, String> {
+        let (before, after) = script
+            .split_once(CONFIG_MARKER)
+            .filter(|(_, after)| !after.contains(CONFIG_MARKER))
+            .ok_or("sensor script must contain the config marker exactly once")?;
+        Ok(Self {
+            secret,
+            sessions: Cache::new(cfg.max_sessions.max(1)),
+            hasher: RandomState::new(),
+            grace: Duration::from_secs(cfg.grace_secs),
+            interval_ms: cfg.interval_ms,
+            script: (before.to_string(), after.to_string()),
+        })
+    }
+
+    fn mac(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.secret).expect("any key length");
+        mac.update(label.as_bytes());
+        for part in parts {
+            // length-prefixed, so two different splits can never collide
+            mac.update(&(part.len() as u32).to_be_bytes());
+            mac.update(part);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    /// The key for one report. Derived, never stored: each report of each page has its own.
+    fn report_key(&self, sid: &str, nonce: &str, seq: u32) -> [u8; 32] {
+        self.mac("report-key", &[sid.as_bytes(), nonce.as_bytes(), &seq.to_be_bytes()])
+    }
+
+    fn session(&self, sid: &str) -> Arc<Mutex<Session>> {
+        self.sessions
+            .get_or_insert_with(sid, || Ok::<_, ()>(Arc::new(Mutex::new(Session::new()))))
+            .expect("infallible")
+    }
+
+    /// A fresh visitor id and the cookie value carrying it. The value is signed, so a
+    /// client cannot invent ids, only present one it was given.
+    pub fn new_visitor(&self) -> (String, String) {
+        let sid = B64.encode(random::<16>());
+        let tag = B64.encode(&self.mac("cookie", &[sid.as_bytes()])[..12]);
+        let cookie = format!("{sid}.{tag}");
+        (sid, cookie)
+    }
+
+    /// The visitor id in a cookie value, if we issued it.
+    pub fn visitor<'a>(&self, cookie: &'a str) -> Option<&'a str> {
+        let (sid, tag) = cookie.split_once('.')?;
+        let expected = B64.encode(&self.mac("cookie", &[sid.as_bytes()])[..12]);
+        // not secret-dependent timing: both sides are public to the holder
+        (tag == expected).then_some(sid)
+    }
+
+    /// An HTML page went out with the script tag in it.
+    pub fn page_tagged(&self, sid: &str) {
+        self.session(sid).lock().unwrap().pages_tagged += 1;
+    }
+
+    fn served_to(&self, view: &ServerView) -> u64 {
+        // Only the cipher-list part of JA4: the rest changes between a browser's own
+        // connections, since a resumed TLS session carries an extra extension.
+        let tls_stack = view.ja4.split('_').nth(1).unwrap_or("");
+        self.hasher.hash_one((tls_stack, view.user_agent))
+    }
+
+    /// The script for one page load, with its own key, nonce and challenge inside.
+    pub fn script_for(&self, sid: &str, view: &ServerView) -> String {
+        let nonce = B64.encode(random::<9>());
+        let challenge_text = B64.encode(random::<6>());
+        let seed = u32::from_le_bytes(random());
+        let config = serde_json::json!({
+            "sid": sid,
+            "key": B64.encode(self.report_key(sid, &nonce, 1)),
+            "nonce": nonce,
+            "interval": self.interval_ms,
+            "challenge": { "text": challenge_text, "seed": seed },
+        });
+
+        let session = self.session(sid);
+        let mut s = session.lock().unwrap();
+        s.scripts_served += 1;
+        s.first_script.get_or_insert_with(Instant::now);
+        if s.pages.len() >= MAX_PAGES {
+            s.pages.remove(0);
+        }
+        s.pages.push(Page {
+            nonce,
+            last_seq: 0,
+            served_to: self.served_to(view),
+            touch_device: false,
+        });
+        drop(s);
+
+        let (before, after) = &self.script;
+        format!("{before}{}{after}", B64.encode(config.to_string()))
+    }
+
+    /// Opens and judges a report. On success returns the JSON to answer with, which
+    /// carries the key the next report must use.
+    pub fn receive(&self, body: &str, view: &ServerView) -> Result<String, Rejected> {
+        let mut parts = body.splitn(4, '.');
+        let (Some("1"), Some(sid), Some(seq), Some(blob)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return Err(Rejected::Malformed);
+        };
+        let seq: u32 = seq.parse().map_err(|_| Rejected::Malformed)?;
+        let sealed = B64.decode(blob).map_err(|_| Rejected::Malformed)?;
+        if sealed.len() < 12 + 16 {
+            return Err(Rejected::Malformed);
+        }
+        let session = self.sessions.get(sid).ok_or(Rejected::UnknownSession)?;
+        let mut s = session.lock().unwrap();
+
+        // The nonce is inside the sealed part, so try each open page's key
+        let aad = format!("{sid}.{seq}");
+        let opened = s.pages.iter().enumerate().find_map(|(i, page)| {
+            let key = self.report_key(sid, &page.nonce, seq);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+            let payload = Payload { msg: &sealed[12..], aad: aad.as_bytes() };
+            cipher.decrypt(Nonce::from_slice(&sealed[..12]), payload).ok().map(|plain| (i, plain))
+        });
+        let Some((index, plain)) = opened else {
+            return Err(Rejected::Unopenable);
+        };
+        let report: serde_json::Value = serde_json::from_slice(&plain).map_err(|_| Rejected::Malformed)?;
+        let page = &mut s.pages[index];
+        if seq <= page.last_seq {
+            return Err(Rejected::Replayed);
+        }
+        if report["seq"].as_u64() != Some(seq as u64) || report["nonce"].as_str() != Some(page.nonce.as_str()) {
+            return Err(Rejected::Malformed);
+        }
+        page.last_seq = seq;
+
+        let result = analysis::analyze(&report, view, page.touch_device);
+        page.touch_device = result.touch_device;
+        let moved = page.served_to != self.served_to(view);
+        let next_key = self.report_key(sid, &page.nonce, seq + 1);
+
+        s.reports += 1;
+        s.human_input |= result.human_input;
+        for finding in result.findings {
+            if !s.findings.iter().any(|f| f.name == finding.name) {
+                s.findings.push(finding);
+            }
+        }
+        // The script ran somewhere other than the client it was served to
+        if moved && !s.findings.iter().any(|f| f.name == "session-moved") {
+            s.findings.push(Finding {
+                name: "session-moved",
+                kind: Kind::Mismatch,
+                severity: Severity::Strong,
+            });
+        }
+        Ok(serde_json::json!({ "key": B64.encode(next_key) }).to_string())
+    }
+
+    /// What is known about a visitor right now. `None` while there is nothing to say:
+    /// a new visitor, or one still within the time allowed to report.
+    pub fn assess(&self, sid: &str) -> Option<Assessment> {
+        let session = self.sessions.get(sid)?;
+        let s = session.lock().unwrap();
+        if s.reports > 0 {
+            return Some(Assessment::from_findings(s.findings.clone(), s.human_input));
+        }
+        // Fetching the script twice without ever running it, or loading page after page
+        // without fetching it at all, is not how a browser behaves. One miss is allowed:
+        // people do close a tab before it finishes loading.
+        let held_script = s.scripts_served >= 2 && s.first_script.is_some_and(|t| t.elapsed() > self.grace);
+        let ignored_tag = s.scripts_served == 0 && s.pages_tagged >= 3 && s.created.elapsed() > self.grace;
+        (held_script || ignored_tag).then(|| Assessment {
+            outcome: Outcome::Missing,
+            findings: Vec::new(),
+            human_input: false,
+        })
+    }
+}
+
+fn parse_secret(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests;

@@ -32,6 +32,8 @@
 #   ip.src.is_datacenter  ip.src.is_attacker  ip.src.is_bot  ip.src.is_verified_bot
 #   bot.score (1 = automated, 99 = human)  bot.class
 #   tls.ja3  tls.ja4  http2.fingerprint
+#   sensor.status (none pending clean odd suspicious inconsistent automation missing)
+#   any(sensor.findings[*] eq "webdriver")
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
 rules:

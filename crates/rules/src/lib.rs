@@ -190,6 +190,8 @@ mod tests {
             ja3: "375c6162a492dfbf2795909110ce8424",
             ja4: "t13d1516h2_8daaf6152771_02713d6af862",
             h2_fingerprint: "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
+            sensor_status: "automation",
+            sensor_findings: &["webdriver", "timezone-ip-mismatch"],
         }
     }
 
@@ -240,6 +242,7 @@ mod tests {
             r#"ip.src.known and ip.src.is_tor and ip.src.threat_score ge 80 and not ip.src.is_vpn"#,
             r#"bot.score lt 30 and bot.class eq "spoofed-browser""#,
             r#"tls.ja4 contains "_8daaf6152771_" and http2.fingerprint contains "m,a,s,p""#,
+            r#"sensor.status in {"automation" "inconsistent"} and any(sensor.findings[*] eq "webdriver")"#,
             r#"device.type eq "mobile" and device.os eq "ios" and device.browser eq "safari""#,
             r#"(bot.score lt 5 or ip.src.is_attacker) and not http.request.uri.path in {"/health"}"#,
         ] {
@@ -251,6 +254,7 @@ mod tests {
             r#"ip.src in {10.0.0.0/8}"#,
             r#"http.request.headers["missing"][0] eq "x""#,
             r#"any(http.request.headers["x-tag"][*] eq "three")"#,
+            r#"any(sensor.findings[*] eq "selenium")"#,
         ] {
             assert!(!matches(expr), "{expr}");
         }

@@ -31,6 +31,8 @@ import { internationalization } from './signals/internationalization';
 import { languages } from './signals/languages';
 import { iframe } from './signals/iframe';
 import { worker } from './signals/worker';
+import { callers } from './signals/callers';
+import { speed } from './signals/speed';
 
 /// A slow or hanging API must not hold the whole report back.
 const SIGNAL_TIMEOUT_MS = 2500;
@@ -38,10 +40,10 @@ const SIGNAL_TIMEOUT_MS = 2500;
 const SIGNALS: Record<string, () => unknown> = {
     // automation
     webdriver, webdriverWritable, selenium: hasSeleniumProperties, playwright,
-    navigatorDescriptors: navigatorPropertyDescriptors, tamper,
+    navigatorDescriptors: navigatorPropertyDescriptors, tamper, callers,
     // device
     userAgent, platform, cpuCount, memory, screen: screenResolution, mediaDevices: multimediaDevices,
-    mediaQueries, navigator: navigatorExtras,
+    mediaQueries, navigator: navigatorExtras, speed,
     // browser
     features: browserFeatures, plugins, extensions: browserExtensions, clientHints: highEntropyValues,
     etsl, maths, toSourceError,

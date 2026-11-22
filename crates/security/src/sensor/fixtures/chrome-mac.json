@@ -1,0 +1,317 @@
+{
+ "v": 1,
+ "kind": "init",
+ "seq": 1,
+ "nonce": "f98db3d46c027f77",
+ "time": 1795391172263,
+ "uptime": 313,
+ "path": "/inline",
+ "signals": {
+  "webdriver": false,
+  "webdriverWritable": false,
+  "selenium": false,
+  "playwright": false,
+  "navigatorDescriptors": "11111",
+  "tamper": {
+   "native": "11111111111111111111",
+   "ownToString": "00000000000000000000",
+   "navigatorOwnProps": 0,
+   "webdriverOnPrototype": true,
+   "notificationPermission": "default/prompt",
+   "chromeKeys": "app,csi,loadTimes"
+  },
+  "callers": {
+   "calls": 0,
+   "anonymous": 0,
+   "frameworks": [],
+   "watching": true
+  },
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/151.0.0.0 Safari/537.36",
+  "platform": "MacIntel",
+  "cpuCount": 14,
+  "memory": 16,
+  "screen": {
+   "width": 800,
+   "height": 600,
+   "pixelDepth": 24,
+   "colorDepth": 24,
+   "availableWidth": 800,
+   "availableHeight": 600,
+   "innerWidth": 756,
+   "innerHeight": 469,
+   "hasMultipleDisplays": false
+  },
+  "mediaDevices": {
+   "speakers": 1,
+   "microphones": 1,
+   "webcams": 1
+  },
+  "mediaQueries": {
+   "prefersColorScheme": "dark",
+   "prefersReducedMotion": false,
+   "prefersReducedTransparency": false,
+   "colorGamut": "srgb",
+   "pointer": "fine",
+   "anyPointer": "fine",
+   "hover": true,
+   "anyHover": true,
+   "colorDepth": 8
+  },
+  "navigator": {
+   "vendor": "Google Inc.",
+   "productSub": "20030107",
+   "maxTouchPoints": 0,
+   "pdfViewerEnabled": true,
+   "cookieEnabled": true,
+   "doNotTrack": "NA",
+   "devicePixelRatio": 1,
+   "outerWidth": 756,
+   "outerHeight": 556,
+   "timezoneOffset": -240,
+   "connection": {
+    "type": "4g",
+    "rtt": 100,
+    "downlink": 1.55,
+    "saveData": false
+   },
+   "historyLength": 1,
+   "hasFocus": true,
+   "visibility": "visible",
+   "hasReferrer": false
+  },
+  "speed": {
+   "integerMs": 1.4,
+   "floatMs": 1.7,
+   "timerStepMs": 0.1
+  },
+  "features": {
+   "bitmask": "1000111100010111100111111111",
+   "chrome": true,
+   "brave": false,
+   "applePaySupport": false,
+   "opera": false,
+   "serial": true,
+   "attachShadow": true,
+   "caches": true,
+   "webAssembly": true,
+   "buffer": false,
+   "showModalDialog": false,
+   "safari": false,
+   "webkitPrefixedFunction": true,
+   "mozPrefixedFunction": false,
+   "usb": true,
+   "browserCapture": true,
+   "paymentRequestUpdateEvent": true,
+   "pressureObserver": true,
+   "audioSession": false,
+   "selectAudioOutput": false,
+   "barcodeDetector": true,
+   "battery": true,
+   "devicePosture": true,
+   "documentPictureInPicture": true,
+   "eyeDropper": true,
+   "editContext": true,
+   "fencedFrame": true,
+   "sanitizer": true,
+   "otpCredential": true
+  },
+  "plugins": {
+   "isValidPluginArray": true,
+   "pluginCount": 5,
+   "pluginNamesHash": "d323a375",
+   "pluginConsistency1": true,
+   "pluginOverflow": false
+  },
+  "extensions": {
+   "bitmask": "00000000",
+   "extensions": []
+  },
+  "clientHints": {
+   "architecture": "arm",
+   "bitness": "64",
+   "brands": [
+    {
+     "brand": "Not=A?Brand",
+     "version": "99"
+    },
+    {
+     "brand": "Google Chrome",
+     "version": "151"
+    },
+    {
+     "brand": "Chromium",
+     "version": "151"
+    }
+   ],
+   "mobile": false,
+   "model": "",
+   "platform": "macOS",
+   "platformVersion": "27.0.0",
+   "uaFullVersion": "151.0.7922.174"
+  },
+  "etsl": 33,
+  "maths": "67d0b556",
+  "toSourceError": {
+   "toSourceError": "TypeError: Cannot read properties of null (reading 'usdfsh')",
+   "hasToSource": false
+  },
+  "webgl": {
+   "vendor": "Google Inc. (Apple)",
+   "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Unspecified Version)"
+  },
+  "webglParams": {
+   "version": "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+   "shading": "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+   "params": "1994673968454d",
+   "extensions": "0eacaf8750e39a",
+   "extensionCount": 39
+  },
+  "webgpu": {
+   "vendor": "apple",
+   "architecture": "metal-3",
+   "device": "",
+   "description": ""
+  },
+  "canvas": {
+   "hasModifiedCanvas": false,
+   "canvasFingerprint": "e11b1bfc"
+  },
+  "audio": "124.04347624466754",
+  "fonts": {
+   "bitmask": "000011110100000001111100",
+   "count": 10
+  },
+  "codecs": {
+   "audioCanPlayTypeHash": "688c7345",
+   "videoCanPlayTypeHash": "ed93217e",
+   "audioMediaSourceHash": "c343fb5c",
+   "videoMediaSourceHash": "b73ea2cc",
+   "rtcAudioCapabilitiesHash": "26a15cc5",
+   "rtcVideoCapabilitiesHash": "4f24a817",
+   "hasMediaSource": true
+  },
+  "intl": {
+   "timezone": "Asia/Tbilisi",
+   "localeLanguage": "en-US"
+  },
+  "languages": {
+   "languages": [
+    "en-US",
+    "en"
+   ],
+   "language": "en-US"
+  },
+  "iframe": {
+   "webdriver": false,
+   "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/151.0.0.0 Safari/537.36",
+   "platform": "MacIntel",
+   "memory": 16,
+   "cpuCount": 14,
+   "language": "en-US"
+  },
+  "worker": {
+   "vendor": "Google Inc. (Apple)",
+   "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Unspecified Version)",
+   "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/151.0.0.0 Safari/537.36",
+   "language": "en-US",
+   "platform": "MacIntel",
+   "memory": 16,
+   "cpuCount": 14
+  }
+ },
+ "challenge": {
+  "canvas": "19f998901ef292",
+  "math": "1d0ed09cd497a4"
+ },
+ "collectMs": 302,
+ "behaviour": {
+  "t": 314,
+  "counts": {
+   "mousemove": 20,
+   "click": 1,
+   "keydown": 1,
+   "keyup": 1,
+   "wheel": 0,
+   "touchstart": 0,
+   "touchmove": 0,
+   "touchend": 0,
+   "untrusted": 23,
+   "hidden": 0
+  },
+  "firstInteraction": 302,
+  "mouse": [
+   302,
+   0,
+   0,
+   302,
+   10,
+   5,
+   302,
+   20,
+   10,
+   302,
+   30,
+   15,
+   302,
+   40,
+   20,
+   302,
+   50,
+   25,
+   302,
+   60,
+   30,
+   302,
+   70,
+   35,
+   302,
+   80,
+   40,
+   302,
+   90,
+   45,
+   302,
+   100,
+   50,
+   302,
+   110,
+   55,
+   302,
+   120,
+   60,
+   302,
+   130,
+   65,
+   302,
+   140,
+   70,
+   302,
+   150,
+   75,
+   302,
+   160,
+   80,
+   302,
+   170,
+   85,
+   302,
+   180,
+   90,
+   302,
+   190,
+   95
+  ],
+  "clicks": [
+   302,
+   50,
+   60,
+   0
+  ],
+  "keys": [
+   302,
+   0
+  ],
+  "scroll": [],
+  "touch": []
+ }
+}

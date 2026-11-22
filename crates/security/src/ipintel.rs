@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 const API_URL: &str = "https://api.ipgeolocation.io/v3/ipgeo-bulk";
-const API_FIELDS: &str = "location.country_code2,asn.as_number,asn.type,security";
+const API_FIELDS: &str = "location.country_code2,asn.as_number,asn.type,security,time_zone.offset,time_zone.dst_savings";
 const API_KEY_ENV: &str = "IPGEO_API_KEY";
 /// The provider API key is read from the `IPGEO_API_KEY` environment variable.
 #[derive(Debug, Deserialize, Clone)]
@@ -56,7 +56,7 @@ impl Default for IpIntelConfig {
 }
 
 /// Bump when the stored format changes.
-const REDIS_PREFIX: &str = "waf:ip:1:";
+const REDIS_PREFIX: &str = "waf:ip:2:";
 /// How long an IP waits before it may be queued again if its lookup got lost.
 const PENDING_TTL: Duration = Duration::from_secs(60);
 const REDIS_TIMEOUT: Duration = Duration::from_secs(1);
@@ -76,8 +76,11 @@ pub mod flag {
     pub const CORPORATE_GATEWAY: u16 = 1 << 10;
 }
 
-/// What we keep per IP: 9 bytes, `Copy`, cheap to hold millions of.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Marks an unknown time zone.
+const NO_TZ: i16 = i16::MIN;
+
+/// What we keep per IP: a dozen bytes, `Copy`, cheap to hold millions of.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IpInfo {
     pub flags: u16,
     /// Provider's 0-100 risk score.
@@ -85,9 +88,38 @@ pub struct IpInfo {
     /// ISO country code, or zeros if unknown.
     pub country: [u8; 2],
     pub asn: u32,
+    /// Standard-time offset from UTC where the address is, in minutes.
+    pub(crate) tz_offset: i16,
+    /// Extra minutes while daylight saving is in force there.
+    pub(crate) tz_dst: u8,
+}
+
+impl Default for IpInfo {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            threat: 0,
+            country: [0, 0],
+            asn: 0,
+            tz_offset: NO_TZ,
+            tz_dst: 0,
+        }
+    }
 }
 
 impl IpInfo {
+    /// UTC offsets, in minutes, a clock at this address may show: standard time and
+    /// daylight saving time. Both, so a cached answer stays right across the change.
+    pub fn tz_offsets(&self) -> Option<[i16; 2]> {
+        (self.tz_offset != NO_TZ).then(|| [self.tz_offset, self.tz_offset + self.tz_dst as i16])
+    }
+
+    pub fn with_tz(mut self, offset_minutes: i16, dst_minutes: u8) -> Self {
+        self.tz_offset = offset_minutes;
+        self.tz_dst = dst_minutes;
+        self
+    }
+
     pub fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -96,9 +128,17 @@ impl IpInfo {
         std::str::from_utf8(&self.country).ok().filter(|c| c.bytes().all(|b| b.is_ascii_uppercase()))
     }
 
-    /// Redis value: `flags:threat:country:asn`, e.g. `221:95:DE:60729`.
+    /// Redis value: `flags:threat:country:asn:tz:dst`, e.g. `221:95:DE:60729:60:60`.
     fn encode(&self) -> String {
-        format!("{:x}:{}:{}:{}", self.flags, self.threat, self.country().unwrap_or("-"), self.asn)
+        format!(
+            "{:x}:{}:{}:{}:{}:{}",
+            self.flags,
+            self.threat,
+            self.country().unwrap_or("-"),
+            self.asn,
+            self.tz_offset,
+            self.tz_dst
+        )
     }
 
     fn decode(s: &str) -> Option<Self> {
@@ -110,7 +150,9 @@ impl IpInfo {
             _ => [0, 0],
         };
         let asn = parts.next()?.parse().ok()?;
-        Some(Self { flags, threat, country, asn })
+        let tz_offset = parts.next()?.parse().ok()?;
+        let tz_dst = parts.next()?.parse().ok()?;
+        Some(Self { flags, threat, country, asn, tz_offset, tz_dst })
     }
 }
 
@@ -121,6 +163,15 @@ struct ApiItem {
     asn: ApiAsn,
     /// Missing when the provider rejected this entry.
     security: Option<ApiSecurity>,
+    time_zone: Option<ApiTimeZone>,
+}
+
+#[derive(Deserialize)]
+struct ApiTimeZone {
+    /// Hours from UTC in standard time; fractional for half-hour zones.
+    offset: f32,
+    #[serde(default)]
+    dst_savings: f32,
 }
 
 #[derive(Deserialize, Default)]
@@ -179,6 +230,8 @@ impl ApiItem {
                 _ => [0, 0],
             },
             asn: self.asn.as_number.trim_start_matches("AS").parse().unwrap_or(0),
+            tz_offset: self.time_zone.as_ref().map_or(NO_TZ, |tz| (tz.offset * 60.0).round() as i16),
+            tz_dst: self.time_zone.as_ref().map_or(0, |tz| (tz.dst_savings * 60.0).round().clamp(0.0, 255.0) as u8),
         })
     }
 }
@@ -434,8 +487,12 @@ mod tests {
             threat: 95,
             country: *b"DE",
             asn: 60729,
+            tz_offset: 60,
+            tz_dst: 60,
         };
-        assert_eq!(info.encode(), "221:95:DE:60729");
+        assert_eq!(info.encode(), "221:95:DE:60729:60:60");
+        assert_eq!(info.tz_offsets(), Some([60, 120]));
+        assert_eq!(IpInfo::default().tz_offsets(), None);
         assert_eq!(IpInfo::decode(&info.encode()), Some(info));
 
         let unknown_country = IpInfo::default();
@@ -448,7 +505,8 @@ mod tests {
         // Shape of a real v3/ipgeo-bulk reply: one hit, one rejected entry
         let json = r#"[
             {"ip":"66.249.66.1","location":{"country_code2":"US"},"asn":{"as_number":"AS15169","type":"HOSTING"},
-             "security":{"threat_score":15,"is_tor":false,"is_bot":true,"is_known_good_bot":true,"is_cloud_provider":true,"bot_type":"search_engine"}},
+             "security":{"threat_score":15,"is_tor":false,"is_bot":true,"is_known_good_bot":true,"is_cloud_provider":true,"bot_type":"search_engine"},
+             "time_zone":{"offset":-8,"dst_savings":1}},
             {"message":"Provided domain or service name 'x' doesn't resolve to any IP address."}
         ]"#;
         let items: Vec<ApiItem> = serde_json::from_str(json).unwrap();
@@ -460,6 +518,8 @@ mod tests {
                 threat: 15,
                 country: *b"US",
                 asn: 15169,
+                tz_offset: -480,
+                tz_dst: 60,
             })
         );
         assert_eq!(infos[1], None);

@@ -1,0 +1,327 @@
+use super::*;
+use crate::ipintel::IpInfo;
+use serde_json::{json, Value};
+
+const SCRIPT: &str = "(function(){var c='%%WAF_SENSOR_CONFIG%%';})()";
+const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
+
+fn sensor() -> Sensor {
+    let cfg = SensorConfig { grace_secs: 0, ..Default::default() };
+    Sensor::with(&cfg, SCRIPT, [7; 32]).unwrap()
+}
+
+fn view() -> ServerView<'static> {
+    ServerView {
+        user_agent: CHROME_UA,
+        accept_language: "en-US,en;q=0.9",
+        ch_ua: r#""Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151""#,
+        ch_platform: r#""macOS""#,
+        ch_mobile: "?0",
+        ja4: "t13d1516h2_8daaf6152771_02713d6af862",
+        ssl: true,
+        ip: None,
+    }
+}
+
+/// A report captured from real Chrome on a Mac, with the traces of how it was
+/// captured (headless, scripted events) taken out.
+fn chrome_report() -> Value {
+    let raw = include_str!("fixtures/chrome-mac.json").replace("HeadlessChrome", "Chrome");
+    let mut report: Value = serde_json::from_str(&raw).unwrap();
+    report["behaviour"] = json!({
+        "counts": { "mousemove": 40, "click": 1, "keydown": 0, "wheel": 3, "touchstart": 0, "untrusted": 0 },
+        "mouse": [], "clicks": [900, 200, 300, 1], "keys": [], "scroll": [], "touch": [],
+    });
+    report
+}
+
+fn names(report: &Value, view: &ServerView) -> Vec<&'static str> {
+    analysis::analyze(report, view, false).findings.iter().map(|f| f.name).collect()
+}
+
+/// What the script does: read the config out of the script body.
+fn config_of(script: &str) -> Value {
+    let encoded = script.split('\'').nth(1).unwrap();
+    serde_json::from_slice(&B64.decode(encoded).unwrap()).unwrap()
+}
+
+/// What the script does: seal a report under a key.
+fn seal(key: &str, sid: &str, seq: u32, report: &Value) -> String {
+    let key = B64.decode(key).unwrap();
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+    let nonce = random::<12>();
+    let aad = format!("{sid}.{seq}");
+    let plain = report.to_string();
+    let payload = Payload { msg: plain.as_bytes(), aad: aad.as_bytes() };
+    let mut sealed = nonce.to_vec();
+    sealed.extend(cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap());
+    format!("1.{sid}.{seq}.{}", B64.encode(sealed))
+}
+
+#[test]
+fn opens_what_the_browser_script_seals() {
+    // Produced by sensor/src/crypto.ts under the key derived for this session
+    let sealed = B64.decode("AQIDBAUGBwgJCgsMKZv8rGZDXqWuytCt9QigBcyyeRp5tCZgj1CvYZnCnbr5de3ht4vYDn-Ho-w").unwrap();
+    let key = sensor().report_key("fixture-sid-0001", "fixture-nonce", 1);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+    let payload = Payload { msg: &sealed[12..], aad: b"fixture-sid-0001.1" };
+    let plain = cipher.decrypt(Nonce::from_slice(&sealed[..12]), payload).unwrap();
+    assert_eq!(plain, br#"{"hello":"from the browser"}"#);
+}
+
+#[test]
+fn cookies_are_signed() {
+    let s = sensor();
+    let (sid, cookie) = s.new_visitor();
+    assert_eq!(s.visitor(&cookie), Some(sid.as_str()));
+    assert_eq!(s.visitor(&format!("{sid}.AAAAAAAAAAAAAAAA")), None);
+    assert_eq!(s.visitor("made-up-id"), None);
+    // another deployment's cookie means nothing here
+    let other = Sensor::with(&SensorConfig::default(), SCRIPT, [8; 32]).unwrap();
+    assert_eq!(other.visitor(&cookie), None);
+}
+
+#[test]
+fn report_round_trip_with_key_rotation() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let cfg = config_of(&s.script_for(&sid, &view()));
+    let nonce = cfg["nonce"].as_str().unwrap();
+    let key1 = cfg["key"].as_str().unwrap();
+    assert_eq!(cfg["sid"], sid.as_str());
+    assert!(cfg["challenge"]["seed"].is_u64());
+
+    let mut report = chrome_report();
+    report["seq"] = json!(1);
+    report["nonce"] = json!(nonce);
+    let reply: Value = serde_json::from_str(&s.receive(&seal(key1, &sid, 1, &report), &view()).unwrap()).unwrap();
+    let key2 = reply["key"].as_str().unwrap();
+    assert_ne!(key1, key2);
+    let got = s.assess(&sid).unwrap();
+    assert_eq!((got.outcome, got.human_input), (Outcome::Clean, true), "{:?}", got.findings);
+
+    // the same report again
+    assert_eq!(s.receive(&seal(key1, &sid, 1, &report), &view()), Err(Rejected::Replayed));
+    // the next report under the old key
+    let beat = json!({ "kind": "beat", "seq": 2, "nonce": nonce, "behaviour": {} });
+    assert_eq!(s.receive(&seal(key1, &sid, 2, &beat), &view()), Err(Rejected::Unopenable));
+    assert!(s.receive(&seal(key2, &sid, 2, &beat), &view()).is_ok());
+    // a sequence number that does not match the envelope
+    assert_eq!(s.receive(&seal(key2, &sid, 3, &beat), &view()), Err(Rejected::Unopenable));
+
+    assert_eq!(s.receive("1.nobody.1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &view()), Err(Rejected::UnknownSession));
+    assert_eq!(s.receive("garbage", &view()), Err(Rejected::Malformed));
+    assert_eq!(s.receive(&format!("1.{sid}.x.AAAA"), &view()), Err(Rejected::Malformed));
+}
+
+#[test]
+fn each_open_tab_reports_under_its_own_key() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let tabs: Vec<Value> = (0..2).map(|_| config_of(&s.script_for(&sid, &view()))).collect();
+    for tab in tabs.iter().rev() {
+        let report = json!({ "kind": "beat", "seq": 1, "nonce": tab["nonce"], "behaviour": {} });
+        assert!(s.receive(&seal(tab["key"].as_str().unwrap(), &sid, 1, &report), &view()).is_ok());
+    }
+}
+
+#[test]
+fn a_report_from_another_client_is_flagged() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let cfg = config_of(&s.script_for(&sid, &view()));
+    let mut report = chrome_report();
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    // the page was served to Chrome's TLS stack; the report arrives over Go's
+    let elsewhere = ServerView { ja4: "t13d190900_9dc949149365_97f8aa674fd9", ..view() };
+    s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &elsewhere).unwrap();
+    let got = s.assess(&sid).unwrap();
+    assert_eq!(got.outcome, Outcome::Inconsistent);
+    assert!(got.finding_names().any(|n| n == "session-moved"));
+
+    // the same browser on a resumed connection: one more extension, same TLS stack
+    let (sid, _) = s.new_visitor();
+    let cfg = config_of(&s.script_for(&sid, &view()));
+    report["nonce"] = cfg["nonce"].clone();
+    let resumed = ServerView { ja4: "t13d1517h2_8daaf6152771_b0da82dd1658", ..view() };
+    s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &resumed).unwrap();
+    assert_eq!(s.assess(&sid).unwrap().outcome, Outcome::Clean);
+}
+
+#[test]
+fn silence_is_noticed() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    assert_eq!(s.assess(&sid), None);
+    assert_eq!(s.assess("never-seen"), None);
+
+    // one unanswered script is a closed tab; two is a pattern
+    s.script_for(&sid, &view());
+    assert_eq!(s.assess(&sid), None);
+    s.script_for(&sid, &view());
+    assert_eq!(s.assess(&sid).unwrap().outcome, Outcome::Missing);
+
+    // pages loaded, script never even fetched
+    let (scraper, _) = s.new_visitor();
+    (0..2).for_each(|_| s.page_tagged(&scraper));
+    assert_eq!(s.assess(&scraper), None);
+    s.page_tagged(&scraper);
+    assert_eq!(s.assess(&scraper).unwrap().outcome, Outcome::Missing);
+
+    // within the grace period nothing is concluded
+    let patient = Sensor::with(&SensorConfig::default(), SCRIPT, [7; 32]).unwrap();
+    let (sid, _) = patient.new_visitor();
+    (0..3).for_each(|_| drop(patient.script_for(&sid, &view())));
+    assert_eq!(patient.assess(&sid), None);
+}
+
+#[test]
+fn real_chrome_is_clean() {
+    assert_eq!(names(&chrome_report(), &view()), Vec::<&str>::new());
+}
+
+#[test]
+fn server_and_script_must_agree() {
+    let base = chrome_report();
+    let v = view();
+    let windows_ua = CHROME_UA.replace("Macintosh; Intel Mac OS X 10_15_7", "Windows NT 10.0; Win64; x64");
+
+    // header says one browser, script another
+    let lied = ServerView { user_agent: &windows_ua, ..v };
+    assert!(names(&base, &lied).contains(&"user-agent-mismatch"));
+
+    // User-Agent changed everywhere to Windows; the rest of the machine is still a Mac
+    let spoofed: Value = serde_json::from_str(&base.to_string().replace("Macintosh; Intel Mac OS X 10_15_7", "Windows NT 10.0; Win64; x64")).unwrap();
+    let found = names(&spoofed, &lied);
+    for expected in ["platform-mismatch", "client-hints-mismatch", "gpu-os-mismatch", "fonts-os-mismatch"] {
+        assert!(found.contains(&expected), "{expected} not in {found:?}");
+    }
+    assert!(!found.contains(&"user-agent-mismatch"));
+
+    // version in the User-Agent against the browser's own brand list
+    let old_ua = CHROME_UA.replace("Chrome/151", "Chrome/120");
+    let old: Value = serde_json::from_str(&base.to_string().replace("Chrome/151", "Chrome/120")).unwrap();
+    assert!(names(&old, &ServerView { user_agent: &old_ua, ..v }).contains(&"version-mismatch"));
+    let header_only = ServerView { ch_ua: r#""Chromium";v="120""#, ..v };
+    assert!(names(&base, &header_only).contains(&"version-mismatch"));
+
+    // claims Firefox; the engine's error messages say V8
+    let firefox_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0";
+    let firefox: Value = serde_json::from_str(&base.to_string().replace(CHROME_UA, firefox_ua)).unwrap();
+    assert!(names(&firefox, &ServerView { user_agent: firefox_ua, ..v }).contains(&"js-engine-mismatch"));
+
+    assert!(names(&base, &ServerView { accept_language: "ru-RU,ru;q=0.9", ..v }).contains(&"language-mismatch"));
+    assert!(!names(&base, &ServerView { accept_language: "en-GB,en;q=0.9", ..v }).contains(&"language-mismatch"));
+    assert!(names(&base, &ServerView { ch_platform: r#""Windows""#, ..v }).contains(&"client-hints-mismatch"));
+    assert!(names(&base, &ServerView { ch_mobile: "?1", ..v }).contains(&"client-hints-mismatch"));
+}
+
+#[test]
+fn clock_must_fit_the_address() {
+    let base = chrome_report();
+    // the captured browser's clock is at UTC+4
+    assert_eq!(base["signals"]["navigator"]["timezoneOffset"], -240);
+    let at = |offset, dst| IpInfo::default().with_tz(offset, dst);
+    let check = |ip: &IpInfo| names(&base, &ServerView { ip: Some(ip), ..view() }).contains(&"timezone-ip-mismatch");
+    assert!(!check(&at(240, 0)));
+    // an address in a zone that is at +4 only in summer
+    assert!(!check(&at(180, 60)));
+    assert!(check(&at(-480, 60)));
+    // unknown zone: nothing to compare
+    assert!(!check(&IpInfo::default()));
+}
+
+#[test]
+fn script_must_agree_with_itself() {
+    let mut r = chrome_report();
+    r["signals"]["worker"]["userAgent"] = json!("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/151.0.0.0");
+    assert!(names(&r, &view()).contains(&"context-mismatch"));
+
+    let mut r = chrome_report();
+    r["signals"]["iframe"]["cpuCount"] = json!(4);
+    assert!(names(&r, &view()).contains(&"context-mismatch"));
+
+    // a context that could not be read is not a contradiction
+    let mut r = chrome_report();
+    r["signals"]["worker"] = json!({ "userAgent": "ERROR", "platform": "ERROR", "renderer": "ERROR" });
+    assert!(!names(&r, &view()).contains(&"context-mismatch"));
+}
+
+#[test]
+fn automation_is_caught() {
+    let cases: [(&[&str], Value, &str); 9] = [
+        (&["webdriver"], json!(true), "webdriver"),
+        (&["iframe", "webdriver"], json!(true), "webdriver"),
+        (&["selenium"], json!(true), "selenium"),
+        (&["playwright"], json!(true), "playwright"),
+        (&["tamper", "native"], json!("11011111111111111111"), "patched-apis"),
+        (&["tamper", "ownToString"], json!("00000000100000000000"), "patched-apis"),
+        (&["tamper", "notificationPermission"], json!("denied/prompt"), "headless-permissions"),
+        (&["callers"], json!({ "calls": 5, "anonymous": 2, "frameworks": ["puppeteer"] }), "automation-callers"),
+        (&["languages", "languages"], json!([]), "no-languages"),
+    ];
+    for (path, value, expected) in cases {
+        let mut r = chrome_report();
+        let mut target = &mut r["signals"];
+        for key in path {
+            target = &mut target[*key];
+        }
+        *target = value;
+        assert!(names(&r, &view()).contains(&expected), "{expected}");
+    }
+
+    // the fixture as captured: headless, driven by script
+    let headless: Value = serde_json::from_str(include_str!("fixtures/chrome-mac.json")).unwrap();
+    let ua = headless["signals"]["userAgent"].as_str().unwrap().to_string();
+    let found = names(&headless, &ServerView { user_agent: &ua, ..view() });
+    assert!(found.contains(&"headless-browser") && found.contains(&"synthetic-clicks"), "{found:?}");
+
+    // traces reported later, in a heartbeat
+    let beat = json!({ "kind": "beat", "callers": { "frameworks": ["playwright"], "anonymous": 0 }, "behaviour": {} });
+    assert_eq!(names(&beat, &view()), ["automation-callers"]);
+}
+
+#[test]
+fn input_must_look_human() {
+    let with = |behaviour: Value| {
+        let report = json!({ "kind": "beat", "behaviour": behaviour });
+        analysis::analyze(&report, &view(), false)
+    };
+    let found = |behaviour: Value| with(behaviour).findings.iter().map(|f| f.name).collect::<Vec<_>>();
+
+    // clicks that land without the pointer ever moving
+    let teleport = json!({ "counts": { "click": 3, "mousemove": 0 }, "clicks": [10, 5, 5, 1, 900, 300, 80, 1, 1500, 40, 200, 1] });
+    assert_eq!(found(teleport.clone()), ["clicks-without-movement"]);
+    // the same on a touch screen is just tapping
+    let report = json!({ "kind": "beat", "behaviour": teleport });
+    assert!(analysis::analyze(&report, &view(), true).findings.is_empty());
+
+    // a ruler-straight path at perfectly even intervals
+    let line: Vec<i64> = (0..30).flat_map(|i| [i * 16, i * 10, i * 5]).collect();
+    assert_eq!(found(json!({ "counts": { "mousemove": 30 }, "mouse": line })), ["robotic-mouse"]);
+    // a wobbly one
+    let hand: Vec<i64> = (0..30).flat_map(|i| [i * 16 + (i * i) % 7, i * 10 + (i * 7) % 13, i * 5 + (i * i * 3) % 17]).collect();
+    let natural = with(json!({ "counts": { "mousemove": 30 }, "mouse": hand }));
+    assert!(natural.findings.is_empty() && natural.human_input);
+
+    // every key held for exactly the same time
+    let keys: Vec<i64> = (0..8).flat_map(|i| [i * 100, 50]).collect();
+    assert_eq!(found(json!({ "counts": { "keydown": 8 }, "keys": keys })), ["robotic-typing"]);
+
+    let scripted = with(json!({ "counts": { "mousemove": 20, "untrusted": 20 } }));
+    assert_eq!(scripted.findings[0].name, "synthetic-events");
+    assert!(!scripted.human_input);
+}
+
+#[test]
+fn findings_decide_the_outcome() {
+    let finding = |kind, severity| Finding { name: "x", kind, severity };
+    let outcome = |findings: Vec<Finding>| Assessment::from_findings(findings, false).outcome;
+    assert_eq!(outcome(vec![]), Outcome::Clean);
+    assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Weak)]), Outcome::Clean);
+    assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Medium)]), Outcome::Odd);
+    assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Medium), finding(Kind::Automation, Severity::Medium)]), Outcome::Suspicious);
+    assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Strong)]), Outcome::Inconsistent);
+    assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Strong), finding(Kind::Automation, Severity::Strong)]), Outcome::Automation);
+}

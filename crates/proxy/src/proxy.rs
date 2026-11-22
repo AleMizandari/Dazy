@@ -2,11 +2,13 @@ use crate::actions::{Action, Policy};
 use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
+use crate::inject::{self, Csp, Injector};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
 use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::modules::http::compression::ResponseCompression;
 use pingora::protocols::ALPN;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
@@ -17,6 +19,7 @@ use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
 use waf_security::bot::{self, Verdict};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
+use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
 
 pub struct Site {
@@ -36,6 +39,7 @@ pub struct WafProxy {
     pub ip_intel: Option<Arc<IpIntel>>,
     /// Swapped as a whole when the rules file changes.
     pub policy: Option<Arc<ArcSwap<Policy>>>,
+    pub sensor: Option<Arc<Sensor>>,
     pub limiter: Arc<RateLimiter>,
 }
 
@@ -52,6 +56,148 @@ pub struct Ctx {
     action: Option<&'static str>,
     connect_tries: u8,
     body_bytes: u64,
+    /// Visitor id from the sensor cookie, or the one about to be set.
+    sid: Option<String>,
+    /// Cookie value for a visitor seen for the first time.
+    new_cookie: Option<String>,
+    /// What the browser sensor has established about this visitor.
+    sensor: Option<Assessment>,
+    /// The response may turn out to be an HTML page that should carry the sensor.
+    may_inject: bool,
+    injector: Option<Injector>,
+}
+
+/// What the server saw of the client, copied out of the request so it stays usable
+/// while the request body is being read.
+struct ClientView {
+    user_agent: String,
+    accept_language: String,
+    ch_ua: String,
+    ch_platform: String,
+    ch_mobile: String,
+    ja4: String,
+    ssl: bool,
+    ip: Option<IpInfo>,
+}
+
+impl ClientView {
+    fn of(session: &Session, ip: Option<IpInfo>) -> Self {
+        let req = session.req_header();
+        let header = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        Self {
+            user_agent: header("user-agent"),
+            accept_language: header("accept-language"),
+            ch_ua: header("sec-ch-ua"),
+            ch_platform: header("sec-ch-ua-platform"),
+            ch_mobile: header("sec-ch-ua-mobile"),
+            ja4: client_info(session).map(|i| i.ja4.clone()).unwrap_or_default(),
+            ssl: is_tls(session),
+            ip,
+        }
+    }
+
+    fn as_view(&self) -> ServerView<'_> {
+        ServerView {
+            user_agent: &self.user_agent,
+            accept_language: &self.accept_language,
+            ch_ua: &self.ch_ua,
+            ch_platform: &self.ch_platform,
+            ch_mobile: &self.ch_mobile,
+            ja4: &self.ja4,
+            ssl: self.ssl,
+            ip: self.ip.as_ref(),
+        }
+    }
+}
+
+/// Answers the request ourselves, without involving a backend.
+async fn respond(session: &mut Session, status: u16, headers: &[(http::HeaderName, String)], body: Bytes) -> Result<()> {
+    let mut resp = ResponseHeader::build(status, Some(headers.len() + 1))?;
+    for (name, value) in headers {
+        resp.append_header(name, value)?;
+    }
+    resp.insert_header(http::header::CONTENT_LENGTH, body.len().to_string())?;
+    session.write_response_header(Box::new(resp), false).await?;
+    session.write_response_body(Some(body), true).await
+}
+
+fn sensor_cookie(value: &str, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}={value}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax{secure}")
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 2), flate2::Compression::new(3));
+    encoder.write_all(data).expect("writing to memory");
+    encoder.finish().expect("writing to memory")
+}
+
+impl WafProxy {
+    /// Serves the sensor script, or takes in one of its reports.
+    async fn sensor_endpoint(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        sensor: &Sensor,
+        view: ClientView,
+        is_report: bool,
+    ) -> Result<()> {
+        ctx.action = Some("sensor");
+        let no_store = (http::header::CACHE_CONTROL, "no-store".to_string());
+        let method = session.req_header().method.clone();
+
+        if is_report {
+            if method != http::Method::POST {
+                return respond(session, 405, &[], Bytes::new()).await;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = session.read_request_body().await? {
+                if body.len() + chunk.len() > MAX_REPORT_BYTES {
+                    return respond(session, 413, &[], Bytes::new()).await;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let reply = std::str::from_utf8(&body).ok().and_then(|report| sensor.receive(report, &view.as_view()).ok());
+            return match reply {
+                Some(json) => {
+                    let headers = [(http::header::CONTENT_TYPE, "application/json".to_string()), no_store];
+                    respond(session, 200, &headers, json.into()).await
+                }
+                // No reason given: whoever sent a bad report learns nothing from it
+                None => respond(session, 400, &[no_store], Bytes::new()).await,
+            };
+        }
+
+        if method != http::Method::GET {
+            return respond(session, 405, &[], Bytes::new()).await;
+        }
+        let (sid, cookie) = match ctx.sid.take() {
+            Some(sid) => (sid, None),
+            None => {
+                let (sid, cookie) = sensor.new_visitor();
+                (sid, Some(cookie))
+            }
+        };
+        let script = sensor.script_for(&sid, &view.as_view());
+        let mut headers = vec![(http::header::CONTENT_TYPE, "text/javascript; charset=utf-8".to_string()), no_store];
+        if let Some(cookie) = cookie {
+            headers.push((http::header::SET_COOKIE, sensor_cookie(&cookie, view.ssl)));
+        }
+        let accepts_gzip = session
+            .req_header()
+            .headers
+            .get(http::header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gzip"));
+        let body = if accepts_gzip {
+            headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
+            gzip(script.as_bytes())
+        } else {
+            script.into_bytes()
+        };
+        respond(session, 200, &headers, body.into()).await
+    }
 }
 
 fn request_host(req: &RequestHeader) -> Option<&str> {
@@ -126,11 +272,40 @@ impl ProxyHttp for WafProxy {
         let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
+
+        if let Some(sensor) = &self.sensor {
+            // The visitor id is only believed if we signed it
+            ctx.sid = req
+                .headers
+                .get(http::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cookies| cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('=')))
+                .and_then(|value| sensor.visitor(value))
+                .map(str::to_string);
+
+            let path = req.uri.path();
+            let is_report = path == inject::REPORT_PATH;
+            if is_report || path == inject::SCRIPT_PATH {
+                let view = ClientView::of(session, ctx.ip);
+                self.sensor_endpoint(session, ctx, sensor, view, is_report).await?;
+                return Ok(true);
+            }
+        }
+
         ctx.signals.push_str(verdict.class);
         if let Some(ip) = &ctx.ip {
             ctx.signals.push(',');
             ctx.signals.push_str(bot::IpKind::of(ip).name());
             verdict = bot::combine(verdict, ip);
+        }
+        // The view from inside the browser, for pages people visit
+        if let (Some(sensor), Some(sid), false) = (&self.sensor, &ctx.sid, is_api) {
+            if let Some(assessment) = sensor.assess(sid) {
+                verdict = bot::apply_sensor(verdict, &assessment);
+                ctx.signals.push_str(",sensor-");
+                ctx.signals.push_str(assessment.outcome.name());
+                ctx.sensor = Some(assessment);
+            }
         }
         ctx.bot = Some(verdict);
 
@@ -138,6 +313,7 @@ impl ProxyHttp for WafProxy {
             let policy = policy.load();
             let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let tls = client_info(session);
+            let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
             let facts = Facts {
                 host: strip_port(host.unwrap_or("")),
                 method: req.method.as_str(),
@@ -163,6 +339,12 @@ impl ProxyHttp for WafProxy {
                 ja3: tls.map_or("", |t| &t.ja3),
                 ja4: tls.map_or("", |t| &t.ja4),
                 h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
+                sensor_status: match (&ctx.sensor, &ctx.sid) {
+                    (Some(assessment), _) => assessment.outcome.name(),
+                    (None, Some(_)) => "pending",
+                    (None, None) => "none",
+                },
+                sensor_findings: &sensor_findings,
             };
             let matched = &mut ctx.matched_rules;
             let mut outcome = None;
@@ -203,17 +385,13 @@ impl ProxyHttp for WafProxy {
             match outcome {
                 Some(Outcome::Refuse(label, status, body, retry_after)) => {
                     ctx.action = Some(label);
-                    let mut resp = ResponseHeader::build(status, Some(3))?;
+                    let mut headers = vec![(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
                     if let Some(retry_after) = retry_after {
                         // whole seconds, rounded up so the client does not retry a moment too early
                         let secs = retry_after.as_millis().div_ceil(1000).max(1);
-                        resp.insert_header(http::header::RETRY_AFTER, secs.to_string())?;
+                        headers.push((http::header::RETRY_AFTER, secs.to_string()));
                     }
-                    resp.insert_header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")?;
-                    resp.insert_header(http::header::CONTENT_LENGTH, body.len().to_string())?;
-                    let body = Bytes::copy_from_slice(body.as_bytes());
-                    session.write_response_header(Box::new(resp), false).await?;
-                    session.write_response_body(Some(body), true).await?;
+                    respond(session, status, &headers, Bytes::copy_from_slice(body.as_bytes())).await?;
                     return Ok(true);
                 }
                 Some(Outcome::Allow) => ctx.action = Some("allowed"),
@@ -253,8 +431,79 @@ impl ProxyHttp for WafProxy {
             }
         }
 
+        if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api) {
+            let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if req.method == http::Method::GET && accept.contains("text/html") {
+                if ctx.sid.is_none() {
+                    let (sid, cookie) = sensor.new_visitor();
+                    ctx.sid = Some(sid);
+                    ctx.new_cookie = Some(cookie);
+                }
+                ctx.may_inject = true;
+            }
+        }
+        if ctx.may_inject {
+            // We ask the backend for an uncompressed page so the tag can be inserted,
+            // and compress it ourselves on the way out.
+            let Session { downstream_session, downstream_modules_ctx, .. } = session;
+            if let Some(compression) = downstream_modules_ctx.get_mut::<ResponseCompression>() {
+                compression.adjust_level(3);
+                compression.request_filter(downstream_session.req_header());
+            }
+        }
+
         ctx.site = Some(site);
         Ok(false)
+    }
+
+    async fn response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        if !ctx.may_inject {
+            return Ok(());
+        }
+        let content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let is_html = content_type.trim_start().to_ascii_lowercase().starts_with("text/html");
+        if resp.status != 200 || !is_html || resp.headers.contains_key(http::header::CONTENT_ENCODING) {
+            return Ok(());
+        }
+        // Every policy on the page has to let the script run
+        let mut nonce = None;
+        for policy in resp.headers.get_all(http::header::CONTENT_SECURITY_POLICY) {
+            match inject::csp(policy.to_str().unwrap_or("")) {
+                Csp::Blocked => return Ok(()),
+                Csp::Nonce(n) => nonce = Some(n),
+                Csp::Allowed => {}
+            }
+        }
+        ctx.injector = Some(Injector::new(inject::script_tag(nonce.as_deref())));
+        // The page grows, so its length is no longer what the backend said
+        resp.remove_header(&http::header::CONTENT_LENGTH);
+        // HTTP/1.0 has no chunking; there the body simply ends when the connection does
+        if resp.version != http::Version::HTTP_10 {
+            resp.insert_header(http::header::TRANSFER_ENCODING, "chunked")?;
+        }
+        if let Some(cookie) = ctx.new_cookie.take() {
+            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
+        }
+        Ok(())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Duration>> {
+        if let Some(injector) = &mut ctx.injector {
+            let already = injector.injected();
+            injector.feed(body, end_of_stream);
+            if !already && injector.injected() {
+                if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
+                    sensor.page_tagged(sid);
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn request_body_filter(
@@ -321,6 +570,9 @@ impl ProxyHttp for WafProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        if ctx.may_inject {
+            upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
+        }
         // We are the edge: client-supplied forwarding headers are untrusted and get overwritten.
         if let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()) {
             let ip = ip.to_string();
@@ -339,7 +591,9 @@ impl ProxyHttp for WafProxy {
         let asn = ip.filter(|i| i.asn != 0).map(|i| i.asn.to_string());
         let threat = ip.map(|i| i.threat.to_string());
         let rules = Some(ctx.matched_rules.as_str()).filter(|r| forward && !r.is_empty());
+        let sensor_findings = ctx.sensor.as_ref().filter(|_| forward).map(|a| a.finding_names().collect::<Vec<_>>().join(","));
         let fingerprints = [
+            ("X-Bot-Sensor", sensor_findings.as_deref().filter(|f| !f.is_empty())),
             ("X-WAF-Rules", rules),
             ("X-IP-Country", ip.as_ref().and_then(|i| i.country())),
             ("X-IP-ASN", asn.as_deref()),

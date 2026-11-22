@@ -3,6 +3,7 @@ mod balancer;
 mod config;
 mod filter;
 mod h2_capture;
+mod inject;
 mod hostmap;
 mod proxy;
 mod services;
@@ -145,6 +146,7 @@ fn run(cli: Cli) -> Result<(), String> {
         return check_ips(&cfg, &cli.check_ip);
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
+    let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
     // Loaded before the server starts so a bad rule fails -t instead of going live
     let rules = match &cfg.rules {
         Some(rc) => {
@@ -249,6 +251,7 @@ fn run(cli: Cli) -> Result<(), String> {
         access_log: cfg.server.access_log,
         ip_intel,
         policy,
+        sensor,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
     };
     let limits = &cfg.limits;

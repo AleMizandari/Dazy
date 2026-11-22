@@ -40,6 +40,17 @@ rules:
   path: config/rules.yaml
   reload_secs: 2                      # 0 = load once at startup
 
+# Browser sensor: a script tag added to HTML pages. The script reports raw facts
+# from inside the browser; the proxy checks them against what it saw itself and
+# folds the result into the bot score. Remove this section to turn it off.
+# Build the script first: cd sensor && npm install && npm run build
+# Set WAF_SENSOR_SECRET (64 hex chars) to keep sessions across restarts and nodes.
+sensor:
+  script: sensor/dist/sensor.js
+  grace_secs: 15                      # time allowed to report before silence counts
+  interval_ms: 30000                  # heartbeat from an open page
+  max_sessions: 500000
+
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:
   max_keys: 1000000

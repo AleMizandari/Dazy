@@ -28,8 +28,10 @@ A config per session, as base64url-encoded JSON:
 
 Two ways to deliver it:
 
-- `<script src="/__waf/s.js" data-config="...">` keeps the script cacheable.
-- Replace the marker `%%WAF_SENSOR_CONFIG%%` inside the script body.
+- Replace the marker `%%WAF_SENSOR_CONFIG%%` inside the script body. This is what
+  the proxy does: the page gets a plain `<script src="/__waf/s.js" async>` and
+  stays cacheable, and each fetch of the script carries a fresh config.
+- `<script src="/__waf/s.js" data-config="...">` keeps the script itself cacheable.
 
 ## What the server receives
 
@@ -48,7 +50,8 @@ The opened JSON:
 |---|---|
 | `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat` or `hide` |
 | `time`, `uptime`, `path` | client clock, ms on page, `location.pathname` |
-| `signals` | `init` only: 32 named groups, see `src/collect.ts` |
+| `signals` | `init` only: 34 named groups, see `src/collect.ts` |
+| `callers` | `beat` only: automation traces seen in call stacks so far |
 | `challenge` | `init` only: `{ canvas, math }` answers |
 | `behaviour` | samples since the previous report, see `src/behavior.ts` |
 

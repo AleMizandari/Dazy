@@ -5,7 +5,7 @@
 //   npm run e2e    drive headless Chrome through both delivery modes and check the reports
 import { spawn } from 'node:child_process';
 import { createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,6 +64,9 @@ ${synthetic ? `<script>
     document.querySelector('button').dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 60 }));
     window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyA' }));
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyA' }));
+    document.querySelector('input');
+    // what a tool driving the browser does: run code that belongs to no script file
+    (0, eval)("document.querySelectorAll('button')//# sourceURL=pptr:evaluate");
   }, 300);
 </script>` : ''}
 </body></html>`;
@@ -127,6 +130,7 @@ function describe(sid, report, bytes) {
         console.log(`    webdriver=${s.webdriver} platform=${s.platform} cpu=${s.cpuCount} memory=${s.memory} gpu=${s.webgl?.renderer}`);
         console.log(`    canvas=${s.canvas?.canvasFingerprint} audio=${s.audio} fonts=${s.fonts?.bitmask} tamper.native=${s.tamper?.native}`);
         console.log(`    challenge answers: ${JSON.stringify(report.challenge)}`);
+        console.log(`    speed: ${JSON.stringify(s.speed)}  callers: ${JSON.stringify(s.callers)}`);
         if (!E2E) console.log(JSON.stringify(s, null, 1).split('\n').map(l => '      ' + l).join('\n'));
     }
 }
@@ -196,11 +200,19 @@ async function e2e() {
         expect(samples.reduce((n, b) => n + (b.mouse?.length ?? 0), 0) === 60, 'mouse samples');
         expect(samples.reduce((n, b) => n + (b.keys?.length ?? 0), 0) === 2, 'key timing samples');
         expect(JSON.stringify(session.reports).includes('KeyA') === false, 'key identity must not be reported');
+        const seen = session.reports.map(r => r.callers ?? r.signals?.callers).filter(Boolean).at(-1);
+        expect(seen.calls >= 3 && seen.frameworks.includes('puppeteer'), `callers: ${JSON.stringify(seen)}`);
+        expect(s.speed.integerMs > 0 && s.speed.floatMs > 0 && s.speed.timerStepMs > 0, `speed: ${JSON.stringify(s.speed)}`);
     }
     // the two pages got different challenges, so their canvas answers must differ
     const answers = [...sessions.values()].map(s => s.reports.find(r => r.kind === 'init')?.challenge?.canvas);
     if (new Set(answers).size !== answers.length) problems.push('challenge answers did not change with the challenge');
 
+    // DUMP=file keeps one real report, e.g. as a fixture for the server's tests
+    if (process.env.DUMP) {
+        const init = [...sessions.values()][0].reports.find(r => r.kind === 'init');
+        writeFileSync(process.env.DUMP, JSON.stringify(init, null, 1));
+    }
     console.log(problems.length ? `\nFAIL\n - ${problems.join('\n - ')}` : `\nPASS: ${sessions.size} pages, ${[...sessions.values()].reduce((n, s) => n + s.reports.length, 0)} reports opened`);
     return problems.length ? 1 : 0;
 }

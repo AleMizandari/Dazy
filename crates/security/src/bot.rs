@@ -61,7 +61,7 @@ pub const TRUSTED_BROWSER: Verdict = verdict(90, "browser");
 pub const API_CLIENT: Verdict = verdict(50, "api-client");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Engine {
+pub enum Engine {
     Chromium,
     Gecko,
     WebKit,
@@ -108,7 +108,7 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-fn claimed_engine(ua: &str) -> Option<Engine> {
+pub fn claimed_engine(ua: &str) -> Option<Engine> {
     if !ua.starts_with("Mozilla/5.0") {
         return None;
     }
@@ -170,6 +170,38 @@ pub fn classify_api(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verd
     match classify(user_agent, info) {
         DECLARED_BOT | NO_USER_AGENT | LIBRARY | UNKNOWN => API_CLIENT,
         browser_claim => browser_claim,
+    }
+}
+
+/// The sensor script caught the browser being driven by a program.
+pub const AUTOMATED_BROWSER: Verdict = verdict(1, "automated-browser");
+/// What the browser reports about itself contradicts what the server can see.
+pub const INCONSISTENT_CLIENT: Verdict = verdict(3, "inconsistent-client");
+/// Several weaker oddities in the sensor report.
+pub const SUSPICIOUS_CLIENT: Verdict = verdict(15, "suspicious-client");
+/// One oddity: not enough to act on, enough to withhold trust.
+pub const ODD_CLIENT: Verdict = verdict(40, "suspicious-client");
+/// Keeps loading pages but never runs the sensor script.
+pub const NO_SENSOR: Verdict = verdict(20, "no-sensor");
+/// The sensor ran in a real, unmodified browser and nothing contradicted it.
+pub const VERIFIED_BROWSER: Verdict = verdict(90, "verified-browser");
+/// As above, and a person was seen using the page.
+pub const VERIFIED_HUMAN: Verdict = verdict(95, "verified-browser");
+
+/// Folds in what the sensor script reported from inside the browser. It can sink a
+/// verdict, or lift one that the network layers alone could not vouch for. A verdict
+/// already below 30 is not lifted: a clean browser on a hostile address stays suspect.
+pub fn apply_sensor(base: Verdict, sensor: &crate::sensor::Assessment) -> Verdict {
+    use crate::sensor::Outcome::*;
+    match sensor.outcome {
+        Automation => AUTOMATED_BROWSER,
+        Inconsistent => lower(base, INCONSISTENT_CLIENT),
+        Suspicious => lower(base, SUSPICIOUS_CLIENT),
+        Odd => lower(base, ODD_CLIENT),
+        Missing => lower(base, NO_SENSOR),
+        Clean if base.score < 30 => base,
+        Clean if sensor.human_input => VERIFIED_HUMAN,
+        Clean => VERIFIED_BROWSER,
     }
 }
 
@@ -415,5 +447,27 @@ mod tests {
         assert_eq!(combine(API_CLIENT, &ip(flag::TOR, 40)), ANONYMIZER);
         assert_eq!(combine(API_CLIENT, &ip(flag::BOT, 40)), BOT_IP);
         assert_eq!(combine(API_CLIENT, &ip(flag::ATTACKER, 95)), BAD_IP);
+    }
+
+    #[test]
+    fn sensor_reports() {
+        use crate::sensor::{Assessment, Outcome};
+        let sensor = |outcome, human_input| Assessment { outcome, findings: Vec::new(), human_input };
+
+        // a clean report lifts what the network layers could not vouch for
+        assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Clean, false)), VERIFIED_BROWSER);
+        assert_eq!(apply_sensor(UNVERIFIED, &sensor(Outcome::Clean, true)), VERIFIED_HUMAN);
+        assert_eq!(apply_sensor(TLS_MISMATCH_RESIDENTIAL, &sensor(Outcome::Clean, true)), VERIFIED_HUMAN);
+        // but not a client on a hostile address
+        assert_eq!(apply_sensor(BAD_IP, &sensor(Outcome::Clean, true)), BAD_IP);
+        assert_eq!(apply_sensor(DATACENTER_BROWSER, &sensor(Outcome::Clean, true)), DATACENTER_BROWSER);
+
+        assert_eq!(apply_sensor(TRUSTED_BROWSER, &sensor(Outcome::Automation, true)), AUTOMATED_BROWSER);
+        assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Inconsistent, false)), INCONSISTENT_CLIENT);
+        assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Suspicious, false)), SUSPICIOUS_CLIENT);
+        assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Odd, false)), ODD_CLIENT);
+        assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Missing, false)), NO_SENSOR);
+        // never raises through a penalty
+        assert_eq!(apply_sensor(SPOOFED_BROWSER, &sensor(Outcome::Missing, false)), SPOOFED_BROWSER);
     }
 }

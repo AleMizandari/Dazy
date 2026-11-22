@@ -4,7 +4,7 @@ use crate::{device, functions};
 use http::HeaderMap;
 use std::net::IpAddr;
 use std::sync::LazyLock;
-use wirefilter::{Bytes, CompoundType, LhsValue, Map, Scheme, SchemeBuilder, Type, TypedArray, TypedMap};
+use wirefilter::{Array, Bytes, CompoundType, LhsValue, Map, Scheme, SchemeBuilder, Type, TypedArray, TypedMap};
 
 /// Everything known about one request. Borrowed, so building it copies nothing.
 pub struct Facts<'a> {
@@ -35,6 +35,12 @@ pub struct Facts<'a> {
     pub ja4: &'a str,
     /// Empty unless the connection is HTTP/2.
     pub h2_fingerprint: &'a str,
+    /// What the browser sensor has established about this visitor: `none` (no
+    /// session yet), `pending`, `clean`, `odd`, `suspicious`, `inconsistent`,
+    /// `automation` or `missing`.
+    pub sensor_status: &'a str,
+    /// Names of the sensor's findings, e.g. `webdriver`, `timezone-ip-mismatch`.
+    pub sensor_findings: &'a [&'a str],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,6 +83,18 @@ fn ip() -> Type {
 /// Header name -> all its values, as in Cloudflare: `http.request.headers["accept"][0]`.
 fn header_map() -> Type {
     Type::Map(CompoundType::from(Type::Array(CompoundType::from(Type::Bytes))))
+}
+
+fn text_list() -> Type {
+    Type::Array(CompoundType::from(Type::Bytes))
+}
+
+fn sensor_findings<'a>(f: &Facts<'a>) -> LhsValue<'a> {
+    let mut list: TypedArray<'a, Bytes<'a>> = TypedArray::new();
+    for name in f.sensor_findings {
+        list.push((*name).into());
+    }
+    LhsValue::Array(Array::from(list))
 }
 
 fn text(s: &str) -> LhsValue<'_> {
@@ -135,6 +153,8 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "tls.ja3", ty: bytes, get: |f| text(f.ja3) },
     FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
     FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
+    FieldDef { name: "sensor.status", ty: bytes, get: |f| text(f.sensor_status) },
+    FieldDef { name: "sensor.findings", ty: text_list, get: sensor_findings },
     FieldDef { name: "device.type", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
     FieldDef { name: "device.os", ty: bytes, get: |f| text(device::os(f.user_agent)) },
     FieldDef { name: "device.browser", ty: bytes, get: |f| text(device::browser(f.user_agent)) },

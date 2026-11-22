@@ -6,6 +6,11 @@ edition.workspace = true
 [dependencies]
 # hashing only; the same BoringSSL build pingora links
 boring = "5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
 log = "0.4"
 quick_cache = "0.6"
 redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
