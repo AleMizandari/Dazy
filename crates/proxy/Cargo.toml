@@ -1,0 +1,23 @@
+[package]
+name = "waf-proxy"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "waf-proxy"
+path = "src/main.rs"
+
+[dependencies]
+pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+log = "0.4"
+env_logger = "0.11"
+bytes = "1"
+http = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"

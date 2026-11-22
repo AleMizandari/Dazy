@@ -1,0 +1,219 @@
+mod config;
+mod filter;
+mod hostmap;
+mod proxy;
+mod tls;
+
+use clap::Parser;
+use config::Config;
+use hostmap::HostMap;
+use log::{info, warn};
+use pingora::apps::HttpServerOptions;
+use pingora::lb::health_check::TcpHealthCheck;
+use pingora::lb::LoadBalancer;
+use pingora::listeners::tls::TlsSettings;
+use pingora::listeners::TcpSocketOptions;
+use pingora::proxy::ProxyServiceBuilder;
+use pingora::server::configuration::{Opt, ServerConf};
+use pingora::server::Server;
+use pingora::services::background::background_service;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[derive(Parser)]
+#[command(about = "Agentic WAF reverse proxy")]
+struct Cli {
+    #[arg(short, long, default_value = "config/waf.yaml")]
+    config: String,
+    /// Validate the configuration and exit
+    #[arg(short, long)]
+    test: bool,
+    /// Run in the background
+    #[arg(short, long)]
+    daemon: bool,
+    /// Take over listening sockets from a running instance (zero-downtime upgrade)
+    #[arg(short, long)]
+    upgrade: bool,
+}
+
+/// Every connection costs a file descriptor (two when proxied), so lift the soft limit to the hard one.
+fn raise_fd_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain syscalls on a valid, initialized struct
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let mut target = lim.rlim_max;
+        // macOS rejects values above OPEN_MAX (10240) even when the hard limit is "unlimited"
+        if cfg!(target_os = "macos") {
+            target = target.min(10240);
+        }
+        if target > lim.rlim_cur {
+            lim.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                warn!("could not raise open file limit: {}", std::io::Error::last_os_error());
+                return;
+            }
+        }
+        info!("open file limit: {}", lim.rlim_cur);
+    }
+}
+
+fn server_conf(cfg: &Config) -> ServerConf {
+    let s = &cfg.server;
+    let threads = match s.threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    };
+    let mut conf = ServerConf::default();
+    conf.threads = threads;
+    conf.work_stealing = s.work_stealing;
+    conf.listener_tasks_per_fd = match s.listener_tasks_per_fd {
+        0 => threads,
+        n => n,
+    };
+    conf.upstream_keepalive_pool_size = s.upstream_keepalive_pool_size;
+    conf.grace_period_seconds = Some(s.grace_period_seconds);
+    conf.graceful_shutdown_timeout_seconds = Some(s.graceful_shutdown_timeout_seconds);
+    conf.error_log = s.error_log.clone();
+    conf.user = s.user.clone();
+    conf.group = s.group.clone();
+    if let Some(pid_file) = &s.pid_file {
+        conf.pid_file = pid_file.clone();
+    }
+    conf
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let cfg = Config::load(&cli.config)?;
+
+    // Certificates are loaded before the server is created so config errors surface with -t
+    let mut certs = HostMap::default();
+    let mut fallback_cert = None;
+    for site in &cfg.sites {
+        let Some(t) = &site.tls else { continue };
+        let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
+        for host in &site.hosts {
+            if !certs.insert(host, ck.clone()) {
+                return Err(format!("host {host} is configured more than once"));
+            }
+        }
+        if site.default || fallback_cert.is_none() {
+            fallback_cert = Some(ck);
+        }
+    }
+    let cert_store = fallback_cert.map(|fallback| {
+        Arc::new(tls::CertStore {
+            by_host: certs,
+            fallback,
+        })
+    });
+
+    let opt = Opt {
+        upgrade: cli.upgrade,
+        daemon: cli.daemon,
+        nocapture: false,
+        test: cli.test,
+        conf: None,
+    };
+    let mut server = Server::new_with_opt_and_conf(opt, server_conf(&cfg));
+    server.bootstrap();
+
+    let mut sites = HostMap::default();
+    let mut default_site = None;
+    for (i, sc) in cfg.sites.iter().enumerate() {
+        let sni = sc.upstream_sni.clone().unwrap_or_else(|| sc.hosts[0].clone());
+        let mut lb = LoadBalancer::try_from_iter(sc.upstreams.iter().map(String::as_str))
+            .map_err(|e| format!("sites[{i}]: bad upstream address: {e}"))?;
+        let hc = if sc.upstream_tls {
+            TcpHealthCheck::new_tls(&sni)
+        } else {
+            TcpHealthCheck::new()
+        };
+        lb.set_health_check(hc);
+        lb.health_check_frequency =
+            Some(Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)));
+        let health = background_service(&format!("health-check-{i}"), lb);
+
+        let site = Arc::new(proxy::Site {
+            lb: health.task(),
+            upstream_tls: sc.upstream_tls,
+            upstream_sni: sni,
+            force_https: sc.force_https,
+        });
+        server.add_service(health);
+        for host in &sc.hosts {
+            // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
+            if !sites.insert(host, site.clone()) {
+                return Err(format!("host {host} is configured more than once"));
+            }
+        }
+        if sc.default {
+            default_site = Some(site);
+        }
+    }
+
+    let waf = proxy::WafProxy {
+        sites,
+        default_site,
+        limits: cfg.limits.clone(),
+        upstream: cfg.upstream.clone(),
+        access_log: cfg.server.access_log,
+    };
+    let limits = &cfg.limits;
+    let mut server_options = HttpServerOptions::default();
+    server_options.keepalive_request_limit =
+        (limits.keepalive_requests > 0).then_some(limits.keepalive_requests);
+    server_options.h2_idle_timeout = Some(Duration::from_secs(limits.h2_idle_timeout_secs));
+    let mut service = ProxyServiceBuilder::new(&server.configuration, waf)
+        .name("waf-proxy")
+        .server_options(server_options)
+        .build();
+
+    let mut sock_opt = TcpSocketOptions::default();
+    sock_opt.so_reuseport = Some(cfg.listeners.reuseport);
+    sock_opt.tcp_fastopen = cfg.listeners.tcp_fastopen;
+
+    for addr in &cfg.listeners.http {
+        service.add_tcp_with_settings(addr, sock_opt.clone());
+    }
+    for addr in &cfg.listeners.https {
+        let store = cert_store.clone().expect("validated: https requires a certificate");
+        let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store)))
+            .map_err(|e| format!("tls setup: {e}"))?;
+        settings.enable_h2();
+        service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
+    }
+    if !cfg.blocked_ips.is_empty() {
+        let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
+        service.set_connection_filter(Arc::new(filter::IpBlocklist(blocked)));
+    }
+
+    info!(
+        "starting: {} threads, http {:?}, https {:?}, {} site(s)",
+        server.configuration.threads,
+        cfg.listeners.http,
+        cfg.listeners.https,
+        cfg.sites.len()
+    );
+    server.add_service(service);
+    server.run_forever();
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+    raise_fd_limit();
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
