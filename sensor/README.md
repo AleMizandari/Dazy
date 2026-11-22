@@ -1,0 +1,65 @@
+# WAF sensor
+
+The script the proxy adds to HTML pages. It collects raw facts about the browser
+and how the page is used, seals them, and reports to the proxy. It forms no
+verdict of its own: all scoring happens on the server, where it can be checked
+against what the proxy saw at the TLS and HTTP layers.
+
+```sh
+npm install
+npm run build     # dist/sensor.js
+npm test          # crypto against Node's implementation and the RFC vector
+npm run e2e       # headless Chrome through a stand-in server
+npm run demo      # http://localhost:8787, reports printed in the terminal
+```
+
+## What the server must provide
+
+A config per session, as base64url-encoded JSON:
+
+| Field | |
+|---|---|
+| `sid` | session id, 8-128 chars of `A-Z a-z 0-9 _ -` |
+| `key` | base64url of 32 random or derived bytes |
+| `nonce` | any string; must come back inside the sealed report |
+| `endpoint` | where to POST, default `/__waf/b` |
+| `interval` | ms between heartbeats, default 30000 |
+| `challenge` | optional `{ text, seed }` picked by the server |
+
+Two ways to deliver it:
+
+- `<script src="/__waf/s.js" data-config="...">` keeps the script cacheable.
+- Replace the marker `%%WAF_SENSOR_CONFIG%%` inside the script body.
+
+## What the server receives
+
+`POST <endpoint>` with a `text/plain` body:
+
+```
+1.<sid>.<seq>.<base64url(nonce12 | ciphertext | tag16)>
+```
+
+ChaCha20-Poly1305 (RFC 8439) under the session key, with `<sid>.<seq>` as
+associated data. `seq` starts at 1 and only goes up; reject anything else.
+
+The opened JSON:
+
+| Field | |
+|---|---|
+| `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat` or `hide` |
+| `time`, `uptime`, `path` | client clock, ms on page, `location.pathname` |
+| `signals` | `init` only: 32 named groups, see `src/collect.ts` |
+| `challenge` | `init` only: `{ canvas, math }` answers |
+| `behaviour` | samples since the previous report, see `src/behavior.ts` |
+
+The response may be empty, or JSON with any of `key`, `nonce`, `interval`,
+`stop`. A new `key` or `nonce` applies from the next report on.
+
+## Reports
+
+- `init` once the page has loaded and the browser is idle.
+- `beat` after 5 s, then every `interval`, while the tab is visible; 40 at most.
+- `hide` when the tab is hidden or closed, if anything new was recorded.
+
+Key presses are reported as timings only. Which key, and anything typed, never
+leaves the browser.

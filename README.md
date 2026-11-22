@@ -14,6 +14,7 @@ crates/proxy/      the binary: Pingora glue, TLS, routing, config, rule actions
 crates/security/   who is the client: JA3/JA4 and HTTP/2 fingerprints, IP reputation, bot score
 crates/rules/      rule engine: Cloudflare-style expressions over request facts
 crates/ratelimit/  sliding-window rate limiter
+sensor/            browser script: raw client signals, sealed and reported to the proxy
 config/            waf.example.yaml, rules.example.yaml — copy and edit
 ```
 
