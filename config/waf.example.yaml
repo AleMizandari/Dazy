@@ -29,10 +29,22 @@ upstream:
   idle_timeout_secs: 60
   connect_retries: 1
   health_check_interval_secs: 2
-  forward_fingerprints: true       # X-Bot-Score, X-Bot-Class, X-JA3, X-JA4, X-H2-Fingerprint
+  forward_fingerprints: true       # X-Bot-*, X-IP-*, X-JA3, X-JA4, X-H2-Fingerprint
 
 # Dropped at accept(), before TLS.
 blocked_ips: []
+
+# IP reputation (ipgeolocation.io). Needs IPGEO_API_KEY in the environment.
+# Remove this section to turn it off.
+ip_intel:
+  redis_url: redis://127.0.0.1:6379   # shared cache; omit for memory only
+  cache_entries: 500000               # IPs held in memory
+  ram_ttl_secs: 3600
+  redis_ttl_secs: 604800              # reuse an answer for 7 days
+  queue_size: 10000
+  batch_size: 100                     # IPs per provider request
+  batch_linger_ms: 50
+  max_lookups_per_minute: 600         # cost cap during attacks
 
 sites:
   - hosts: ["example.com", "*.example.com"]

@@ -4,6 +4,7 @@
 //! Nothing is blocked here; the verdict is forwarded and logged for the layers above.
 
 use crate::fingerprint::ClientInfo;
+use crate::ipintel::{flag, IpInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Verdict {
@@ -30,6 +31,21 @@ pub const UNKNOWN: Verdict = verdict(30, "unknown");
 pub const UNVERIFIED: Verdict = verdict(50, "unverified");
 /// TLS and HTTP/2 both match the claimed browser. Not 99: good impersonation tools exist.
 pub const BROWSER: Verdict = verdict(80, "browser");
+
+/// Self-declared bot coming from an address the provider knows as a legitimate crawler
+/// (Googlebot and the like). Automated, but usually welcome: scored neutral.
+pub const VERIFIED_BOT: Verdict = verdict(50, "verified-bot");
+/// The provider rates it 80+ out of 100, or lists it as an attack source and rates it 50+.
+/// The attacker flag alone is not trusted: it is set on some harmless public services.
+pub const BAD_IP: Verdict = verdict(1, "bad-ip");
+pub const BOT_IP: Verdict = verdict(10, "bot-ip");
+/// Tor exit or open/residential proxy.
+pub const ANONYMIZER: Verdict = verdict(15, "anonymizer");
+/// Claims to be a person's browser but connects from a server network.
+pub const DATACENTER_IP: Verdict = verdict(15, "datacenter-ip");
+pub const RISKY_IP: Verdict = verdict(25, "risky-ip");
+/// Plenty of real people use VPNs; a mild penalty only.
+pub const VPN: Verdict = verdict(40, "vpn");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Engine {
@@ -134,6 +150,31 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     }
 }
 
+/// Folds IP reputation into a verdict. Reputation can only lower a score, with one
+/// exception: it can vouch for a declared bot.
+pub fn apply_ip(base: Verdict, ip: &IpInfo) -> Verdict {
+    if base == DECLARED_BOT && ip.has(flag::GOOD_BOT) {
+        return VERIFIED_BOT;
+    }
+    // Corporate gateways, VPNs and privacy relays sit in datacenters but carry real people
+    let people_behind = ip.has(flag::CORPORATE_GATEWAY | flag::VPN | flag::RELAY);
+    let claims_human = base.score >= TLS_MISMATCH.score;
+    let findings = [
+        (ip.threat >= 80 || (ip.has(flag::ATTACKER) && ip.threat >= 50), BAD_IP),
+        (ip.has(flag::BOT) && !ip.has(flag::GOOD_BOT), BOT_IP),
+        (ip.has(flag::TOR | flag::PROXY | flag::RESIDENTIAL_PROXY), ANONYMIZER),
+        (ip.has(flag::DATACENTER) && !people_behind && claims_human, DATACENTER_IP),
+        (ip.has(flag::SPAM | flag::ATTACKER) || ip.threat >= 50, RISKY_IP),
+        (ip.has(flag::VPN), VPN),
+    ];
+    findings
+        .into_iter()
+        .filter(|(hit, v)| *hit && v.score < base.score)
+        .map(|(_, v)| v)
+        .min_by_key(|v| v.score)
+        .unwrap_or(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +243,30 @@ mod tests {
         assert_eq!(classify(Some(CHROME_UA), Some(&info(old, None))), TLS_MISMATCH);
         assert_eq!(classify(Some(CHROME_UA), Some(&info(no_h2, None))), TLS_MISMATCH);
         assert_eq!(classify(Some(CHROME_UA), None), UNVERIFIED);
+    }
+
+    #[test]
+    fn ip_reputation() {
+        let ip = |flags, threat| IpInfo { flags, threat, ..Default::default() };
+        let clean = ip(0, 5);
+        assert_eq!(apply_ip(BROWSER, &clean), BROWSER);
+        assert_eq!(apply_ip(DECLARED_BOT, &clean), DECLARED_BOT);
+
+        // Googlebot from Google's crawler range vs. "Googlebot" from anywhere else
+        let crawler = ip(flag::BOT | flag::GOOD_BOT | flag::DATACENTER, 15);
+        assert_eq!(apply_ip(DECLARED_BOT, &crawler), VERIFIED_BOT);
+        assert_eq!(apply_ip(DECLARED_BOT, &ip(flag::DATACENTER, 5)), DECLARED_BOT);
+
+        assert_eq!(apply_ip(BROWSER, &ip(flag::TOR | flag::ATTACKER, 95)), BAD_IP);
+        assert_eq!(apply_ip(BROWSER, &ip(0, 85)), BAD_IP);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::ATTACKER, 35)), RISKY_IP);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::TOR, 40)), ANONYMIZER);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER, 5)), DATACENTER_IP);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER | flag::VPN, 5)), VPN);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::DATACENTER | flag::CORPORATE_GATEWAY, 5)), BROWSER);
+        assert_eq!(apply_ip(BROWSER, &ip(flag::SPAM, 30)), RISKY_IP);
+        // never raises a score that is already lower
+        assert_eq!(apply_ip(SPOOFED_BROWSER, &ip(flag::VPN, 5)), SPOOFED_BROWSER);
+        assert_eq!(apply_ip(DECLARED_BOT, &ip(flag::DATACENTER, 5)), DECLARED_BOT);
     }
 }

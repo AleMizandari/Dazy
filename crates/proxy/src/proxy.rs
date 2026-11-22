@@ -2,6 +2,7 @@ use crate::bot::{self, Verdict};
 use crate::config::{Limits, UpstreamDefaults};
 use crate::fingerprint::ClientInfo;
 use crate::hostmap::HostMap;
+use crate::ipintel::{IpInfo, IpIntel};
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
@@ -28,12 +29,14 @@ pub struct WafProxy {
     pub limits: Limits,
     pub upstream: UpstreamDefaults,
     pub access_log: bool,
+    pub ip_intel: Option<Arc<IpIntel>>,
 }
 
 #[derive(Default)]
 pub struct Ctx {
     site: Option<Arc<Site>>,
     bot: Option<Verdict>,
+    ip: Option<IpInfo>,
     connect_tries: u8,
     body_bytes: u64,
 }
@@ -71,7 +74,14 @@ impl ProxyHttp for WafProxy {
 
         let req = session.req_header();
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
-        ctx.bot = Some(bot::classify(user_agent, client_info(session)));
+        let mut verdict = bot::classify(user_agent, client_info(session));
+        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        // Memory read only; an unknown IP is queued and scored from its next request on
+        ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
+        if let Some(ip) = &ctx.ip {
+            verdict = bot::apply_ip(verdict, ip);
+        }
+        ctx.bot = Some(verdict);
 
         let host = request_host(req);
         let Some(site) = host
@@ -191,7 +201,13 @@ impl ProxyHttp for WafProxy {
         let info = client_info(session).filter(|_| forward);
         let bot = ctx.bot.filter(|_| forward);
         let score = bot.map(|b| b.score.to_string());
+        let ip = ctx.ip.filter(|_| forward);
+        let asn = ip.filter(|i| i.asn != 0).map(|i| i.asn.to_string());
+        let threat = ip.map(|i| i.threat.to_string());
         let fingerprints = [
+            ("X-IP-Country", ip.as_ref().and_then(|i| i.country())),
+            ("X-IP-ASN", asn.as_deref()),
+            ("X-IP-Threat", threat.as_deref()),
             ("X-Bot-Score", score.as_deref()),
             ("X-Bot-Class", bot.map(|b| b.class)),
             ("X-JA3", info.map(|i| i.ja3.as_str())),
@@ -219,12 +235,13 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
             ctx.bot.map_or(0, |b| b.score),
             ctx.bot.map_or("-", |b| b.class),
+            ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),
             info.and_then(|i| i.h2.get()).map_or("-", |s| s),

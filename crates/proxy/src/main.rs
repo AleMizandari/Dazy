@@ -4,6 +4,7 @@ mod filter;
 mod fingerprint;
 mod h2fp;
 mod hostmap;
+mod ipintel;
 mod proxy;
 mod tls;
 
@@ -41,6 +42,9 @@ struct Cli {
     /// Take over listening sockets from a running instance (zero-downtime upgrade)
     #[arg(short, long)]
     upgrade: bool,
+    /// Look up these IPs through the ip_intel pipeline, print the results and exit
+    #[arg(long, value_name = "IP", num_args = 1..)]
+    check_ip: Vec<std::net::IpAddr>,
 }
 
 /// Every connection costs a file descriptor (two when proxied), so lift the soft limit to the hard one.
@@ -95,8 +99,49 @@ fn server_conf(cfg: &Config) -> ServerConf {
     conf
 }
 
+/// Runs the same queue -> Redis -> provider path the proxy uses, for the given IPs.
+fn check_ips(cfg: &Config, ips: &[std::net::IpAddr]) -> Result<(), String> {
+    let ip_cfg = cfg.ip_intel.as_ref().ok_or("ip_intel is not configured")?;
+    let (intel, worker) = ipintel::IpIntel::new(ip_cfg)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move { worker.run(shutdown).await });
+        let started = std::time::Instant::now();
+        let mut pending: Vec<_> = ips.to_vec();
+        while !pending.is_empty() && started.elapsed() < Duration::from_secs(15) {
+            pending.retain(|ip| match intel.lookup(*ip) {
+                Some(info) => {
+                    let verdict = bot::apply_ip(bot::BROWSER, &info);
+                    println!(
+                        "{ip}: country={} asn={} threat={} flags={:#x} -> a browser from here scores {}/{} ({} ms)",
+                        info.country().unwrap_or("-"),
+                        info.asn,
+                        info.threat,
+                        info.flags,
+                        verdict.score,
+                        verdict.class,
+                        started.elapsed().as_millis()
+                    );
+                    false
+                }
+                None => true,
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for ip in pending {
+            println!("{ip}: no result (private address, lookup failed, or timed out)");
+        }
+    });
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let cfg = Config::load(&cli.config)?;
+    if !cli.check_ip.is_empty() {
+        return check_ips(&cfg, &cli.check_ip);
+    }
+    let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
 
     // Certificates are loaded before the server is created so config errors surface with -t
     let mut certs = HostMap::default();
@@ -164,12 +209,18 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 
+    let ip_intel = ip_intel.map(|(intel, worker)| {
+        server.add_service(background_service("ip-intel", worker));
+        intel
+    });
+
     let waf = proxy::WafProxy {
         sites,
         default_site,
         limits: cfg.limits.clone(),
         upstream: cfg.upstream.clone(),
         access_log: cfg.server.access_log,
+        ip_intel,
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
