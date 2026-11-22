@@ -5,3 +5,4 @@
 # secrets (API keys)
 .env
 /config/rules.yaml
+widget-sdk/

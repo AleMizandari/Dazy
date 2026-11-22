@@ -1,6 +1,6 @@
 use crate::actions::{Action, Policy};
 use crate::balancer::Balancer;
-use crate::config::{Limits, UpstreamDefaults};
+use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -24,6 +24,7 @@ pub struct Site {
     pub upstream_tls: bool,
     pub upstream_sni: String,
     pub force_https: bool,
+    pub api: ApiScope,
 }
 
 pub struct WafProxy {
@@ -108,8 +109,20 @@ impl ProxyHttp for WafProxy {
         session.set_keepalive(Some(limits.keepalive_timeout_secs));
 
         let req = session.req_header();
+        let host = request_host(req);
+        // Unknown hosts are refused further down, after the rules have seen them
+        let site = host
+            .and_then(|h| self.sites.get(h))
+            .or(self.default_site.as_ref())
+            .cloned();
+        let is_api = site.as_ref().is_some_and(|s| s.api.covers(req.uri.path()));
+
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
-        let mut verdict = bot::classify(user_agent, client_info(session));
+        let mut verdict = if is_api {
+            bot::classify_api(user_agent, client_info(session))
+        } else {
+            bot::classify(user_agent, client_info(session))
+        };
         let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
@@ -126,7 +139,7 @@ impl ProxyHttp for WafProxy {
             let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let tls = client_info(session);
             let facts = Facts {
-                host: strip_port(request_host(req).unwrap_or("")),
+                host: strip_port(host.unwrap_or("")),
                 method: req.method.as_str(),
                 uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
                 path: req.uri.path(),
@@ -142,6 +155,7 @@ impl ProxyHttp for WafProxy {
                 cookie: header(http::header::COOKIE),
                 headers: &req.headers,
                 ssl: is_tls(session),
+                is_api,
                 ip: client_ip.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical()),
                 ip_info: ctx.ip.as_ref().map(ip_facts),
                 bot_score: verdict.score,
@@ -207,12 +221,7 @@ impl ProxyHttp for WafProxy {
             }
         }
 
-        let host = request_host(req);
-        let Some(site) = host
-            .and_then(|h| self.sites.get(h))
-            .or(self.default_site.as_ref())
-            .cloned()
-        else {
+        let Some(site) = site else {
             session.respond_error(421).await?;
             return Ok(true);
         };

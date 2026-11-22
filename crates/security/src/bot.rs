@@ -56,6 +56,10 @@ pub const TLS_MISMATCH_RESIDENTIAL: Verdict = verdict(35, "tls-mismatch");
 /// Browser fingerprints match and the address is an ordinary, clean one.
 pub const TRUSTED_BROWSER: Verdict = verdict(90, "browser");
 
+/// A program calling an endpoint that is meant for programs. Expected, so scored
+/// neutral: neither human nor a problem.
+pub const API_CLIENT: Verdict = verdict(50, "api-client");
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Engine {
     Chromium,
@@ -159,6 +163,16 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     }
 }
 
+/// [`classify`] for endpoints marked as API. Being a script is normal there, so honest
+/// automation is not held against the client. A browser claim is still checked: web and
+/// mobile apps call APIs from real browsers, and a script that fakes one has something to hide.
+pub fn classify_api(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict {
+    match classify(user_agent, info) {
+        DECLARED_BOT | NO_USER_AGENT | LIBRARY | UNKNOWN => API_CLIENT,
+        browser_claim => browser_claim,
+    }
+}
+
 /// What kind of network an address belongs to, worst finding first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IpKind {
@@ -240,6 +254,9 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
         (BROWSER, Clean) => TRUSTED_BROWSER,
         (BROWSER, Datacenter) => DATACENTER_BROWSER,
         (BROWSER, Vpn) => VPN_BROWSER,
+
+        // Servers are where API clients live
+        (API_CLIENT, Datacenter | Vpn) => API_CLIENT,
 
         (_, Bot) => BOT_IP,
         (_, Anonymizer) => ANONYMIZER,
@@ -378,5 +395,25 @@ mod tests {
         assert_eq!(combine(VERIFIED_BOT, &ip(0, 90)), BAD_IP);
         assert_eq!(combine(SPOOFED_BROWSER, &clean), SPOOFED_BROWSER);
         assert_eq!(combine(LIBRARY, &clean), LIBRARY);
+    }
+
+    #[test]
+    fn api_endpoints() {
+        let go = info(GO_JA4, Some(GO_H2));
+        // scripts being scripts
+        for ua in [Some("python-requests/2.32"), Some("MyApp/1.0"), Some("okhttp/4.12"), None] {
+            assert_eq!(classify_api(ua, Some(&go)), API_CLIENT, "{ua:?}");
+        }
+        // a real browser calling the API from a web app
+        assert_eq!(classify_api(Some(CHROME_UA), Some(&info(CHROME_JA4, Some(CHROME_H2)))), BROWSER);
+        // a script hiding behind a browser User-Agent is still caught
+        assert_eq!(classify_api(Some(CHROME_UA), Some(&go)), SPOOFED_BROWSER);
+
+        let ip = |flags, threat| IpInfo { flags, threat, ..Default::default() };
+        assert_eq!(combine(API_CLIENT, &ip(flag::DATACENTER, 5)), API_CLIENT);
+        assert_eq!(combine(API_CLIENT, &ip(0, 5)), API_CLIENT);
+        assert_eq!(combine(API_CLIENT, &ip(flag::TOR, 40)), ANONYMIZER);
+        assert_eq!(combine(API_CLIENT, &ip(flag::BOT, 40)), BOT_IP);
+        assert_eq!(combine(API_CLIENT, &ip(flag::ATTACKER, 95)), BAD_IP);
     }
 }

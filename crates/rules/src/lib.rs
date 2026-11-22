@@ -175,6 +175,7 @@ mod tests {
             cookie: "session=abc",
             headers,
             ssl: true,
+            is_api: true,
             ip: "185.220.101.1".parse().unwrap(),
             ip_info: Some(IpFacts {
                 country: "DE",
@@ -226,6 +227,10 @@ mod tests {
             r#"starts_with(http.request.uri.path, "/log") and ends_with(http.host, ".com")"#,
             r#"len(http.request.uri.path) eq 6 and lower(http.request.method) eq "post""#,
             r#"ssl and http.request.version eq "HTTP/2""#,
+            r#"http.request.is_api and not http.request.has_authorization"#,
+            // "this header is missing or empty", for API keys in custom headers
+            r#"not len(http.request.headers["x-api-key"][0]) gt 0"#,
+            r#"len(http.request.headers["x-tag"][0]) gt 0"#,
             r#"http.cookie contains "session=" and http.referer eq """#,
             r#"http.request.headers["accept-language"][0] contains "en""#,
             r#"any(http.request.headers["x-tag"][*] eq "two")"#,

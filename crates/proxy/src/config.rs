@@ -180,11 +180,37 @@ pub struct SiteConfig {
     /// Redirect plain-HTTP requests to HTTPS.
     #[serde(default)]
     pub force_https: bool,
+    /// Which requests are API calls, made by programs rather than people in browsers:
+    /// `true` for the whole site, or a list of path prefixes like `["/api/", "/graphql"]`.
+    #[serde(default)]
+    pub api: ApiScope,
     /// Serve requests whose Host matches no site.
     #[serde(default)]
     pub default: bool,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum ApiScope {
+    Site(bool),
+    Paths(Vec<String>),
+}
+
+impl Default for ApiScope {
+    fn default() -> Self {
+        Self::Site(false)
+    }
+}
+
+impl ApiScope {
+    pub fn covers(&self, path: &str) -> bool {
+        match self {
+            Self::Site(all) => *all,
+            Self::Paths(prefixes) => prefixes.iter().any(|p| path.starts_with(p.as_str())),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +294,11 @@ impl Config {
             if site.upstreams.is_empty() {
                 return Err(format!("sites[{i}]: no upstreams"));
             }
+            if let ApiScope::Paths(prefixes) = &site.api {
+                if let Some(bad) = prefixes.iter().find(|p| !p.starts_with('/')) {
+                    return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));
+                }
+            }
         }
         if self.sites.iter().filter(|s| s.default).count() > 1 {
             return Err("more than one site marked `default`".into());
@@ -276,5 +307,21 @@ impl Config {
             return Err("https listeners configured but no site has a `tls` certificate".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_scope() {
+        let scope = |yaml| serde_yaml::from_str::<ApiScope>(yaml).unwrap();
+        assert!(scope("true").covers("/anything"));
+        assert!(!scope("false").covers("/api/x"));
+        assert!(!ApiScope::default().covers("/api/x"));
+        let paths = scope(r#"["/api/", "/graphql"]"#);
+        assert!(paths.covers("/api/v1/users") && paths.covers("/graphql"));
+        assert!(!paths.covers("/") && !paths.covers("/apiary") && !paths.covers("/docs/api/"));
     }
 }

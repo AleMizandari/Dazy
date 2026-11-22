@@ -209,6 +209,7 @@ fn run(cli: Cli) -> Result<(), String> {
             upstream_tls: sc.upstream_tls,
             upstream_sni: sni,
             force_https: sc.force_https,
+            api: sc.api.clone(),
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones

@@ -22,6 +22,8 @@ pub struct Facts<'a> {
     pub cookie: &'a str,
     pub headers: &'a HeaderMap,
     pub ssl: bool,
+    /// The endpoint is configured as an API: clients are expected to be programs.
+    pub is_api: bool,
     pub ip: IpAddr,
     /// `None` until the IP's reputation lookup has completed.
     pub ip_info: Option<IpFacts<'a>>,
@@ -90,6 +92,10 @@ fn headers<'a>(f: &Facts<'a>) -> LhsValue<'a> {
     LhsValue::Map(Map::from(map))
 }
 
+fn has_authorization(f: &Facts<'_>) -> bool {
+    f.headers.get(http::header::AUTHORIZATION).is_some_and(|v| !v.is_empty())
+}
+
 /// Shorthand for the `ip.src.*` fields, which fall back to empty/zero/false while unknown.
 macro_rules! ip_info {
     ($f:ident, $field:ident) => {
@@ -105,6 +111,8 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "http.request.uri.query", ty: bytes, get: |f| text(f.query) },
     FieldDef { name: "http.request.version", ty: bytes, get: |f| text(f.version) },
     FieldDef { name: "http.request.headers", ty: header_map, get: headers },
+    FieldDef { name: "http.request.is_api", ty: boolean, get: |f| LhsValue::Bool(f.is_api) },
+    FieldDef { name: "http.request.has_authorization", ty: boolean, get: |f| LhsValue::Bool(has_authorization(f)) },
     FieldDef { name: "http.user_agent", ty: bytes, get: |f| text(f.user_agent) },
     FieldDef { name: "http.referer", ty: bytes, get: |f| text(f.referer) },
     FieldDef { name: "http.cookie", ty: bytes, get: |f| text(f.cookie) },

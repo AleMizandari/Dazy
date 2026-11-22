@@ -63,6 +63,7 @@ sites:
       - { addr: "127.0.0.1:8080", weight: 3 }   # gets 3 of every 4 requests
       - "127.0.0.1:8081"                        # weight 1
     force_https: true
+    api: ["/api/", "/graphql"]     # called by programs: scripts are not scored as bots here
     default: true                  # also serves unknown Host / SNI
     tls:
       cert: /etc/waf/certs/example.com/fullchain.pem
@@ -70,6 +71,7 @@ sites:
 
   # - hosts: ["api.other.org"]
   #   upstreams: ["10.0.0.5:443"]
+  #   api: true                    # the whole site is an API
   #   upstream_tls: true
   #   upstream_sni: internal.other.org
   #   tls: { cert: ..., key: ... }

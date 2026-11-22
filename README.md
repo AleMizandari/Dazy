@@ -28,6 +28,14 @@ cargo build --release
 ./target/release/waf-proxy -c config/waf.yaml
 ```
 
+## API endpoints
+
+Mark what programs call, per site: `api: true`, or `api: ["/api/", "/graphql"]`
+for path prefixes. There a script is normal, so honest automation scores a neutral
+50 as `api-client` instead of a bot's 5. A client claiming to be a browser is
+still checked against its fingerprints, and IP reputation still applies. Rules see
+it as `http.request.is_api`, next to `http.request.has_authorization`.
+
 ## Load balancing
 
 Per site: `round_robin` (default), `random`, or `ip_hash` (a client IP sticks to

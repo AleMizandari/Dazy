@@ -23,6 +23,7 @@
 #
 # Fields
 #   http.host  http.request.method  http.request.version  ssl
+#   http.request.is_api (set by `api:` on the site)  http.request.has_authorization
 #   http.request.uri  http.request.uri.path  http.request.uri.query
 #   http.user_agent  http.referer  http.cookie
 #   http.request.headers["name"][0]      any(http.request.headers["name"][*] eq "x")
@@ -57,6 +58,18 @@ rules:
     expression: ip.src.threat_score ge 80
     action: log
 
+  - id: api-without-credentials
+    description: Anonymous API calls get a small budget
+    expression: http.request.is_api and not http.request.has_authorization
+    action: rate_limit
+    params: { requests: 60, period: 60 }
+
+  - id: api-per-key
+    description: Each API credential gets its own budget, wherever it calls from
+    expression: http.request.is_api and http.request.has_authorization
+    action: rate_limit
+    params: { requests: 1000, period: 60, by: ["header:authorization"] }
+
   - id: login-attempts
     description: 5 login attempts a minute per client, then locked out for 10 minutes
     expression: http.request.uri.path eq "/login" and http.request.method eq "POST"
@@ -65,7 +78,7 @@ rules:
 
   - id: bots-slow-lane
     description: Likely-automated clients get a much smaller budget than people
-    expression: bot.score lt 30 and not ip.src.is_verified_bot
+    expression: bot.score lt 30 and not http.request.is_api and not ip.src.is_verified_bot
     action: rate_limit
     params: { requests: 30, period: 60 }
 
