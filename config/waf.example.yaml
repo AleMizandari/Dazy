@@ -111,6 +111,13 @@ waap:
   #   per_second: 20000              # 0 = no limit
   #   reserve_per_second: 10000      # extra, for requests with input or low bot scores
   #   when_exhausted: pass           # pass (uninspected) or refuse (503) such requests
+  # Time inspection may spend on one request's body, so that a body made to be
+  # slow to take apart cannot hold a worker. Ordinary content costs a few ms per
+  # MB, content made to be slow hundreds; the allowance grows with the size.
+  # time:
+  #   per_request_ms: 250
+  #   per_megabyte_ms: 100
+  #   when_exceeded: refuse          # refuse (413), or pass the rest unread
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:

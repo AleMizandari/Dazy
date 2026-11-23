@@ -78,6 +78,42 @@ pub struct WaapConfig {
     /// How many requests inspection may take on, and which ones first.
     #[serde(default)]
     pub budget: BudgetConfig,
+    /// How long inspection may spend on one request.
+    #[serde(default)]
+    pub time: TimeConfig,
+}
+
+/// A body can be made costly to take apart: deep nesting, text that keeps the
+/// expressions busy. Inspection runs on the proxy's workers, so the time one
+/// request may take is capped, counted over all of its body. The cap grows with
+/// the size of the body: ordinary content of any size costs far less per
+/// megabyte than the allowance, content made to be slow far more.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeConfig {
+    /// Milliseconds of inspection one request's body may take whatever its
+    /// size. Ordinary requests take well under one.
+    pub per_request_ms: u64,
+    /// And this many more for each megabyte of body read.
+    pub per_megabyte_ms: u64,
+    /// What happens to a request whose body is not read through in that time:
+    /// `refuse` it with 413, or `pass` the rest unread.
+    pub when_exceeded: Exceeded,
+}
+
+impl Default for TimeConfig {
+    fn default() -> Self {
+        Self { per_request_ms: 250, per_megabyte_ms: 100, when_exceeded: Exceeded::Refuse }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Exceeded {
+    /// An attack can sit behind a body made slow to read, so the safe choice.
+    #[default]
+    Refuse,
+    Pass,
 }
 
 /// Inspection costs real CPU; under a load larger than the machine can inspect,
@@ -254,6 +290,7 @@ pub struct Waap {
     sensitivity: Sensitivity,
     pub max_body_bytes: usize,
     pub beyond_limit: BeyondLimit,
+    pub time: TimeConfig,
     /// What each site has learned, by site name. Empty when learning is off.
     learning: HashMap<String, Learning>,
     state_file: Option<String>,
@@ -310,6 +347,7 @@ impl Waap {
             sensitivity: cfg.sensitivity,
             max_body_bytes: cfg.max_body_bytes,
             beyond_limit: cfg.beyond_limit,
+            time: cfg.time.clone(),
             learning,
             state_file: cfg.learning.state_file.clone(),
             budget: cfg.budget.clone(),
@@ -395,8 +433,18 @@ impl Waap {
         engine::inspect(&self.model, &self.tuning, self.learning.get(origin.site), origin, Part::Head { headers }).map(Verdict::from)
     }
 
-    pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> Option<Verdict> {
+    /// How long inspection may have spent on a request once `bytes` of its
+    /// body have been read.
+    pub fn time_allowed(&self, bytes: usize) -> std::time::Duration {
+        let per_megabyte = u128::from(self.time.per_megabyte_ms) * bytes as u128 / (1 << 20) as u128;
+        std::time::Duration::from_millis(self.time.per_request_ms.saturating_add(u64::try_from(per_megabyte).unwrap_or(u64::MAX)))
+    }
+
+    /// What the body holds, and whether it was read through before
+    /// `origin.deadline`.
+    pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> (Option<Verdict>, bool) {
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data: body };
-        engine::inspect(&self.model, &self.tuning, self.learning.get(origin.site), origin, part).map(Verdict::from)
+        let inspected = engine::inspect_part(&self.model, &self.tuning, self.learning.get(origin.site), origin, part);
+        (inspected.hit.map(Verdict::from), inspected.complete)
     }
 }

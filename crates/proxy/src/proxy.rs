@@ -3,7 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
-use crate::waap::{BeyondLimit, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
+use crate::waap::{BeyondLimit, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
 use waf_security::bot::{self, Verdict};
@@ -98,6 +98,10 @@ pub struct Ctx {
     /// Who the sender is for learning, and the proxy the request came through.
     waf_sender: String,
     waf_proxy_ip: Option<String>,
+    /// Time content inspection has spent on this request's body so far, and
+    /// how much of the body it has been given.
+    waf_spent: Duration,
+    waf_bytes: usize,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -327,6 +331,20 @@ impl WafProxy {
         Ok(())
     }
 
+    /// The body's time for inspection ran out before it was read through:
+    /// refuse it, or let the rest through unread, as configured.
+    fn out_of_time(&self, ctx: &mut Ctx, waap: &Waap) -> Result<()> {
+        ctx.waf_tail = None;
+        if ctx.waf_prevent && waap.time.when_exceeded == Exceeded::Refuse {
+            ctx.action = Some("waf-over-time");
+            return Error::e_explain(ErrorType::HTTPStatus(413), "request body takes too long to inspect");
+        }
+        if ctx.action.is_none() {
+            ctx.action = Some("waf-partly-read");
+        }
+        Ok(())
+    }
+
     /// Runs the rules of one phase and returns what the first deciding rule
     /// decided. Rules that only count or log let the next rule run.
     fn run_rules(&self, session: &Session, ctx: &mut Ctx, phase: Phase) -> Option<Outcome> {
@@ -521,6 +539,17 @@ fn retry_seconds(after: Duration) -> String {
 }
 
 /// Where a request comes from, for content inspection's learning.
+/// Runs one inspection of the body with what is left of the request's time,
+/// and counts what it took.
+fn timed_inspection<T>(ctx: &mut Ctx, waap: &Waap, bytes: usize, inspect: impl FnOnce(&Ctx, Instant) -> (T, bool)) -> (T, bool) {
+    let started = Instant::now();
+    ctx.waf_bytes += bytes;
+    let left = waap.time_allowed(ctx.waf_bytes).saturating_sub(ctx.waf_spent);
+    let (found, complete) = inspect(ctx, started + left);
+    ctx.waf_spent += started.elapsed();
+    (found, complete && !left.is_zero())
+}
+
 fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf_waap::engine::Origin<'a> {
     let header = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
     waf_waap::engine::Origin {
@@ -537,6 +566,7 @@ fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf
         // to tell users behind one address apart
         x_forwarded_for: header("x-forwarded-for"),
         cookie: cookies,
+        deadline: None,
     }
 }
 
@@ -891,8 +921,17 @@ impl ProxyHttp for WafProxy {
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-            let found = waap.inspect_body(&waf_origin(req, ctx, &cookies(req)), content_type, &held);
+            let (found, complete) = timed_inspection(ctx, waap, held.len(), |ctx, deadline| {
+                let cookies = cookies(req);
+                let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
+                waap.inspect_body(&origin, content_type, &held)
+            });
             self.judge_body(session, ctx, waap, found)?;
+            if !complete {
+                self.out_of_time(ctx, waap)?;
+                *body = Some(Bytes::from(held));
+                return Ok(());
+            }
             if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
                 ctx.waf_tail = Some(held[held.len().saturating_sub(TAIL_OVERLAP)..].to_vec());
             }
@@ -903,8 +942,15 @@ impl ProxyHttp for WafProxy {
             if let Some(chunk) = body.as_ref().filter(|chunk| !chunk.is_empty()) {
                 window.extend_from_slice(chunk);
                 let req = session.req_header();
-                let found = waap.inspect_body(&waf_origin(req, ctx, &cookies(req)), None, &window);
+                let (found, complete) = timed_inspection(ctx, waap, chunk.len(), |ctx, deadline| {
+                    let cookies = cookies(req);
+                    let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
+                    waap.inspect_body(&origin, None, &window)
+                });
                 self.judge_body(session, ctx, waap, found)?;
+                if !complete {
+                    return self.out_of_time(ctx, waap);
+                }
                 window.drain(..window.len().saturating_sub(TAIL_OVERLAP));
             }
             if !end_of_stream {

@@ -22,6 +22,7 @@ use crate::reputation::{self, Reputation};
 use crate::score_learning::{ScoreData, ScoreLearning};
 use crate::scores::{self, Scores};
 use std::sync::Arc;
+use std::time::Instant;
 use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
 use crate::parser::Parser;
 use crate::parsers::content_type::ContentTypeParser;
@@ -34,6 +35,10 @@ use crate::util::test_url_bad_utf8_evasion;
 use crate::value_stats::check_url_encoded;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+
+/// With a deadline, a body is read in pieces of this size, the deadline
+/// checked between them: the most that runs over it.
+const TIMED_PIECE: usize = 16 * 1024;
 
 /// The original ignores what a CSP report field scores below this.
 const CSP_REPORT_FLOOR: f64 = 8.0;
@@ -216,6 +221,16 @@ pub struct Origin<'a> {
     pub referer: &'a str,
     pub x_forwarded_for: &'a str,
     pub cookie: &'a str,
+    /// When inspection of this request has to stop: a body made to be costly
+    /// to take apart must not hold a worker. See `Inspected::complete`.
+    pub deadline: Option<Instant>,
+}
+
+/// What `inspect_part` found, and whether it got through the whole part.
+pub struct Inspected {
+    pub hit: Option<Hit>,
+    /// False when the deadline came first: the rest of the part was not read.
+    pub complete: bool,
 }
 
 /// The part of a request to inspect.
@@ -227,7 +242,8 @@ pub enum Part<'p, H> {
 }
 
 /// Inspects a part of a request and judges the worst value in it, using what
-/// the site has learned if `learning` is given.
+/// the site has learned if `learning` is given. Reads the whole part whatever
+/// `origin.deadline` says; see `inspect_part`.
 pub fn inspect<'h>(
     model: &Model,
     tuning: &Tuning,
@@ -235,6 +251,18 @@ pub fn inspect<'h>(
     origin: &Origin,
     part: Part<'_, impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone>,
 ) -> Option<Hit> {
+    let origin = Origin { deadline: None, ..*origin };
+    inspect_part(model, tuning, learning, &origin, part).hit
+}
+
+/// Like `inspect`, but stops reading a body once `origin.deadline` has passed.
+pub fn inspect_part<'h>(
+    model: &Model,
+    tuning: &Tuning,
+    learning: Option<&Learning>,
+    origin: &Origin,
+    part: Part<'_, impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone>,
+) -> Inspected {
     let path = origin.uri.split(['?', ';']).next().unwrap_or("");
     let sender_id = if origin.sender.is_empty() { origin.source } else { origin.sender };
     let sender = Sender {
@@ -259,6 +287,7 @@ pub fn inspect<'h>(
     }
 
     let mut inspector = Inspector::new(model, tuning, path);
+    inspector.deadline = origin.deadline;
     inspector.cache_context = Some(context);
     inspector.sink.learned = learned.as_ref();
     inspector.sink.scores = learning.map(|l| l.scores.snapshot());
@@ -276,6 +305,7 @@ pub fn inspect<'h>(
         }
     }
     let excepted = inspector.skip;
+    let complete = !inspector.out_of_time;
     let mut hit = inspector.into_worst();
 
     // The sender's record: clean requests build it up, attacks run it down, and
@@ -313,7 +343,7 @@ pub fn inspect<'h>(
             false,
         );
     }
-    hit
+    Inspected { hit, complete }
 }
 
 /// A value of the request that looks like an attack.
@@ -694,6 +724,10 @@ pub struct Inspector<'a> {
     cache_context: Option<Vec<u8>>,
     /// The Content-Type header's value: it decides how some values are read.
     content_type_value: Vec<u8>,
+    /// When reading the body has to stop.
+    pub deadline: Option<Instant>,
+    /// The deadline passed before the body was read through.
+    pub out_of_time: bool,
 }
 
 impl<'a> Inspector<'a> {
@@ -713,6 +747,8 @@ impl<'a> Inspector<'a> {
             skip,
             cache_context: None,
             content_type_value: Vec::new(),
+            deadline: None,
+            out_of_time: false,
         }
     }
 
@@ -899,14 +935,36 @@ impl<'a> Inspector<'a> {
         }
         let before = self.sink.found;
         inspect(self);
-        if self.sink.found == before {
+        // a part not read to the end is not known to be clean
+        if self.sink.found == before && !self.out_of_time {
             self.model.clean.mark_clean(key);
         }
     }
 
-    /// A piece of the request body, in order.
+    /// A piece of the request body, in order. With a deadline, it is taken in
+    /// smaller pieces, and what is left when the deadline passes is not read.
     pub fn body(&mut self, data: &[u8]) {
-        if self.skip || data.is_empty() {
+        match self.deadline {
+            None => self.body_piece(data),
+            Some(_) => {
+                for piece in data.chunks(TIMED_PIECE) {
+                    if self.past_deadline() {
+                        return;
+                    }
+                    self.body_piece(piece);
+                }
+            }
+        }
+    }
+
+    /// Whether the deadline has passed; notes it when it has.
+    fn past_deadline(&mut self) -> bool {
+        self.out_of_time |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        self.out_of_time
+    }
+
+    fn body_piece(&mut self, data: &[u8]) {
+        if self.skip || self.out_of_time || data.is_empty() {
             return;
         }
         if self.body_len == 0 && matches!(self.content_type, ContentType::Xml | ContentType::Html | ContentType::Unknown) && hides_as_xml(data) {
@@ -935,7 +993,12 @@ impl<'a> Inspector<'a> {
                 self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
             }
             let mut parser = ParserRaw::new(0, b"body");
-            parser.push(&form, &mut self.deep.receiver(&mut self.sink));
+            for piece in form.chunks(if self.deadline.is_some() { TIMED_PIECE } else { form.len() }) {
+                if self.past_deadline() {
+                    break;
+                }
+                parser.push(piece, &mut self.deep.receiver(&mut self.sink));
+            }
             self.body = Some(parser);
         }
         if let Some(mut parser) = self.body.take() {
@@ -1262,6 +1325,38 @@ mod tests {
         assert!(m.clean.is_clean(key_a) && !m.clean.is_clean(key_b));
         // parts are told apart by where they split, not only by their bytes
         assert_ne!(m.clean.key(b"", &[b"ab", b"c"]), m.clean.key(b"", &[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn a_deadline_stops_reading_the_body() {
+        let Some(m) = model() else { return };
+        let attack = br#"{"a":"x","q":"1' UNION SELECT username,password FROM users--"}"#;
+        let mut body = Vec::new();
+        while body.len() < 64 * 1024 {
+            body.extend_from_slice(br#"{"a":"x","b":[1,2,3]},"#);
+        }
+        let body = [&b"["[..], &body, attack, b"]"].concat();
+        let inspect = |deadline: Option<Instant>| {
+            let origin = Origin { uri: "/api", host: "shop.example", deadline, ..Default::default() };
+            let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type: Some(b"application/json"), data: &body };
+            inspect_part(m, default_tuning(), None, &origin, part)
+        };
+        // with time, the attack at the end is found
+        let read = inspect(Some(Instant::now() + std::time::Duration::from_secs(60)));
+        assert!(read.complete && read.hit.is_some_and(|h| h.threat == ThreatLevel::High));
+        // without, the body is left unread and that is said
+        let unread = inspect(Some(Instant::now()));
+        assert!(!unread.complete && unread.hit.is_none());
+        // and a part not read through is not remembered as clean
+        let mut inspector = Inspector::new(m, default_tuning(), "/");
+        inspector.cache_context = Some(b"deadline".to_vec());
+        inspector.deadline = Some(Instant::now());
+        inspector.cached(&[b"body", &body], |inspector| inspector.body(&body));
+        assert!(inspector.out_of_time && !m.clean.is_clean(m.clean.key(b"deadline", &[b"body", &body])));
+        // `inspect` itself reads everything, whatever the origin says
+        let origin = Origin { uri: "/api", deadline: Some(Instant::now()), ..Default::default() };
+        let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type: Some(b"application/json"), data: &body };
+        assert!(super::inspect(m, default_tuning(), None, &origin, part).is_some());
     }
 }
 
