@@ -55,9 +55,11 @@ sensor:
   max_sessions: 500000
   challenge:                          # the page served by the `challenge` rule action
     pass_secs: 1800                   # how long a passed check lasts
-    base_bits: 15                     # proof-of-work size for an unsuspicious client:
-                                      # 8 puzzles of 2^bits hashes, about 0.1 s on a laptop.
-                                      # Low bot scores and failed attempts add to it.
+    base_bits: 19                     # proof-of-work size for an unsuspicious client:
+                                      # 8 puzzles of 2^bits hashes, about 1 s on a fast
+                                      # laptop. One more bit doubles the time. Low bot
+                                      # scores and failed attempts add to it.
+    mobile_bits: 17                   # the same for phones, which hash several times slower
     max_attempts: 3                   # failed attempts before a client is locked out
     lockout_secs: 300
 

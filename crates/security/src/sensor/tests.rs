@@ -13,7 +13,8 @@ fn scripts() -> Vec<(String, [u8; 32])> {
 }
 
 fn sensor() -> Sensor {
-    let cfg = SensorConfig { grace_secs: 0, ..Default::default() };
+    let challenge = crate::challenge::ChallengeConfig { base_bits: 10, mobile_bits: 9, ..Default::default() };
+    let cfg = SensorConfig { grace_secs: 0, challenge, ..Default::default() };
     Sensor::with(&cfg, &scripts(), [7; 32]).unwrap()
 }
 
@@ -357,7 +358,7 @@ fn challenge_page_round_trip() {
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
     let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
     let bits = cfg["gate"]["bits"].as_u64().unwrap() as u8;
-    assert_eq!((bits, cfg["gate"]["n"].as_u64()), (15, Some(8)));
+    assert_eq!((bits, cfg["gate"]["n"].as_u64()), (10, Some(8)));
 
     let mut report = chrome_report();
     report["kind"] = json!("init");
@@ -393,4 +394,8 @@ fn challenge_page_round_trip() {
     assert!(!reply.passed);
     assert_eq!(body["gate"]["s"], "verify");
     assert_ne!(body["gate"]["salt"], cfg["gate"]["salt"]);
+
+    // a phone is asked for less work
+    let phone = ServerView { user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", ..view() };
+    assert_eq!(config_of(&s.challenge_script(&sid, &phone, request))["gate"]["bits"], 9);
 }

@@ -336,7 +336,9 @@ impl Sensor {
     /// The script for a challenge page: it also does the proof of work, drives the
     /// page, and reports back for a verdict.
     pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> String {
-        self.issue(sid, view, Some(self.challenge.gate(request)))
+        let claimed = crate::ua::parse(view.user_agent);
+        let mobile = claimed.mobile || matches!(claimed.os, crate::ua::Os::Android | crate::ua::Os::Ios);
+        self.issue(sid, view, Some(self.challenge.gate(request, mobile)))
     }
 
     fn issue(&self, sid: &str, view: &ServerView, gate: Option<Gate>) -> String {

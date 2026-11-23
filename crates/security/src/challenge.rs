@@ -22,7 +22,7 @@ pub const PASS_COOKIE: &str = "__waf_pass";
 /// Puzzles per proof of work. Several small ones take a far more predictable time
 /// than one large one, so an unlucky visitor does not wait ten times longer.
 pub const PUZZLES: usize = 8;
-const MAX_BITS: u8 = 22;
+const MAX_BITS: u8 = 23;
 /// Nobody sees a box appear and clicks it faster than this.
 const MIN_REACTION: Duration = Duration::from_millis(300);
 const PAGE: &str = include_str!("challenge.html");
@@ -35,6 +35,8 @@ pub struct ChallengeConfig {
     /// Proof-of-work difficulty for a client nothing is known against: each of the
     /// puzzles takes 2^bits hashes on average. Suspicion and failures add to it.
     pub base_bits: u8,
+    /// The same for phones and tablets, which hash several times slower.
+    pub mobile_bits: u8,
     /// Failed attempts before a client is locked out.
     pub max_attempts: u32,
     /// Seconds a locked-out client stays refused.
@@ -47,7 +49,8 @@ impl Default for ChallengeConfig {
     fn default() -> Self {
         Self {
             pass_secs: 1800,
-            base_bits: 15,
+            base_bits: 19,
+            mobile_bits: 17,
             max_attempts: 3,
             lockout_secs: 300,
             max_clients: 200_000,
@@ -78,6 +81,7 @@ pub(crate) struct Gate {
     pub bits: u8,
     client: u64,
     score: u8,
+    mobile: bool,
     mode: Mode,
     /// The automatic part is over; the page is showing the checkbox.
     interactive: bool,
@@ -136,8 +140,8 @@ fn now_secs() -> u64 {
 
 impl Challenge {
     pub(crate) fn new(cfg: &ChallengeConfig, secret: [u8; 32]) -> Result<Self, String> {
-        if !(8..=18).contains(&cfg.base_bits) {
-            return Err("sensor.challenge.base_bits must be between 8 and 18".into());
+        if !(8..=20).contains(&cfg.base_bits) || !(8..=20).contains(&cfg.mobile_bits) {
+            return Err("sensor.challenge: base_bits and mobile_bits must be between 8 and 20".into());
         }
         if cfg.pass_secs == 0 || cfg.max_attempts == 0 {
             return Err("sensor.challenge: pass_secs and max_attempts must be at least 1".into());
@@ -181,20 +185,25 @@ impl Challenge {
     }
 
     /// Work asked of a client: more the worse it looks and the more often it failed.
-    fn bits(&self, client: u64, score: u8) -> u8 {
+    fn bits(&self, client: u64, score: u8, mobile: bool) -> u8 {
+        let base = if mobile { self.cfg.mobile_bits } else { self.cfg.base_bits };
+        // each bit doubles the work
         let suspicion = match score {
-            0..=29 => 4,
-            30..=49 => 2,
+            0..=29 => 2,
+            30..=49 => 1,
             _ => 0,
         };
         let fails = self.fails(client).min(8) as u8;
-        (self.cfg.base_bits + suspicion + fails).min(MAX_BITS)
+        (base + suspicion + fails).min(MAX_BITS)
     }
 
-    pub(crate) fn gate(&self, request: GateRequest) -> Gate {
+    /// `mobile` is what the client says it is. A desktop claiming to be a phone
+    /// saves some work here and is then caught by the sensor for the claim.
+    pub(crate) fn gate(&self, request: GateRequest, mobile: bool) -> Gate {
         Gate {
             salt: random(),
-            bits: self.bits(request.client, request.score),
+            bits: self.bits(request.client, request.score, mobile),
+            mobile,
             client: request.client,
             score: request.score,
             mode: request.mode,
@@ -205,7 +214,7 @@ impl Challenge {
 
     fn renew(&self, gate: &mut Gate) {
         gate.salt = random();
-        gate.bits = self.bits(gate.client, gate.score);
+        gate.bits = self.bits(gate.client, gate.score, gate.mobile);
         gate.interactive = true;
         gate.issued = Instant::now();
     }
@@ -416,7 +425,7 @@ mod tests {
     const UA: &str = "Mozilla/5.0 Chrome/151.0.0.0";
 
     fn challenge() -> Challenge {
-        let cfg = ChallengeConfig { base_bits: 8, ..Default::default() };
+        let cfg = ChallengeConfig { base_bits: 9, mobile_bits: 8, ..Default::default() };
         Challenge::new(&cfg, [5; 32]).unwrap()
     }
 
@@ -434,7 +443,7 @@ mod tests {
 
     /// The checkbox step, as if it had been on screen for a while.
     fn shown(c: &Challenge, mode: Mode) -> Gate {
-        let mut gate = c.gate(request(c, mode));
+        let mut gate = c.gate(request(c, mode), false);
         let init = answer(&gate, "init", Value::Null);
         assert_eq!(c.judge(&mut gate, &init, Outcome::Odd, false), Some(Step::Verify));
         gate.issued -= Duration::from_secs(2);
@@ -455,7 +464,7 @@ mod tests {
     #[test]
     fn clean_browser_passes_without_a_click() {
         let c = challenge();
-        let mut gate = c.gate(request(&c, Mode::Managed));
+        let mut gate = c.gate(request(&c, Mode::Managed), false);
         let init = answer(&gate, "init", Value::Null);
         assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Pass));
     }
@@ -470,7 +479,7 @@ mod tests {
         assert_eq!(c.judge(&mut gate, &report, Outcome::Odd, false), Some(Step::Pass));
 
         // interactive mode asks even a clean browser
-        let mut gate = c.gate(request(&c, Mode::Interactive));
+        let mut gate = c.gate(request(&c, Mode::Interactive), false);
         let init = answer(&gate, "init", Value::Null);
         assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Verify));
     }
@@ -495,7 +504,7 @@ mod tests {
         assert!(!human_click(&edit(json!({ "pointer": "touch", "moves": 0 })), false));
 
         // too fast after the box appeared
-        let mut gate = c.gate(request(&c, Mode::Managed));
+        let mut gate = c.gate(request(&c, Mode::Managed), false);
         let init = answer(&gate, "init", Value::Null);
         c.judge(&mut gate, &init, Outcome::Odd, false);
         let report = answer(&gate, "gate", click());
@@ -518,7 +527,7 @@ mod tests {
         let client = request(&c, Mode::Managed).client;
         assert!(c.locked(client));
         // a new page, even a clean one, is refused while locked
-        let mut gate = c.gate(request(&c, Mode::Managed));
+        let mut gate = c.gate(request(&c, Mode::Managed), false);
         let init = answer(&gate, "init", Value::Null);
         assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Denied));
         // someone else is not affected
@@ -528,7 +537,7 @@ mod tests {
     #[test]
     fn wrong_work_is_a_failure() {
         let c = challenge();
-        let mut gate = c.gate(request(&c, Mode::Managed));
+        let mut gate = c.gate(request(&c, Mode::Managed), false);
         let report = json!({ "kind": "init", "pow": [1, 2, 3, 4, 5, 6, 7, 8] });
         assert_eq!(c.judge(&mut gate, &report, Outcome::Clean, false), Some(Step::Retry));
     }
@@ -537,7 +546,8 @@ mod tests {
     fn suspicion_costs_work() {
         let c = challenge();
         let client = 1;
-        assert_eq!((c.bits(client, 90), c.bits(client, 40), c.bits(client, 5)), (8, 10, 12));
+        assert_eq!((c.bits(client, 90, false), c.bits(client, 40, false), c.bits(client, 5, false)), (9, 10, 11));
+        assert_eq!(c.bits(client, 90, true), 8);
     }
 
     #[test]

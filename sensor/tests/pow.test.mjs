@@ -25,8 +25,8 @@ test('solutions satisfy the server', async () => {
 
 test('default difficulty is quick', async () => {
     const started = performance.now();
-    await work(crypto.getRandomValues(new Uint8Array(16)), 15, 8);
+    await work(crypto.getRandomValues(new Uint8Array(16)), 19, 8);
     const took = performance.now() - started;
-    console.log(`8 puzzles of 15 bits: ${took.toFixed(0)} ms`);
-    assert.ok(took < 2000);
+    console.log(`8 puzzles of 19 bits: ${took.toFixed(0)} ms`);
+    assert.ok(took < 10_000);
 });
