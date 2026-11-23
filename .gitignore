@@ -6,3 +6,5 @@
 .env
 /config/rules.yaml
 widget-sdk/
+# open-appsec model files: downloaded, not part of this repository
+/crates/waap/model/

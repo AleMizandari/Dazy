@@ -1,0 +1,14 @@
+//! Attack detection for request content: a Rust port of the WAAP engine of
+//! open-appsec (Apache-2.0, see NOTICE). It reads open-appsec's model file as it
+//! is, so their model updates keep working.
+//!
+//! Nothing here knows about the proxy. Values are bytes, since nothing a client
+//! sends is guaranteed to be text.
+
+pub mod model;
+pub mod preconditions;
+pub mod regex;
+pub mod scan;
+pub mod scores;
+pub mod signatures;
+pub mod unescape;

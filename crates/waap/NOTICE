@@ -1,0 +1,12 @@
+This crate is a Rust port of the WAAP (web application and API protection)
+engine of open-appsec:
+
+    https://github.com/openappsec/openappsec
+    components/security_apps/waap
+
+    Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
+    Licensed under the Apache License, Version 2.0.
+
+The detection logic, the order of its steps and the format of the model file
+(`waap.data`) follow the original. The code was rewritten; it is not a copy of
+the C++ sources. The model file itself is not part of this repository.
