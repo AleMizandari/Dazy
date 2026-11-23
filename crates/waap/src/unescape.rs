@@ -123,7 +123,7 @@ fn hex_value(ch: u8) -> u8 {
     }
 }
 
-fn from_hex(ch: u8) -> Option<u8> {
+pub(crate) fn from_hex(ch: u8) -> Option<u8> {
     is_hex_digit(ch).then(|| hex_value(ch))
 }
 
@@ -500,7 +500,7 @@ fn put_utf8(text: &mut [u8], dst: &mut usize, value: u16) {
 
 /// Decodes HTML character references in place: `&name;` from the table below,
 /// `&#NNN;` and `&#xHHH;`. The result is UTF-8; numeric values wrap at 16 bits.
-fn escape_html(text: &mut Vec<u8>) {
+pub(crate) fn escape_html(text: &mut Vec<u8>) {
     #[derive(PartialEq)]
     enum State {
         Copy,

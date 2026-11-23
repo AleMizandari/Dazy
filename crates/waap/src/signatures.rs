@@ -45,6 +45,35 @@ pub struct Signatures {
     /// Pattern groups that say nothing when found in binary data. Matched against
     /// the whole group name.
     pub binary_data_filter: Single,
+    /// Pattern groups that say nothing when found in WAP binary XML. Matched
+    /// against the whole group name.
+    pub wbxml_data_filter: Single,
+
+    /// Cuts a `|`-separated list into its items.
+    pub pipe_split: Single,
+    /// Cuts a `;`-separated list into its items.
+    pub semicolon_split: Single,
+    /// The start of a value serialised by PHP.
+    pub php_serialize_identifier: Single,
+    /// A page of HTML.
+    pub html: Single,
+    /// Scheme, host, port and path of a URL, as four groups.
+    pub uri_parser: Single,
+    /// A Confluence macro, which starts like JSON and is not. Matched against
+    /// the whole value, with a dot that matches line ends as in Boost.
+    pub confluence_macro: Single,
+    /// The first bytes of known binary formats.
+    pub format_magic_binary: Single,
+    /// Kind of content (`html_input`, `pipes`, ...) to what a value of that
+    /// kind looks like.
+    pub params_type: BTreeMap<String, Single>,
+    /// Header names and values that are not worth scanning.
+    /// Well-known headers and what their values normally look like. A value that
+    /// fits is not scanned.
+    pub headers: Vec<(String, Single)>,
+    pub good_header_name: Single,
+    pub good_header_value: Single,
+    pub user_agent_prefix: Single,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -64,6 +93,17 @@ fn string_lists(v: &Value, what: &str) -> Result<BTreeMap<String, Vec<String>>, 
         .ok_or_else(|| format!("model: '{what}' is missing or not an object"))?
         .iter()
         .map(|(key, list)| Ok((key.clone(), strings(list, what)?)))
+        .collect()
+}
+
+fn regex_map(v: &Value, what: &str) -> Result<BTreeMap<String, Single>, String> {
+    v.as_object()
+        .ok_or_else(|| format!("model: '{what}' is missing or not an object"))?
+        .iter()
+        .map(|(name, pattern)| {
+            let pattern = pattern.as_str().ok_or_else(|| format!("model: '{what}' holds a non-string"))?;
+            Ok((name.clone(), Single::new(pattern)?))
+        })
         .collect()
 }
 
@@ -106,6 +146,24 @@ impl Signatures {
             attack_types: string_lists(&model["attack_types_map"], "attack_types_map")?,
             remove_keywords_always: strings(&model["remove_keywords_always"], "remove_keywords_always")?.into_iter().collect(),
             binary_data_filter,
+            wbxml_data_filter: Single::new(&format!("^(?:{})$", text(model, "wbxml_data_kw_filter")?))?,
+            pipe_split: Single::new(r"([^|]*)\||([^|]+)|\|()")?,
+            semicolon_split: Single::new(r"([\w\=\-\_\.\,\(\)\%]+?);|([\w\=\-\_\.\,\(\)\%]+)|;()")?,
+            php_serialize_identifier: Single::new(r"^(N;)|^([ibdsOoCcRra]:\d+)")?,
+            html: Single::new(r"(<(?>body|head)\b.*>(?>.|[\r\n]){0,400}){2}|<html")?,
+            uri_parser: Single::new(r"(http|https)://([^/ :]+):?([^/ ]*)(/?[^ #?]*)")?,
+            confluence_macro: Single::new(r#"(?s)\A(?:{[^"]+:(?>.+\|)+.+})\z"#)?,
+            format_magic_binary: single("format_magic_binary_re")?,
+            params_type: regex_map(&model["format_types_regex_list"], "format_types_regex_list")?,
+            headers: model["headers_re"]
+                .as_object()
+                .ok_or("model: 'headers_re' is missing or not an object")?
+                .iter()
+                .map(|(name, pattern)| Ok((name.to_ascii_lowercase(), Single::new(pattern.as_str().ok_or("model: 'headers_re' holds a non-string")?)?)))
+                .collect::<Result<_, String>>()?,
+            good_header_name: single("good_header_name_re")?,
+            good_header_value: single("good_header_value_re")?,
+            user_agent_prefix: single("user_agent_prefix_re")?,
             preconditions,
         })
     }

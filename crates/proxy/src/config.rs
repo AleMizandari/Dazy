@@ -23,6 +23,10 @@ pub struct Config {
     /// browser. Omit the section to turn it off.
     #[serde(default)]
     pub sensor: Option<SensorConfig>,
+    /// Content inspection: looks for attacks (SQL injection, XSS, ...) in what
+    /// requests contain. Omit the section to turn it off.
+    #[serde(default)]
+    pub waap: Option<crate::waap::WaapConfig>,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -189,6 +193,10 @@ pub struct SiteConfig {
     /// `true` for the whole site, or a list of path prefixes like `["/api/", "/graphql"]`.
     #[serde(default)]
     pub api: ApiScope,
+    /// Content inspection for this site, when it should differ from the `waap`
+    /// section: `off`, `detect` or `prevent`.
+    #[serde(default)]
+    pub waap: Option<crate::waap::Mode>,
     /// Serve requests whose Host matches no site.
     #[serde(default)]
     pub default: bool,

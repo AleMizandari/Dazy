@@ -41,6 +41,15 @@ pub struct Facts<'a> {
     pub sensor_status: &'a str,
     /// Names of the sensor's findings, e.g. `webdriver`, `timezone-ip-mismatch`.
     pub sensor_findings: &'a [&'a str],
+    /// What the content inspection found in the URL, headers and cookies: the
+    /// worst value's score from 0 (nothing) to 100 (certain attack).
+    pub waf_score: u8,
+    /// `none`, `info`, `low`, `medium` or `high`.
+    pub waf_threat: &'a str,
+    /// Kinds of attack it resembles, e.g. `SQL Injection`.
+    pub waf_attack_types: &'a [&'a str],
+    /// Where it was found: `url`, `url_param`, `header`, `cookie`, ...
+    pub waf_location: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,6 +101,14 @@ fn text_list() -> Type {
 fn sensor_findings<'a>(f: &Facts<'a>) -> LhsValue<'a> {
     let mut list: TypedArray<'a, Bytes<'a>> = TypedArray::new();
     for name in f.sensor_findings {
+        list.push((*name).into());
+    }
+    LhsValue::Array(Array::from(list))
+}
+
+fn waf_attack_types<'a>(f: &Facts<'a>) -> LhsValue<'a> {
+    let mut list: TypedArray<'a, Bytes<'a>> = TypedArray::new();
+    for name in f.waf_attack_types {
         list.push((*name).into());
     }
     LhsValue::Array(Array::from(list))
@@ -155,6 +172,10 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
     FieldDef { name: "sensor.status", ty: bytes, get: |f| text(f.sensor_status) },
     FieldDef { name: "sensor.findings", ty: text_list, get: sensor_findings },
+    FieldDef { name: "waf.score", ty: int, get: |f| LhsValue::Int(f.waf_score.into()) },
+    FieldDef { name: "waf.threat", ty: bytes, get: |f| text(f.waf_threat) },
+    FieldDef { name: "waf.attack_types", ty: text_list, get: waf_attack_types },
+    FieldDef { name: "waf.location", ty: bytes, get: |f| text(f.waf_location) },
     FieldDef { name: "device.type", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
     FieldDef { name: "device.os", ty: bytes, get: |f| text(device::os(f.user_agent)) },
     FieldDef { name: "device.browser", ty: bytes, get: |f| text(device::browser(f.user_agent)) },

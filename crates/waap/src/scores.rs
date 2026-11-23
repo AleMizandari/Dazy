@@ -757,7 +757,7 @@ mod tests {
         assert_eq!(get_score_pool_name_by_location("url_param"), "base_scores");
     }
 
-    use crate::model::test_model as real_model;
+    use crate::model::test_basic_model as real_model;
 
     #[test]
     fn scores_real_model_loads() {

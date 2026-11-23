@@ -8,3 +8,4 @@
 widget-sdk/
 # open-appsec model files: downloaded, not part of this repository
 /crates/waap/model/
+/open-appsec-advanced-model.tgz

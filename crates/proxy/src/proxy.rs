@@ -3,6 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
+use crate::waap::{Mode as WaapMode, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,6 +30,8 @@ pub struct Site {
     pub upstream_sni: String,
     pub force_https: bool,
     pub api: ApiScope,
+    /// Content inspection mode for this site, if it differs from the global one.
+    pub waap: Option<WaapMode>,
 }
 
 pub struct WafProxy {
@@ -41,6 +44,7 @@ pub struct WafProxy {
     /// Swapped as a whole when the rules file changes.
     pub policy: Option<Arc<ArcSwap<Policy>>>,
     pub sensor: Option<Arc<Sensor>>,
+    pub waap: Option<Arc<Waap>>,
     pub limiter: Arc<RateLimiter>,
 }
 
@@ -68,6 +72,13 @@ pub struct Ctx {
     /// The response may turn out to be an HTML page that should carry the sensor.
     may_inject: bool,
     injector: Option<Injector>,
+    /// The worst thing content inspection found in this request.
+    waf: Option<WaapVerdict>,
+    /// Refuse the request if its body turns out to be an attack.
+    waf_prevent: bool,
+    /// The request body, held back until it has been inspected. `None` once it
+    /// was let through, or when bodies are not inspected.
+    waf_body: Option<Vec<u8>>,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -369,6 +380,16 @@ impl ProxyHttp for WafProxy {
             }
         }
 
+        // What the request carries, before the rules ask about it
+        let waap = self.waap.as_ref().map(|w| (w, site.as_ref().and_then(|s| s.waap).unwrap_or(w.mode))).filter(|(_, mode)| *mode != WaapMode::Off);
+        if let Some((waap, mode)) = &waap {
+            let uri = req.uri.path_and_query().map_or("/", |p| p.as_str());
+            let headers: Vec<(&[u8], &[u8])> = req.headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+            ctx.waf = waap.inspect_head(req.uri.path(), uri.as_bytes(), headers.iter().copied());
+            ctx.waf_prevent = *mode == WaapMode::Prevent;
+            ctx.waf_body = Some(Vec::new());
+        }
+
         ctx.signals.push_str(verdict.class);
         if let Some(ip) = &ctx.ip {
             ctx.signals.push(',');
@@ -391,6 +412,7 @@ impl ProxyHttp for WafProxy {
             let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let tls = client_info(session);
             let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
+            let waf_attack_types: Vec<&str> = ctx.waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
             let facts = Facts {
                 host: strip_port(host.unwrap_or("")),
                 method: req.method.as_str(),
@@ -422,6 +444,10 @@ impl ProxyHttp for WafProxy {
                     (None, None) => "none",
                 },
                 sensor_findings: &sensor_findings,
+                waf_score: ctx.waf.as_ref().map_or(0, |w| w.score),
+                waf_threat: ctx.waf.as_ref().map_or("none", |w| w.threat.name()),
+                waf_attack_types: &waf_attack_types,
+                waf_location: ctx.waf.as_ref().map_or("", |w| w.location.as_str()),
             };
             let matched = &mut ctx.matched_rules;
             let mut outcome = None;
@@ -487,8 +513,22 @@ impl ProxyHttp for WafProxy {
                     self.challenge(session, ctx, mode, is_api, verdict.score).await?;
                     return Ok(true);
                 }
-                Some(Outcome::Allow) => ctx.action = Some("allowed"),
+                Some(Outcome::Allow) => {
+                    ctx.action = Some("allowed");
+                    // an allow rule also lets the content through unjudged
+                    ctx.waf_prevent = false;
+                    ctx.waf_body = None;
+                }
                 None => {}
+            }
+        }
+
+        if let (Some((waap, _)), Some(found), true) = (&waap, &ctx.waf, ctx.waf_prevent) {
+            if waap.refuses(found.threat) {
+                ctx.action = Some("waf-blocked");
+                let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
+                respond(session, 403, &headers, Bytes::from_static(b"Request blocked\n")).await?;
+                return Ok(true);
             }
         }
 
@@ -601,9 +641,9 @@ impl ProxyHttp for WafProxy {
 
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
         // Enforces the limit for chunked / HTTP/2 bodies that declare no length
@@ -612,6 +652,37 @@ impl ProxyHttp for WafProxy {
             ctx.body_bytes += body.as_ref().map_or(0, |b| b.len() as u64);
             if ctx.body_bytes > max {
                 return Error::e_explain(ErrorType::HTTPStatus(413), "request body too large");
+            }
+        }
+
+        // The body is held back until it has been inspected: a backend that has
+        // already read an attack cannot be protected from it any more.
+        if let (Some(waap), Some(mut held)) = (&self.waap, ctx.waf_body.take()) {
+            if let Some(chunk) = body.take() {
+                held.extend_from_slice(&chunk);
+            }
+            let full = held.len() >= waap.max_body_bytes;
+            if !end_of_stream && !full {
+                ctx.waf_body = Some(held);
+                // an empty piece means "nothing yet"; no piece at all would end the body
+                *body = Some(Bytes::new());
+                return Ok(());
+            }
+            if !held.is_empty() {
+                let req = session.req_header();
+                let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
+                // Past the size limit only the beginning is judged; the rest follows unread
+                let inspected = &held[..held.len().min(waap.max_body_bytes)];
+                let found = waap.inspect_body(req.uri.path(), content_type, inspected);
+                let refuse = ctx.waf_prevent && found.as_ref().is_some_and(|f| waap.refuses(f.threat));
+                if found.as_ref().is_some_and(|f| ctx.waf.as_ref().is_none_or(|known| f.score > known.score)) {
+                    ctx.waf = found;
+                }
+                if refuse {
+                    ctx.action = Some("waf-blocked");
+                    return Error::e_explain(ErrorType::HTTPStatus(403), "request body refused by content inspection");
+                }
+                *body = Some(Bytes::from(held));
             }
         }
         Ok(())
@@ -654,7 +725,7 @@ impl ProxyHttp for WafProxy {
 
     fn suppress_error_log(&self, _session: &Session, _ctx: &Ctx, error: &Error) -> bool {
         // Our own body-limit rejections; an attacker must not be able to flood the error log
-        matches!(error.etype(), ErrorType::HTTPStatus(413))
+        matches!(error.etype(), ErrorType::HTTPStatus(413 | 403))
     }
 
     async fn upstream_request_filter(
@@ -717,9 +788,13 @@ impl ProxyHttp for WafProxy {
             .client_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
+        if let (Some("waf-blocked"), Some(found)) = (ctx.action, &ctx.waf) {
+            // what exactly gave the request away, for tuning exceptions
+            info!("waf blocked {client}: {} in {}:{} indicators={:?}", found.attack_types.join(", "), found.location, found.param, found.keywords);
+        }
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} waf={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
@@ -729,6 +804,10 @@ impl ProxyHttp for WafProxy {
             match &ctx.sensor {
                 Some(a) if !a.findings.is_empty() => a.finding_names().collect::<Vec<_>>().join("+"),
                 Some(_) => "none".to_string(),
+                None => "-".to_string(),
+            },
+            match &ctx.waf {
+                Some(w) => format!("{}/{}/{}:{}/{}", w.score, w.threat.name(), w.location, w.param, w.attack_types.join("+").replace(' ', "_")),
                 None => "-".to_string(),
             },
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },

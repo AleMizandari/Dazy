@@ -5,10 +5,17 @@
 //! Nothing here knows about the proxy. Values are bytes, since nothing a client
 //! sends is guaranteed to be text.
 
+pub mod deep_parser;
+pub mod engine;
+pub mod key_stack;
 pub mod model;
+pub mod parser;
+pub mod parsers;
 pub mod preconditions;
 pub mod regex;
 pub mod scan;
 pub mod scores;
 pub mod signatures;
 pub mod unescape;
+pub mod util;
+pub mod value_stats;

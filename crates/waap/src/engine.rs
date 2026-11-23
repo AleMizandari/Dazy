@@ -1,0 +1,615 @@
+//! Inspects one HTTP request: takes it apart the way open-appsec does and judges
+//! every value in it. Port of the request side of Waf2Engine.cc
+//! (`Waf2Transaction`) and of `Scanner::onKv` in WaapScanner.cc.
+//!
+//! Not here yet, and therefore different from open-appsec: nothing is learned
+//! from the site's own traffic, so the score of a request is the model's raw
+//! score of its worst value. The `Authorization` header is scanned as plain
+//! text, without decoding Basic credentials or tokens.
+
+use crate::deep_parser::{ContentType, DeepParser, RequestInfo, ValueContext, ValueReceiver};
+use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
+use crate::parser::Parser;
+use crate::parsers::content_type::ContentTypeParser;
+use crate::parsers::delimiter::ParserDelimiter;
+use crate::parsers::raw::ParserRaw;
+use crate::parsers::url_encode::ParserUrlEncode;
+use crate::scan::ScanResult;
+use crate::unescape::unescape;
+use crate::util::test_url_bad_utf8_evasion;
+use crate::value_stats::check_url_encoded;
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+/// What the XML parser hands over where a document declares an external entity.
+const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
+
+/// One place where findings are to be ignored, fully or in part. Every condition
+/// that is set has to hold.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Exception {
+    /// Request path starts with this.
+    pub path: Option<String>,
+    /// Part of the request: `url`, `url_param`, `header`, `cookie`, `body`, `referer`, `referer_param`.
+    pub location: Option<String>,
+    /// Name of the parameter, header or cookie, as shown in the log.
+    pub param: Option<String>,
+    /// Only these indicators are ignored there. Empty: the value is not judged at all.
+    pub indicators: Vec<String>,
+}
+
+/// How detection is adjusted for a deployment.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tuning {
+    /// Kinds of attack that are not reported, by the model's names ("SQL Injection", ...).
+    pub disabled_attack_types: BTreeSet<String>,
+    /// Single keywords or pattern names that never count.
+    pub disabled_indicators: BTreeSet<String>,
+    pub exceptions: Vec<Exception>,
+}
+
+impl Tuning {
+    /// Catches names that match nothing in the model: a typo would otherwise
+    /// leave a setting silently without effect.
+    pub fn check(&self, model: &Model) -> Result<(), String> {
+        let known: BTreeSet<&str> = model.signatures.attack_types.values().flatten().map(String::as_str).collect();
+        for name in &self.disabled_attack_types {
+            if !known.contains(name.as_str()) {
+                let list: Vec<&str> = known.iter().copied().collect();
+                return Err(format!("unknown attack type '{name}' (the model has: {})", list.join(", ")));
+            }
+        }
+        const LOCATIONS: [&str; 7] = ["url", "url_param", "header", "cookie", "body", "referer", "referer_param"];
+        for exception in &self.exceptions {
+            if exception.location.as_deref().is_some_and(|l| !LOCATIONS.contains(&l)) {
+                return Err(format!("exception: unknown location '{}' (use {})", exception.location.as_deref().unwrap_or(""), LOCATIONS.join(", ")));
+            }
+            if exception.path.is_none() && exception.location.is_none() && exception.param.is_none() {
+                return Err("exception: needs at least one of path, location, param".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A value of the request that looks like an attack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    /// Part of the request it was found in.
+    pub location: String,
+    /// Its name there; nested names are joined with dots.
+    pub param: String,
+    pub threat: ThreatLevel,
+    pub finding: Finding,
+}
+
+/// Judges the values the deep parser hands over, and keeps the worst.
+struct Sink<'a> {
+    model: &'a Model,
+    tuning: &'a Tuning,
+    /// Exceptions whose path fits this request.
+    exceptions: Vec<&'a Exception>,
+    best: Option<Hit>,
+    /// Keep any finding, however low: used to double-check a URL piece by piece.
+    ignore_score: bool,
+}
+
+impl Sink<'_> {
+    fn judge(&mut self, value: &[u8], location: &str, param: &str, is_binary: bool, split: Option<&str>) {
+        let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
+            return;
+        };
+        let mut ignored: BTreeSet<&str> = self.tuning.disabled_indicators.iter().map(String::as_str).collect();
+        for exception in &self.exceptions {
+            let here = exception.location.as_deref().is_none_or(|l| l == location) && exception.param.as_deref().is_none_or(|p| p == param);
+            if here && exception.indicators.is_empty() {
+                return;
+            }
+            if here {
+                ignored.extend(exception.indicators.iter().map(String::as_str));
+            }
+        }
+        if !ignored.is_empty() {
+            scan.keyword_matches.retain(|kw| !ignored.contains(kw.as_str()));
+            scan.regex_matches.retain(|name| !ignored.contains(name.as_str()));
+            scan.found_patterns.retain(|group, _| !ignored.contains(group.as_str()));
+            if scan.keyword_matches.is_empty() && scan.found_patterns.is_empty() {
+                return;
+            }
+        }
+
+        let mut finding = self.model.score(scan, location, param);
+        finding.attack_types.retain(|kind| !self.tuning.disabled_attack_types.contains(kind));
+        if finding.attack_types.is_empty() {
+            return;
+        }
+        let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD;
+        if reportable && self.best.as_ref().is_none_or(|best| finding.score > best.finding.score) {
+            self.best = Some(Hit {
+                location: location.to_string(),
+                param: param.to_string(),
+                threat: ThreatLevel::of(finding.score),
+                finding,
+            });
+        }
+    }
+}
+
+impl Sink<'_> {
+    /// Something that needs no scoring to be called an attack.
+    fn report_certain(&mut self, location: &str, param: &str, keyword: &str, attack_type: &str) {
+        let excepted = self.exceptions.iter().any(|e| {
+            e.indicators.is_empty() && e.location.as_deref().is_none_or(|l| l == location) && e.param.as_deref().is_none_or(|p| p == param)
+        });
+        if excepted || self.tuning.disabled_attack_types.contains(attack_type) || self.tuning.disabled_indicators.contains(keyword) {
+            return;
+        }
+        let finding = Finding {
+            score: 10.0,
+            keywords: vec![keyword.to_string()],
+            combinations: Vec::new(),
+            patterns: Vec::new(),
+            attack_types: BTreeSet::from([attack_type.to_string()]),
+            scan: ScanResult { keyword_matches: vec![keyword.to_string()], ..Default::default() },
+        };
+        self.best = Some(Hit { location: location.to_string(), param: param.to_string(), threat: ThreatLevel::High, finding });
+    }
+}
+
+impl ValueReceiver for Sink<'_> {
+    fn on_value(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize, context: &ValueContext) -> i32 {
+        let location = String::from_utf8_lossy(context.location);
+        let param = String::from_utf8_lossy(context.param_name);
+        let is = |part: &str| location == part;
+
+        // Cookies set by analytics scripts: random-looking, and on every site
+        if is("cookie") && ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].iter().any(|name| param.contains(name)) {
+            return 0;
+        }
+        let mut value = value;
+        if context.depth == 0 && is("cookie") && value.len() >= 2 {
+            let quoted = |q: u8| value[0] == q && value[value.len() - 1] == q;
+            if quoted(b'"') || quoted(b'\'') {
+                value = &value[1..value.len() - 1];
+            }
+        }
+
+        // The XML parser reports this in place of an external entity declaration:
+        // a document that pulls in files or addresses is an attack in itself
+        if value == XML_ENTITY_MARKER {
+            self.report_certain(&location, &param, "xml_entity", "XML External Entity");
+            return 0;
+        }
+
+        // The name itself can carry the attack
+        let bad_encoding = context.key_depth == 2
+            && is("url_param")
+            && key != unescape(key)
+            && (!check_url_encoded(key) || !check_url_encoded(value));
+        let split_url = context.key_depth == 2 && is("url") && !param.is_empty() && key != b"url.id";
+        let odd_name = context.depth == 0
+            && (is("cookie") || is("referer_param") || is("url_param") || is("body"))
+            && !self.model.signatures.good_header_name.has_match(key);
+        if bad_encoding || split_url || odd_name {
+            self.judge(key, &location, &param, false, None);
+        }
+
+        self.judge(value, &location, &param, context.is_binary_data, context.split_type);
+        0
+    }
+}
+
+fn same_name(name: &[u8], other: &str) -> bool {
+    name.eq_ignore_ascii_case(other.as_bytes())
+}
+
+fn starts_with_ignoring_case(text: &[u8], prefix: &str) -> bool {
+    text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// The kind of content a Content-Type value announces.
+pub fn detect_content_type(value: &[u8]) -> ContentType {
+    let after = |c: u8| value.iter().rposition(|b| *b == c).map(|i| &value[i + 1..]);
+    // "application/xhtml+xml", "image/svg+xml"
+    if after(b'+').is_some_and(|rest| same_name(rest, "xml")) {
+        return ContentType::Xml;
+    }
+    let Some(subtype) = after(b'/') else {
+        return ContentType::Unknown;
+    };
+    let is = |prefix: &str| starts_with_ignoring_case(value, prefix);
+    if same_name(subtype, "xml") {
+        ContentType::Xml
+    } else if same_name(subtype, "json") || is("application/json") {
+        ContentType::Json
+    } else if is("application/graphql") {
+        ContentType::Gql
+    } else if is("text/html") {
+        ContentType::Html
+    } else if is("multipart/form-data") {
+        ContentType::MultipartForm
+    } else if is("application/x-www-form-urlencoded") {
+        ContentType::UrlEncoded
+    } else if is("application/vnd.ms-sync.wbxml") {
+        ContentType::Wbxml
+    } else {
+        ContentType::Unknown
+    }
+}
+
+/// `%41` to `A`, where the text is URL-encoded at all. A plus sign stays a plus.
+fn decode_percent(text: &[u8]) -> Vec<u8> {
+    if !check_url_encoded(text) {
+        return text.to_vec();
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        match (text[i], text.get(i + 1).copied().and_then(hex), text.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(high << 4 | low);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The inspection of one request. Feed it the request line and headers, then the
+/// body if there is one, then ask for the verdict.
+pub struct Inspector<'a> {
+    model: &'a Model,
+    deep: DeepParser<'a>,
+    sink: Sink<'a>,
+    content_type: ContentType,
+    body: Option<ParserRaw>,
+    body_len: usize,
+    /// The whole request is excepted.
+    skip: bool,
+}
+
+impl<'a> Inspector<'a> {
+    /// `path` is the request path, for the exceptions.
+    pub fn new(model: &'a Model, tuning: &'a Tuning, path: &str) -> Self {
+        let exceptions: Vec<&Exception> = tuning.exceptions.iter().filter(|e| e.path.as_deref().is_none_or(|p| path.starts_with(p))).collect();
+        // an exception that names only a path covers everything under it
+        let skip = exceptions.iter().any(|e| e.location.is_none() && e.param.is_none() && e.indicators.is_empty());
+        Self {
+            model,
+            deep: DeepParser::new(&model.signatures, RequestInfo::default()),
+            sink: Sink { model, tuning, exceptions, best: None, ignore_score: false },
+            content_type: ContentType::Unknown,
+            body: None,
+            body_len: 0,
+            skip,
+        }
+    }
+
+    fn feed(&mut self, parser: &mut dyn Parser, data: &[u8]) {
+        let mut receiver = self.deep.receiver(&mut self.sink);
+        parser.push(data, &mut receiver);
+        parser.finish(&mut receiver);
+    }
+
+    /// A URL: the address of the request, or the Referer header.
+    fn uri(&mut self, uri: &[u8], stage: &'static str) {
+        // Parameters start at `?`, or at `;` when what follows reads as `name=`
+        let mut query = uri.iter().position(|c| matches!(c, b'?' | b';')).filter(|q| !uri.is_empty() && *q < uri.len());
+        let mut separator = b'&';
+        if let Some(q) = query.filter(|q| q + 1 < uri.len() && uri[*q] == b';') {
+            let name_end = (q + 1..uri.len()).find(|i| !(uri[*i].is_ascii_alphanumeric() || b"-_*".contains(&uri[*i]))).unwrap_or(uri.len());
+            if uri.get(name_end) != Some(&b'=') {
+                query = None;
+            } else if let Some(next) = uri[name_end..].iter().position(|c| matches!(c, b'&' | b';')).map(|i| name_end + i) {
+                if next + 1 < uri.len() {
+                    separator = uri[next];
+                }
+            }
+        }
+        let (base, parameters) = match query {
+            Some(q) => (&uri[..q], &uri[q + 1..]),
+            None => (uri, &b""[..]),
+        };
+
+        if !base.is_empty() {
+            self.feed(&mut ParserRaw::new(0, stage.as_bytes()), base);
+        }
+
+        // A finding in the address as a whole is only believed if one of its path
+        // segments is suspicious by itself; a keyword that is a path already is.
+        let doubtful = self.sink.best.as_ref().is_some_and(|hit| {
+            hit.finding.score != 0.0 && hit.location == stage && !hit.finding.scan.keyword_matches.iter().any(|kw| kw.starts_with('/'))
+        });
+        if doubtful {
+            let whole = self.sink.best.take();
+            self.sink.ignore_score = true;
+            self.deep.key.push(stage.as_bytes(), true);
+            let mut segments = ParserDelimiter::new(0, b'/', stage);
+            self.feed(&mut segments, &decode_percent(base));
+            self.deep.key.pop(true);
+            self.sink.ignore_score = false;
+            let confirmed = segments.error() || self.sink.best.is_some();
+            self.sink.best = if confirmed { whole } else { None };
+        }
+
+        if !parameters.is_empty() {
+            let tag = if stage == "url" { "url_param" } else { "referer_param" };
+            self.deep.key.push(tag.as_bytes(), true);
+            let decode = check_url_encoded(parameters) && !test_url_bad_utf8_evasion(parameters);
+            self.feed(&mut ParserUrlEncode::new(0, separator, decode, false), parameters);
+            self.deep.key.pop(true);
+        }
+    }
+
+    fn header_value(&mut self, name: &[u8], value: &[u8]) {
+        if value.is_empty() {
+            return;
+        }
+        self.deep.key.push(b"header", true);
+        self.feed(&mut ParserRaw::new(0, name), value);
+        self.deep.key.pop(true);
+    }
+
+    /// A value of the shape its header normally has is not worth scanning.
+    fn is_clean(&self, name: &[u8], value: &[u8]) -> bool {
+        self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_match(value))
+    }
+
+    fn header(&mut self, name: &[u8], value: &[u8]) {
+        if same_name(name, "host") {
+            return;
+        }
+        if same_name(name, "cookie") {
+            if !value.is_empty() {
+                self.deep.key.push(b"cookie", true);
+                self.feed(&mut ParserUrlEncode::new(0, b';', false, false), value);
+                self.deep.key.pop(true);
+            }
+        } else if same_name(name, "referer") {
+            if !value.is_empty() {
+                self.uri(value, "referer");
+            }
+        } else if same_name(name, "authorization") {
+            self.header_value(name, value);
+        } else if self.is_clean(name, value) {
+            // nothing to do
+        } else if same_name(name, "user-agent") {
+            let stripped = self.model.signatures.user_agent_prefix.sub(value, b"");
+            self.header_value(name, &stripped);
+        } else if same_name(name, "content-type") {
+            self.header_value(name, value);
+        } else {
+            if !name.is_empty() && !self.model.signatures.good_header_name.has_match(name) {
+                self.deep.key.push(b"header", true);
+                self.feed(&mut ParserRaw::new(0, name), name);
+                self.deep.key.pop(true);
+            }
+            self.header_value(name, value);
+        }
+    }
+
+    /// Tells the inspector the Content-Type of the body. `head` does this itself;
+    /// it is for inspecting a body without its headers.
+    pub fn content_type(&mut self, value: &[u8]) {
+        struct Nothing;
+        impl crate::parser::Receiver for Nothing {
+            fn on_kv(&mut self, _: &[u8], _: &[u8], _: u32, _: usize) -> i32 {
+                0
+            }
+        }
+        let mut parser = ContentTypeParser::new();
+        parser.push(value, &mut Nothing);
+        parser.finish(&mut Nothing);
+        self.content_type = detect_content_type(&parser.content_type_detected);
+        self.deep.set_content_type(self.content_type);
+        if self.content_type == ContentType::MultipartForm {
+            self.deep.set_multipart_boundary(&parser.boundary_found);
+        }
+    }
+
+    /// The request line and headers. `uri` is the path with its query string.
+    pub fn head<'h>(&mut self, uri: &[u8], headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone) {
+        if self.skip {
+            return;
+        }
+        // The content type decides how the body is read, so it is looked for first
+        for (_, value) in headers.clone().filter(|(name, _)| same_name(name, "content-type")) {
+            self.content_type(value);
+        }
+        self.uri(uri, "url");
+        for (name, value) in headers {
+            self.header(name, value);
+        }
+    }
+
+    /// A piece of the request body, in order.
+    pub fn body(&mut self, data: &[u8]) {
+        if self.skip || data.is_empty() {
+            return;
+        }
+        let mut parser = self.body.take().unwrap_or_else(|| ParserRaw::new(0, b"body"));
+        parser.push(data, &mut self.deep.receiver(&mut self.sink));
+        self.body = Some(parser);
+        self.body_len += data.len();
+    }
+
+    /// The body is complete.
+    pub fn end_body(&mut self) {
+        if let Some(mut parser) = self.body.take() {
+            parser.finish(&mut self.deep.receiver(&mut self.sink));
+            if self.content_type != ContentType::Unknown && self.body_len > 0 {
+                self.deep.key.pop(true);
+            }
+        }
+        // Whatever a limit left on the stack must not leak into the next part
+        self.deep.key.clear();
+    }
+
+    /// The worst value seen so far.
+    pub fn worst(&self) -> Option<&Hit> {
+        self.sink.best.as_ref()
+    }
+
+    pub fn into_worst(self) -> Option<Hit> {
+        self.sink.best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::test_model;
+    use std::sync::OnceLock;
+
+    fn model() -> Option<&'static Model> {
+        static MODEL: OnceLock<Option<Model>> = OnceLock::new();
+        MODEL.get_or_init(|| test_model().map(|m| Model::from_json(&m).unwrap())).as_ref()
+    }
+
+    type Headers = Vec<(&'static str, &'static str)>;
+
+    const BROWSER: &[(&str, &str)] = &[
+        ("Host", "shop.example"),
+        ("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Accept-Encoding", "gzip, deflate, br, zstd"),
+        ("Cookie", "session=8f3a2c1b9d4e7a60; theme=dark; _ga=GA1.2.123456789.1700000000"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Upgrade-Insecure-Requests", "1"),
+    ];
+
+    fn inspect(m: &'static Model, tuning: &'static Tuning, uri: &str, extra: &[(&str, &str)], body: Option<&[u8]>) -> Option<Hit> {
+        let headers: Vec<(&[u8], &[u8])> = BROWSER.iter().chain(extra).map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let path = uri.split(['?', ';']).next().unwrap_or("");
+        let mut inspector = Inspector::new(m, tuning, path);
+        inspector.head(uri.as_bytes(), headers.iter().copied());
+        if let Some(body) = body {
+            // in two pieces, as it would arrive
+            let (first, second) = body.split_at(body.len() / 2);
+            inspector.body(first);
+            inspector.body(second);
+            inspector.end_body();
+        }
+        inspector.into_worst()
+    }
+
+    fn default_tuning() -> &'static Tuning {
+        static TUNING: OnceLock<Tuning> = OnceLock::new();
+        TUNING.get_or_init(Tuning::default)
+    }
+
+    fn describe(hit: &Option<Hit>) -> String {
+        match hit {
+            Some(h) => format!("{:.1} {} at {}:{} {:?}", h.finding.score, h.threat.name(), h.location, h.param, h.finding.attack_types),
+            None => "clean".into(),
+        }
+    }
+
+    #[test]
+    fn content_types() {
+        use ContentType::*;
+        for (value, expected) in [
+            ("application/json", Json), ("application/vnd.api+json", Unknown), ("text/json", Json), ("application/xml", Xml),
+            ("image/svg+xml", Xml), ("text/html", Html), ("multipart/form-data", MultipartForm),
+            ("application/x-www-form-urlencoded", UrlEncoded), ("application/graphql", Gql), ("text/plain", Unknown), ("nonsense", Unknown),
+        ] {
+            assert_eq!(detect_content_type(value.as_bytes()), expected, "{value}");
+        }
+        assert_eq!(decode_percent(b"/a%2fb/c%41+d"), b"/a/b/cA+d");
+        assert_eq!(decode_percent(b"/plain/path"), b"/plain/path");
+    }
+
+    #[test]
+    fn ordinary_requests_pass() {
+        let Some(m) = model() else { return };
+        let t = default_tuning();
+        let json = ("Content-Type", "application/json");
+        let form = ("Content-Type", "application/x-www-form-urlencoded");
+        let cases: Vec<(&str, Headers, Option<&[u8]>)> = vec![
+            ("/", vec![], None),
+            ("/products/shoes?page=2&sort=price_asc&q=running+shoes", vec![], None),
+            ("/search?q=O%27Brien+%26+Sons", vec![("Referer", "https://shop.example/products?category=men")], None),
+            ("/api/orders", vec![json], Some(br#"{"items":[{"sku":"A-1001","qty":2}],"note":"Leave at the door, please.","coupon":null}"#)),
+            ("/login", vec![form], Some(b"email=jane.doe%40example.com&password=correct+horse+battery+staple&remember=on")),
+            ("/api/profile", vec![json], Some(br#"{"name":"Jane O'Neil","bio":"I <3 hiking & photography","site":"https://jane.example/about?ref=profile"}"#)),
+        ];
+        for (uri, headers, body) in cases {
+            let hit = inspect(m, t, uri, &headers, body);
+            eprintln!("{uri}: {}", describe(&hit));
+            assert!(hit.as_ref().is_none_or(|h| h.threat <= ThreatLevel::Low), "{uri}: {}", describe(&hit));
+        }
+    }
+
+    #[test]
+    fn attacks_are_found_wherever_they_hide() {
+        let Some(m) = model() else { return };
+        let t = default_tuning();
+        let json = ("Content-Type", "application/json");
+        let form = ("Content-Type", "application/x-www-form-urlencoded");
+        let xml = ("Content-Type", "application/xml");
+        let multipart = ("Content-Type", "multipart/form-data; boundary=XyZ");
+        let cases: Vec<(&str, &str, Headers, Option<&[u8]>, &str)> = vec![
+            ("query parameter", "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--", vec![], None, "url_param"),
+            ("path", "/files/..%2f..%2f..%2fetc%2fpasswd", vec![], None, "url"),
+            ("cookie", "/", vec![("Cookie", "prefs=<script>alert(document.cookie)</script>")], None, "cookie"),
+            ("custom header", "/", vec![("X-Forwarded-Host", "x'; DROP TABLE users; --")], None, "header"),
+            ("user agent", "/", vec![("User-Agent", "() { :; }; /bin/bash -c 'cat /etc/passwd'")], None, "header"),
+            ("referer", "/", vec![("Referer", "https://evil.example/?q=<script>alert(1)</script>")], None, "referer_param"),
+            ("form body", "/login", vec![form], Some(b"email=a%40b.c&password=x%27+OR+%271%27%3D%271"), "body"),
+            ("json body", "/api/search", vec![json], Some(br#"{"filter":{"name":"x' OR 1=1 UNION SELECT password FROM users--"}}"#), "body"),
+            ("json in a parameter", "/api?data=%7B%22q%22%3A%22%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E%22%7D", vec![], None, "url_param"),
+            ("base64 in json", "/api/run", vec![json], Some(br#"{"cmd":"OyBjYXQgL2V0Yy9wYXNzd2QgfCBuYyBhdHRhY2tlci5leGFtcGxlIDQ0NDQ="}"#), "body"),
+            ("xml body", "/soap", vec![xml], Some(b"<order><note>1' OR '1'='1' -- </note></order>"), "body"),
+            ("xml external entity", "/soap", vec![xml], Some(b"<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>"), "body"),
+            ("multipart field", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--XyZ--\r\n"), "body"),
+        ];
+        let mut missed = Vec::new();
+        for (what, uri, headers, body, location) in cases {
+            let hit = inspect(m, t, uri, &headers, body);
+            eprintln!("{what}: {}", describe(&hit));
+            match &hit {
+                Some(h) if h.threat >= ThreatLevel::Medium && h.location == location => {}
+                _ => missed.push(format!("{what}: {}", describe(&hit))),
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    #[test]
+    fn tuning_switches_things_off() {
+        let Some(m) = model() else { return };
+        let attack = "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--";
+        let leak = |yaml: &str| -> &'static Tuning { Box::leak(Box::new(serde_json::from_str(yaml).unwrap())) };
+        assert!(inspect(m, default_tuning(), attack, &[], None).is_some());
+
+        let no_sqli = leak(r#"{"disabled_attack_types":["SQL Injection"]}"#);
+        no_sqli.check(m).unwrap();
+        assert_eq!(inspect(m, no_sqli, attack, &[], None), None);
+        // other kinds are still caught
+        assert!(inspect(m, no_sqli, "/?q=<script>alert(document.cookie)</script>", &[], None).is_some());
+
+        for exception in [
+            r#"{"path":"/products"}"#,
+            r#"{"path":"/products","location":"url_param","param":"id"}"#,
+            r#"{"param":"id"}"#,
+        ] {
+            let tuned = leak(&format!(r#"{{"exceptions":[{exception}]}}"#));
+            tuned.check(m).unwrap();
+            assert_eq!(inspect(m, tuned, attack, &[], None), None, "{exception}");
+            // the same attack elsewhere is not covered
+            assert!(inspect(m, tuned, &attack.replace("/products?id=", "/orders?ref="), &[], None).is_some(), "{exception}");
+        }
+
+        assert!(leak(r#"{"disabled_attack_types":["SQL Injektion"]}"#).check(m).is_err());
+        assert!(leak(r#"{"exceptions":[{"location":"query"}]}"#).check(m).is_err());
+        assert!(leak(r#"{"exceptions":[{}]}"#).check(m).is_err());
+    }
+}

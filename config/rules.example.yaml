@@ -42,6 +42,11 @@
 #   tls.ja3  tls.ja4  http2.fingerprint
 #   sensor.status (none pending clean odd suspicious inconsistent automation missing)
 #   any(sensor.findings[*] eq "webdriver")
+#   waf.score (0 = nothing, 100 = certain attack)  waf.threat (none info low medium high)
+#   waf.location (url url_param header cookie referer referer_param)
+#   any(waf.attack_types[*] eq "SQL Injection")
+#       what content inspection found in the URL, headers and cookies. The body is
+#       inspected after the rules have run; in prevent mode it is refused by itself.
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
 rules:
@@ -72,6 +77,16 @@ rules:
     expression: http.request.uri.path eq "/login" and http.request.method eq "GET"
     action: challenge
     params: { mode: interactive }
+
+  - id: security-scanner
+    description: Our own scanner may send attack strings; allow also skips content inspection
+    expression: ip.src in {10.20.30.40} and http.request.headers["x-scanner"][0] eq "internal"
+    action: allow
+
+  - id: probing-bots
+    description: A request that is both automated and carries something suspicious
+    expression: bot.score lt 30 and waf.threat in {"low" "medium" "high"}
+    action: block
 
   - id: bad-reputation
     description: Watch first; switch to block once the matches look right

@@ -63,6 +63,30 @@ sensor:
     max_attempts: 3                   # failed attempts before a client is locked out
     lockout_secs: 300
 
+# Content inspection: looks inside every request (URL, headers, cookies, body) for
+# attacks such as SQL injection, cross-site scripting, path traversal and command
+# injection. The engine is a port of open-appsec's and reads its model file, which
+# is not part of this repository: download `waap.data` from open-appsec and point
+# `model` at it. Remove this section to turn inspection off.
+waap:
+  model: crates/waap/model/waap.data
+  mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
+  sensitivity: medium                 # low: refuse only near-certain attacks
+                                      # medium: also likely ones   high: anything suspicious
+  max_body_bytes: 1048576             # bodies are held and inspected up to this size;
+                                      # anything beyond it passes without being read
+  # Kinds of attack to leave alone, by the names the log shows:
+  # disabled_attack_types: ["Vulnerability Scanning"]
+  # Single indicators that never count, as listed in "waf blocked" log lines:
+  # disabled_indicators: ["os_cmd_sep_medium_acuracy"]
+  # Places where findings are ignored. Every condition that is set must hold;
+  # with `indicators`, only those are ignored there.
+  # exceptions:
+  #   - { path: "/webhooks/" }                                  # everything under a path
+  #   - { path: "/cms/editor", location: body, param: html }    # one field of one page
+  #   - { location: cookie, param: tracking, indicators: ["="] }
+  # A site can differ:  `waap: detect` or `waap: "off"` in its entry under `sites`.
+
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:
   max_keys: 1000000

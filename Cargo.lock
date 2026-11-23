@@ -2963,6 +2963,7 @@ dependencies = [
  "waf-ratelimit",
  "waf-rules",
  "waf-security",
+ "waf-waap",
 ]
 
 [[package]]
@@ -3006,6 +3007,7 @@ name = "waf-waap"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "flate2",
  "log",
  "pcre2",
  "serde",

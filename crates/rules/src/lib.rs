@@ -192,6 +192,10 @@ mod tests {
             h2_fingerprint: "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
             sensor_status: "automation",
             sensor_findings: &["webdriver", "timezone-ip-mismatch"],
+            waf_score: 96,
+            waf_threat: "high",
+            waf_attack_types: &["SQL Injection"],
+            waf_location: "url_param",
         }
     }
 
@@ -243,6 +247,8 @@ mod tests {
             r#"bot.score lt 30 and bot.class eq "spoofed-browser""#,
             r#"tls.ja4 contains "_8daaf6152771_" and http2.fingerprint contains "m,a,s,p""#,
             r#"sensor.status in {"automation" "inconsistent"} and any(sensor.findings[*] eq "webdriver")"#,
+            r#"waf.score ge 60 and waf.threat eq "high" and waf.location eq "url_param""#,
+            r#"any(waf.attack_types[*] eq "SQL Injection")"#,
             r#"device.type eq "mobile" and device.os eq "ios" and device.browser eq "safari""#,
             r#"(bot.score lt 5 or ip.src.is_attacker) and not http.request.uri.path in {"/health"}"#,
         ] {
@@ -255,6 +261,8 @@ mod tests {
             r#"http.request.headers["missing"][0] eq "x""#,
             r#"any(http.request.headers["x-tag"][*] eq "three")"#,
             r#"any(sensor.findings[*] eq "selenium")"#,
+            r#"waf.threat eq "low""#,
+            r#"any(waf.attack_types[*] eq "Cross Site Scripting")"#,
         ] {
             assert!(!matches(expr), "{expr}");
         }

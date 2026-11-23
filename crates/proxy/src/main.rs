@@ -8,6 +8,7 @@ mod hostmap;
 mod proxy;
 mod services;
 mod tls;
+mod waap;
 
 use clap::Parser;
 use config::Config;
@@ -147,6 +148,13 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
+    let waap = cfg.waap.as_ref().map(waap::Waap::load).transpose()?.map(Arc::new);
+    if let Some(waap) = &waap {
+        info!("content inspection: {:?} mode, model \"{}\"", waap.mode, waap.model_version());
+    }
+    if waap.is_none() && cfg.sites.iter().any(|s| s.waap.is_some()) {
+        return Err("a site sets `waap`, but there is no `waap` section with a model".into());
+    }
     // Loaded before the server starts so a bad rule fails -t instead of going live
     let rules = match &cfg.rules {
         Some(rc) => {
@@ -215,6 +223,7 @@ fn run(cli: Cli) -> Result<(), String> {
             upstream_sni: sni,
             force_https: sc.force_https,
             api: sc.api.clone(),
+            waap: sc.waap,
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
@@ -256,6 +265,7 @@ fn run(cli: Cli) -> Result<(), String> {
         ip_intel,
         policy,
         sensor,
+        waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
     };
     let limits = &cfg.limits;

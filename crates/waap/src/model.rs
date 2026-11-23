@@ -162,16 +162,32 @@ impl Model {
     }
 }
 
-/// open-appsec's model for the tests, if it is on this machine: `WAAP_MODEL`, or
-/// `crates/waap/model/waap.data`. The file is not part of the repository.
+#[cfg(test)]
+fn read_model(path: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(serde_json::from_str(&text).expect("model is JSON"))
+}
+
+/// A model for the tests, if one is on this machine: `WAAP_MODEL`, else the
+/// advanced model, else the basic one, both under `crates/waap/model/`. Model
+/// files are not part of the repository.
 #[cfg(test)]
 pub(crate) fn test_model() -> Option<serde_json::Value> {
-    let path = std::env::var("WAAP_MODEL").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/model/waap.data").into());
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("skipped: no model at {path}");
-        return None;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/model");
+    let found = match std::env::var("WAAP_MODEL") {
+        Ok(path) => read_model(&path),
+        Err(_) => read_model(&format!("{dir}/advanced/waap.data")).or_else(test_basic_model),
     };
-    Some(serde_json::from_str(&text).expect("model is JSON"))
+    if found.is_none() {
+        eprintln!("skipped: no model file (set WAAP_MODEL, or put waap.data in {dir})");
+    }
+    found
+}
+
+/// open-appsec's basic model, for the tests that check numbers taken from it.
+#[cfg(test)]
+pub(crate) fn test_basic_model() -> Option<serde_json::Value> {
+    read_model(concat!(env!("CARGO_MANIFEST_DIR"), "/model/waap.data"))
 }
 
 #[cfg(test)]
