@@ -3004,15 +3004,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "waf-shield"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "quick_cache",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "waf-waap"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "aho-corasick",
  "flate2",
  "log",
  "pcre2",
+ "quick_cache",
  "serde",
  "serde_json",
+ "tikv-jemallocator",
 ]
 
 [[package]]

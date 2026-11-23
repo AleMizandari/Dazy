@@ -12,6 +12,10 @@ use crate::scores::{self, Scores};
 use crate::signatures::Signatures;
 use std::collections::BTreeSet;
 
+/// Classified values remembered (the original keeps 4096; values repeat across
+/// many more senders on a busy site).
+const SAMPLE_TYPE_CACHE_ENTRIES: usize = 64 * 1024;
+
 /// Values scoring below this are not reported at all.
 pub const SCORE_THRESHOLD: f64 = 1.4f32 as f64;
 
@@ -75,6 +79,14 @@ pub struct Model {
     pub keyword_types: KeywordTypes,
     /// The score tables as a starting point for what each site learns.
     pub score_pools: std::sync::Arc<crate::score_learning::ScorePools>,
+    /// Parts of requests in which nothing at all was found, so they need not be
+    /// scanned again.
+    pub clean: crate::engine::CleanCache,
+    /// The kinds of content values were found to be, by value. The original
+    /// keeps the same cache: the classification runs a dozen expressions, for
+    /// every value learning looks at.
+    sample_types: quick_cache::sync::Cache<u128, std::sync::Arc<std::collections::BTreeSet<String>>>,
+    sample_keys: (ahash::RandomState, ahash::RandomState),
 }
 
 impl Model {
@@ -92,6 +104,9 @@ impl Model {
             scores: Scores::from_model(model)?,
             keyword_types: KeywordTypes::from_model(model)?,
             score_pools: std::sync::Arc::new(crate::score_learning::ScorePools::from_model(model)?),
+            clean: crate::engine::CleanCache::new(crate::engine::CLEAN_CACHE_ENTRIES),
+            sample_types: quick_cache::sync::Cache::new(SAMPLE_TYPE_CACHE_ENTRIES),
+            sample_keys: Default::default(),
         })
     }
 
@@ -102,6 +117,18 @@ impl Model {
         let scan = self.signatures.apply(value, location, is_binary, split)?;
         let finding = self.score(scan, location, param);
         (finding.score >= SCORE_THRESHOLD).then_some(finding)
+    }
+
+    /// The kinds of content `sample` could be (`util::get_sample_type`), from
+    /// the cache when the same value was classified before.
+    pub fn sample_types(&self, sample: &[u8]) -> std::sync::Arc<std::collections::BTreeSet<String>> {
+        let key = (u128::from(self.sample_keys.0.hash_one(sample)) << 64) | u128::from(self.sample_keys.1.hash_one(sample));
+        if let Some(types) = self.sample_types.get(&key) {
+            return types;
+        }
+        let types = std::sync::Arc::new(crate::util::get_sample_type(&self.signatures, sample));
+        self.sample_types.insert(key, types.clone());
+        types
     }
 
     /// Scores what a scan found.

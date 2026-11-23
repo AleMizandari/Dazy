@@ -87,23 +87,85 @@ impl Tuning {
     }
 }
 
+/// How many request parts the clean cache remembers. Each costs a few dozen
+/// bytes, so this is a few megabytes.
+pub const CLEAN_CACHE_ENTRIES: usize = 256 * 1024;
+
+/// Request parts (an address, one header, a body) whose scan found nothing at
+/// all. Such a part is skipped the next time it comes: most of a request repeats
+/// from one request to the next (cookies, User-Agent, Accept headers, the
+/// address of a popular page).
+///
+/// Only a part in which the scan found no keyword whatsoever is remembered, so
+/// what is skipped does not depend on tuning, exceptions or scores, which only
+/// ever take findings away. Parts are remembered by a 128-bit keyed hash; the
+/// key is random per process, so nobody can craft a part that passes for
+/// another.
+pub struct CleanCache {
+    seen: quick_cache::sync::Cache<u128, ()>,
+    keys: (ahash::RandomState, ahash::RandomState),
+}
+
+impl CleanCache {
+    pub fn new(entries: usize) -> Self {
+        Self { seen: quick_cache::sync::Cache::new(entries.max(1)), keys: (Default::default(), Default::default()) }
+    }
+
+    fn key(&self, context: &[u8], parts: &[&[u8]]) -> u128 {
+        use std::hash::{BuildHasher, Hasher};
+        let hash = |state: &ahash::RandomState| {
+            let mut hasher = state.build_hasher();
+            hasher.write(context);
+            for part in parts {
+                // with lengths, so that two different splits cannot hash alike
+                hasher.write_usize(part.len());
+                hasher.write(part);
+            }
+            hasher.finish()
+        };
+        (u128::from(hash(&self.keys.0)) << 64) | u128::from(hash(&self.keys.1))
+    }
+
+    fn is_clean(&self, key: u128) -> bool {
+        self.seen.get(&key).is_some()
+    }
+
+    fn mark_clean(&self, key: u128) {
+        self.seen.insert(key, ());
+    }
+}
+
 /// What one site has learned from its own traffic. Shared by all requests to
 /// that site.
 pub struct Learning {
     pub indicators: Indicators,
     pub reputation: Reputation,
     pub scores: ScoreLearning,
+    /// Learning windows closed so far. With learning, a clean part is only
+    /// skipped for the sender that sent it within the same window: learning
+    /// counts which senders send what per window, and skipping a repeat from the
+    /// same sender in the same window tells it nothing new.
+    windows: std::sync::atomic::AtomicU64,
 }
 
 impl Learning {
     pub fn new(model: &Model, config: LearningConfig) -> Result<Self, String> {
-        Ok(Self { indicators: Indicators::new(config)?, reputation: Reputation::new(), scores: ScoreLearning::for_asset(model.score_pools.clone()) })
+        Ok(Self {
+            indicators: Indicators::new(config)?,
+            reputation: Reputation::new(),
+            scores: ScoreLearning::for_asset(model.score_pools.clone()),
+            windows: Default::default(),
+        })
     }
 
     /// To be called regularly with the time since start: closes learning windows
     /// when they are due. True if one was closed, which is a good moment to save.
     pub fn tick(&self, now: std::time::Duration) -> bool {
-        self.indicators.tick(now)
+        let closed = self.indicators.tick(now);
+        if closed {
+            self.windows.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        closed
     }
 
     pub fn save(&self) -> serde_json::Value {
@@ -174,7 +236,18 @@ pub fn inspect<'h>(
     let context = KeyContext { uri: origin.uri, host: origin.host, referer: origin.referer };
     let learned = learning.map(|l| l.indicators.transaction(model, context, &sender));
 
+    // What a clean part is remembered under, besides the part itself
+    let mut context = Vec::new();
+    if let Some(learning) = learning {
+        context.extend_from_slice(&learning.windows.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+        for text in [origin.site, sender_id] {
+            context.extend_from_slice(&text.len().to_le_bytes());
+            context.extend_from_slice(text.as_bytes());
+        }
+    }
+
     let mut inspector = Inspector::new(model, tuning, path);
+    inspector.cache_context = Some(context);
     inspector.sink.learned = learned.as_ref();
     inspector.sink.scores = learning.map(|l| l.scores.snapshot());
     inspector.deep.set_learned_types(learned.as_ref().map(|learned| learned as &(dyn LearnedTypes + Sync)));
@@ -184,8 +257,10 @@ pub fn inspect<'h>(
             if let Some(content_type) = content_type {
                 inspector.content_type(content_type);
             }
-            inspector.body(data);
-            inspector.end_body();
+            inspector.cached(&[b"body", content_type.unwrap_or_default(), data], |inspector| {
+                inspector.body(data);
+                inspector.end_body();
+            });
         }
     }
     let excepted = inspector.skip;
@@ -259,6 +334,8 @@ struct Sink<'a> {
     /// The name of the one field of a form body, which the scan itself does not
     /// see since such a body is scanned whole.
     form_field: Option<String>,
+    /// How many times a scan found anything, however little.
+    found: usize,
 }
 
 impl Sink<'_> {
@@ -266,6 +343,7 @@ impl Sink<'_> {
         let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
             return;
         };
+        self.found += 1;
         // the name exceptions and the report use; scoring keeps the scan's own
         let named = match (&self.form_field, location, param) {
             (Some(field), "body", "") => field.clone(),
@@ -319,6 +397,7 @@ impl Sink<'_> {
 impl Sink<'_> {
     /// Something that needs no scoring to be called an attack.
     fn report_certain(&mut self, location: &str, param: &str, keyword: &str, attack_type: &str, score: f64) {
+        self.found += 1;
         let excepted = self.exceptions.iter().any(|e| {
             e.indicators.is_empty() && e.location.as_deref().is_none_or(|l| l == location) && e.param.as_deref().is_none_or(|p| p == param)
         });
@@ -521,6 +600,11 @@ pub struct Inspector<'a> {
     form: Vec<u8>,
     /// The whole request is excepted.
     skip: bool,
+    /// When set, parts found clean before are skipped; this is what they are
+    /// remembered under besides themselves.
+    cache_context: Option<Vec<u8>>,
+    /// The Content-Type header's value: it decides how some values are read.
+    content_type_value: Vec<u8>,
 }
 
 impl<'a> Inspector<'a> {
@@ -532,12 +616,14 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0 },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
             form: Vec::new(),
             skip,
+            cache_context: None,
+            content_type_value: Vec::new(),
         }
     }
 
@@ -678,6 +764,7 @@ impl<'a> Inspector<'a> {
     /// Tells the inspector the Content-Type of the body. `head` does this itself;
     /// it is for inspecting a body without its headers.
     pub fn content_type(&mut self, value: &[u8]) {
+        self.content_type_value = value.to_vec();
         struct Nothing;
         impl crate::parser::Receiver for Nothing {
             fn on_kv(&mut self, _: &[u8], _: &[u8], _: u32, _: usize) -> i32 {
@@ -703,9 +790,28 @@ impl<'a> Inspector<'a> {
         for (_, value) in headers.clone().filter(|(name, _)| same_name(name, "content-type")) {
             self.content_type(value);
         }
-        self.uri(uri, "url");
+        let content_type = self.content_type_value.clone();
+        self.cached(&[b"url", &content_type, uri], |inspector| inspector.uri(uri, "url"));
         for (name, value) in headers {
-            self.header(name, value);
+            self.cached(&[b"header", &content_type, name, value], |inspector| inspector.header(name, value));
+        }
+    }
+
+    /// Runs `inspect` unless these parts were found clean before, and remembers
+    /// them if nothing at all is found in them now.
+    fn cached(&mut self, parts: &[&[u8]], inspect: impl FnOnce(&mut Self)) {
+        let Some(context) = &self.cache_context else {
+            return inspect(self);
+        };
+        let clean = &self.model.clean;
+        let key = clean.key(context, parts);
+        if clean.is_clean(key) {
+            return;
+        }
+        let before = self.sink.found;
+        inspect(self);
+        if self.sink.found == before {
+            self.model.clean.mark_clean(key);
         }
     }
 
@@ -775,6 +881,8 @@ mod tests {
     }
 
     type Headers = Vec<(&'static str, &'static str)>;
+    /// What, where it is sent, extra headers, body, where it should be found.
+    type Case = (&'static str, &'static str, Headers, Option<&'static [u8]>, &'static str);
 
     const BROWSER: &[(&str, &str)] = &[
         ("Host", "shop.example"),
@@ -861,7 +969,7 @@ mod tests {
         let form = ("Content-Type", "application/x-www-form-urlencoded");
         let xml = ("Content-Type", "application/xml");
         let multipart = ("Content-Type", "multipart/form-data; boundary=XyZ");
-        let cases: Vec<(&str, &str, Headers, Option<&[u8]>, &str)> = vec![
+        let cases: Vec<Case> = vec![
             ("query parameter", "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--", vec![], None, "url_param"),
             ("path", "/files/..%2f..%2f..%2fetc%2fpasswd", vec![], None, "url"),
             ("cookie", "/", vec![("Cookie", "prefs=<script>alert(document.cookie)</script>")], None, "cookie"),
@@ -1018,4 +1126,38 @@ mod tests {
         let headers = [("x-user", &b"alice"[..])];
         assert_eq!(ids.identify("198.51.100.3", headers.iter().copied()), "alice");
     }
+
+    #[test]
+    fn clean_parts_are_not_scanned_twice() {
+        let Some(m) = model() else { return };
+        let headers: Vec<(&[u8], &[u8])> = BROWSER.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let run = |uri: &str| {
+            let mut inspector = Inspector::new(m, default_tuning(), "/");
+            inspector.cache_context = Some(b"test".to_vec());
+            inspector.head(uri.as_bytes(), headers.iter().copied());
+            let scans = inspector.sink.found;
+            (inspector.into_worst(), scans)
+        };
+        // the first time every part is scanned; afterwards the clean ones are skipped
+        let clean = "/products/shoes?page=2&sort=price_asc";
+        let attack = "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--";
+        run(clean);
+        let (hit, _) = run(clean);
+        assert!(hit.is_none());
+        // a part in which anything at all was found is scanned every time
+        for _ in 0..3 {
+            let (hit, scans) = run(attack);
+            assert!(hit.is_some_and(|h| h.threat == ThreatLevel::High));
+            assert!(scans > 0);
+        }
+        // the same address in another context (another sender, another window) is a new part
+        let mut inspector = Inspector::new(m, default_tuning(), "/");
+        inspector.cache_context = Some(b"other".to_vec());
+        let key_a = m.clean.key(b"test", &[b"url", b"", clean.as_bytes()]);
+        let key_b = m.clean.key(b"other", &[b"url", b"", clean.as_bytes()]);
+        assert!(m.clean.is_clean(key_a) && !m.clean.is_clean(key_b));
+        // parts are told apart by where they split, not only by their bytes
+        assert_ne!(m.clean.key(b"", &[b"ab", b"c"]), m.clean.key(b"", &[b"a", b"bc"]));
+    }
 }
+

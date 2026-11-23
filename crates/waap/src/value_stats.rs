@@ -1,13 +1,15 @@
 //! A few facts about a value, gathered in one pass, that the deep parser uses
 //! to decide what the value could be. Port of WaapValueStatsAnalyzer.cc.
 
-use crate::parsers::util::is_space;
-use crate::unescape::is_alpha_ascii_fast;
 use crate::util::{is_gzipped, is_hex_digit};
 
 /// Tells whether `buf` is URL-encoded text: at least one `%xx`, and nothing
 /// that would have to be encoded.
 pub fn check_url_encoded(buf: &[u8]) -> bool {
+    // without a single escape it cannot be
+    if !buf.contains(&b'%') {
+        return false;
+    }
     let mut hex_to_follow = 0;
     let mut has_encoded_value = false;
     for &ch in buf {
@@ -26,15 +28,25 @@ pub fn check_url_encoded(buf: &[u8]) -> bool {
             hex_to_follow = 2;
             continue;
         }
-        if is_alpha_ascii_fast(ch) || ch.is_ascii_digit() {
-            continue;
-        }
-        if !b".-_~!*'();:@&=+$,/?#[]".contains(&ch) {
+        if !URL_SAFE[ch as usize] {
             return false;
         }
     }
     has_encoded_value
 }
+
+/// Characters that may stand unencoded in URL-encoded text.
+static URL_SAFE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut ch = 0;
+    while ch < 256 {
+        let c = ch as u8;
+        table[ch] = c.is_ascii_alphanumeric()
+            || matches!(c, b'.' | b'-' | b'_' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')' | b';' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'/' | b'?' | b'#' | b'[' | b']');
+        ch += 1;
+    }
+    table
+};
 
 /// What was seen in a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +74,8 @@ pub struct ValueStats {
 
 impl ValueStats {
     pub fn new(value: &[u8]) -> Self {
+        // The per-byte work is a table lookup: this runs over every value at every
+        // level of nesting, and is the busiest code in the whole inspection.
         let mut stats = Self {
             has_char_slash: false,
             has_char_colon: false,
@@ -93,30 +107,17 @@ impl ValueStats {
         let mut zeros_seq = [0u32; 2];
         let mut last_nul = false;
 
-        for (i, &ch) in value.iter().enumerate() {
-            match ch {
-                b'/' => stats.has_char_slash = true,
-                b':' => stats.has_char_colon = true,
-                b'&' => stats.has_char_ampersand = true,
-                b'=' => {
-                    if !stats.has_two_chars_equal {
-                        if stats.has_char_equal {
-                            stats.has_two_chars_equal = true;
-                        }
-                        stats.has_char_equal = true;
-                    }
-                }
-                b';' => stats.has_char_semicolon = true,
-                b'|' => stats.has_char_pipe = true,
-                b'<' => stats.has_char_less = true,
-                b'"' => stats.has_double_quote = true,
-                b'%' => stats.has_percent = true,
-                _ => {}
-            }
-            if is_space(ch) {
-                stats.has_space = true;
-            }
-
+        // What each byte value says, OR-ed together over the whole value; the
+        // characters looked for are counted only where order matters.
+        let mut seen = 0u16;
+        let mut equals = 0u8;
+        for &ch in value {
+            seen |= CLASS[ch as usize];
+            equals = equals.saturating_add(u8::from(ch == b'='));
+        }
+        // the runs of NULs that betray UTF-16 need a second look only if there are any
+        let nuls = value.contains(&0);
+        for (i, &ch) in value.iter().enumerate().filter(|_| nuls) {
             let index = i % 2;
             if ch == 0 {
                 if last_nul {
@@ -135,27 +136,86 @@ impl ValueStats {
                 last_nul = false;
             }
 
-            let alnum = is_alpha_ascii_fast(ch) || ch.is_ascii_digit();
-            if stats.can_split_semicolon && !alnum && !b".-_=,();".contains(&ch) {
-                stats.can_split_semicolon = false;
-            }
-            if stats.can_split_pipe && !alnum && !b":?.-_=,[]/ \x0c\x0b\t\r\n()|+".contains(&ch) {
-                stats.can_split_pipe = false;
-            }
         }
+        let has = |flag: u16| seen & flag != 0;
+        stats.has_char_slash = has(SLASH);
+        stats.has_char_colon = has(COLON);
+        stats.has_char_ampersand = has(AMPERSAND);
+        stats.has_char_equal = equals >= 1;
+        stats.has_two_chars_equal = equals >= 2;
+        stats.has_char_semicolon = has(SEMICOLON);
+        stats.has_char_pipe = has(PIPE);
+        stats.has_char_less = has(LESS);
+        stats.has_double_quote = has(QUOTE);
+        stats.has_percent = has(PERCENT);
+        stats.has_space = has(SPACE);
+        // a single byte outside the allowed set rules a split out
+        stats.can_split_semicolon = !has(NOT_SEMICOLON_ITEM);
+        stats.can_split_pipe = !has(NOT_PIPE_ITEM);
 
         // text in UTF-16 has a NUL in every other byte, on one side or the other
         if stats.longest_zeros_seq[0] <= 2 && stats.longest_zeros_seq[1] <= 2 {
             stats.is_utf16 = false;
         }
-        stats.is_url_encoded = check_url_encoded(value);
+        stats.is_url_encoded = stats.has_percent && check_url_encoded(value);
         stats
     }
 }
 
+const SLASH: u16 = 1;
+const COLON: u16 = 1 << 1;
+const AMPERSAND: u16 = 1 << 2;
+const SEMICOLON: u16 = 1 << 3;
+const PIPE: u16 = 1 << 4;
+const LESS: u16 = 1 << 5;
+const QUOTE: u16 = 1 << 6;
+const PERCENT: u16 = 1 << 7;
+const SPACE: u16 = 1 << 8;
+/// Not a character a `;`-separated list item may hold.
+const NOT_SEMICOLON_ITEM: u16 = 1 << 9;
+/// Not a character a `|`-separated list item may hold.
+const NOT_PIPE_ITEM: u16 = 1 << 10;
+
+/// What each byte value is, as far as the statistics care.
+static CLASS: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut ch = 0;
+    while ch < 256 {
+        let c = ch as u8;
+        let mut class = match c {
+            b'/' => SLASH,
+            b':' => COLON,
+            b'&' => AMPERSAND,
+            b';' => SEMICOLON,
+            b'|' => PIPE,
+            b'<' => LESS,
+            b'"' => QUOTE,
+            b'%' => PERCENT,
+            _ => 0,
+        };
+        if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            class |= SPACE;
+        }
+        let alnum = c.is_ascii_alphanumeric();
+        if !alnum && !matches!(c, b'.' | b'-' | b'_' | b'=' | b',' | b'(' | b')' | b';') {
+            class |= NOT_SEMICOLON_ITEM;
+        }
+        if !alnum
+            && !matches!(c, b':' | b'?' | b'.' | b'-' | b'_' | b'=' | b',' | b'[' | b']' | b'/' | b' ' | 0x0c | 0x0b | b'\t' | b'\r' | b'\n' | b'(' | b')' | b'|' | b'+')
+        {
+            class |= NOT_PIPE_ITEM;
+        }
+        table[ch] = class;
+        ch += 1;
+    }
+    table
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::util::is_space;
+    use crate::unescape::is_alpha_ascii_fast;
 
     #[test]
     fn url_encoding() {
@@ -222,4 +282,113 @@ mod tests {
         // a pair of NULs in the middle
         assert!(!ValueStats::new(b"a\0b\0c\0\0\0d\0e\0f\0").is_utf16);
     }
+
+    /// The flags as the original computes them, byte by byte.
+    fn reference(value: &[u8]) -> [bool; 13] {
+        let (mut f, mut equal, mut two) = ([false; 13], false, false);
+        f[11] = true;
+        f[12] = true;
+        for &ch in value {
+            match ch {
+                b'/' => f[0] = true,
+                b':' => f[1] = true,
+                b'&' => f[2] = true,
+                b'=' => {
+                    if !two {
+                        if equal {
+                            two = true;
+                        }
+                        equal = true;
+                    }
+                }
+                b';' => f[3] = true,
+                b'|' => f[4] = true,
+                b'<' => f[5] = true,
+                b'"' => f[6] = true,
+                b'%' => f[7] = true,
+                _ => {}
+            }
+            f[8] |= is_space(ch);
+            let alnum = is_alpha_ascii_fast(ch) || ch.is_ascii_digit();
+            if f[11] && !alnum && !b".-_=,();".contains(&ch) {
+                f[11] = false;
+            }
+            if f[12] && !alnum && !b":?.-_=,[]/ \x0c\x0b\t\r\n()|+".contains(&ch) {
+                f[12] = false;
+            }
+        }
+        (f[9], f[10]) = (equal, two);
+        f
+    }
+
+    #[test]
+    fn table_gives_what_byte_by_byte_gives() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let len = (next() % 40) as usize + 1;
+            // mostly the interesting characters, some of everything
+            let alphabet = b"a1/:&=;|<\"% \t.-_,()[]?+\x00\xff";
+            let value: Vec<u8> = (0..len)
+                .map(|_| if round % 3 == 0 { next() as u8 } else { alphabet[(next() % alphabet.len() as u64) as usize] })
+                .collect();
+            let s = ValueStats::new(&value);
+            if is_gzipped(&value) {
+                continue;
+            }
+            let got = [
+                s.has_char_slash, s.has_char_colon, s.has_char_ampersand, s.has_char_semicolon, s.has_char_pipe, s.has_char_less,
+                s.has_double_quote, s.has_percent, s.has_space, s.has_char_equal, s.has_two_chars_equal, s.can_split_semicolon,
+                s.can_split_pipe,
+            ];
+            assert_eq!(got, reference(&value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn url_encoding_table_gives_what_the_list_gives() {
+        let reference = |buf: &[u8]| {
+            let (mut hex_to_follow, mut encoded) = (0, false);
+            for &ch in buf {
+                if ch == b'%' && hex_to_follow == 2 {
+                    continue;
+                }
+                if hex_to_follow > 0 {
+                    hex_to_follow -= 1;
+                    if is_hex_digit(ch) {
+                        continue;
+                    }
+                    return false;
+                } else if ch == b'%' {
+                    encoded = true;
+                    hex_to_follow = 2;
+                    continue;
+                }
+                if is_alpha_ascii_fast(ch) || ch.is_ascii_digit() || b".-_~!*'();:@&=+$,/?#[]".contains(&ch) {
+                    continue;
+                }
+                return false;
+            }
+            encoded
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let alphabet = b"%%%aZ09fF.-_~!*'();:@&=+$,/?#[] <>\"{}|\x00\xff";
+        for round in 0..50_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let len = (seed >> 58) as usize + 1;
+            let value: Vec<u8> = (0..len)
+                .map(|i| {
+                    let r = seed.rotate_left(i as u32 * 7) ^ round;
+                    if round % 4 == 0 { r as u8 } else { alphabet[(r % alphabet.len() as u64) as usize] }
+                })
+                .collect();
+            assert_eq!(check_url_encoded(&value), reference(&value), "{value:?}");
+        }
+    }
 }
+

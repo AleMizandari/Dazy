@@ -1,0 +1,681 @@
+use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Simulated time: milliseconds after a fixed start.
+struct Sim {
+    t0: Instant,
+}
+
+impl Sim {
+    fn new() -> Self {
+        Self { t0: Instant::now() }
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
+    fn shield(&self, cfg: ShieldConfig) -> Shield {
+        Shield::new(cfg, self.t0).unwrap()
+    }
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn v4(n: u32) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::from(n))
+}
+
+fn get(ip: IpAddr) -> Request<'static> {
+    Request {
+        ip,
+        site: "example.com",
+        method: "GET",
+        path: "/",
+        ja4: Some("t13d1516h2_8daaf6152771_02713d6af862"),
+        user_agent: Some("Mozilla/5.0"),
+        verified: false,
+    }
+}
+
+fn reason(d: Decision) -> &'static str {
+    d.reason().map_or("allow", |r| r.as_str())
+}
+
+/// Deterministic pseudo-random numbers for traffic generation.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn request_bucket_refills() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(10.0, 10.0);
+    let s = sim.shield(cfg);
+    let a = ip("192.0.2.1");
+    assert!((0..10).all(|_| s.check(&get(a), sim.at(0)).is_allow()));
+    assert_eq!(
+        s.check(&get(a), sim.at(0)),
+        Decision::Throttle {
+            retry_after: Duration::from_millis(100),
+            reason: Reason::IpRate
+        }
+    );
+    assert!(s.check(&get(a), sim.at(100)).is_allow());
+    assert!(!s.check(&get(a), sim.at(100)).is_allow());
+    // POST costs two tokens
+    assert!(s.check(&get(a), sim.at(300)).is_allow());
+    let post = Request { method: "POST", ..get(a) };
+    assert!(!s.check(&post, sim.at(300)).is_allow());
+    assert!(s.check(&post, sim.at(500)).is_allow());
+    // others are not affected
+    assert!(s.check(&get(ip("192.0.3.1")), sim.at(100)).is_allow());
+}
+
+#[test]
+fn connection_bucket_refills() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.connections.per_ip = Rate::new(2.0, 3.0);
+    let s = sim.shield(cfg);
+    let a = ip("198.51.100.7");
+    assert!((0..3).all(|_| s.should_accept(a, sim.at(0))));
+    assert_eq!(
+        s.check_connection(a, sim.at(0)),
+        Decision::Drop {
+            reason: Reason::ConnectionRate
+        }
+    );
+    assert!(s.should_accept(a, sim.at(500)));
+    assert!(!s.should_accept(a, sim.at(500)));
+}
+
+#[test]
+fn global_accept_cap() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.connections.global = Some(Rate::new(100.0, 100.0));
+    let s = sim.shield(cfg);
+    let accepted = (0..1000).filter(|&i| s.should_accept(v4(0x0a00_0000 + i * 256), sim.at(0))).count();
+    assert_eq!(accepted, 100);
+    assert_eq!(reason(s.check_connection(v4(0x0b00_0000), sim.at(0))), "global-conn-rate");
+}
+
+/// One over-limit request per second until something else than a throttle comes back.
+fn strike_until_banned(s: &Shield, sim: &Sim, a: IpAddr, from_ms: u64) -> u64 {
+    for sec in 0..100 {
+        let now = sim.at(from_ms + sec * 1000);
+        loop {
+            match s.check(&get(a), now) {
+                Decision::Allow => continue,
+                Decision::Drop { reason } => {
+                    assert_eq!(reason, Reason::Banned);
+                    return from_ms + sec * 1000;
+                }
+                _ => break,
+            }
+        }
+    }
+    panic!("never banned");
+}
+
+#[test]
+fn strikes_lead_to_growing_capped_bans() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(1.0, 1.0);
+    cfg.bans = BanConfig {
+        strikes: 3,
+        strike_window_secs: 60,
+        base_secs: 10,
+        max_secs: 40,
+        memory_secs: 3600,
+        ban_networks: true,
+    };
+    let s = sim.shield(cfg);
+    let a = ip("203.0.113.9");
+
+    let mut t = 0;
+    let mut lengths = Vec::new();
+    for _ in 0..4 {
+        let banned_at = strike_until_banned(&s, &sim, a, t);
+        let st = s.client_status(a, sim.at(banned_at));
+        let length = st.banned_for.expect("banned").as_secs();
+        lengths.push(length);
+        assert_eq!(st.strikes, 0, "strikes are cleared by the ban");
+        // refused at accept time too, before TLS
+        assert!(!s.should_accept(a, sim.at(banned_at + 1000)));
+        assert_eq!(reason(s.check(&get(a), sim.at(banned_at + 1000))), "banned");
+        t = banned_at + length * 1000;
+        // expired: back in
+        assert!(s.should_accept(a, sim.at(t)));
+        assert_eq!(s.client_status(a, sim.at(t)).banned_for, None);
+    }
+    assert_eq!(lengths, [10, 20, 40, 40]);
+    assert_eq!(s.client_status(a, sim.at(t)).bans, 4);
+}
+
+#[test]
+fn a_single_burst_is_not_a_ban() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(1.0, 5.0);
+    let s = sim.shield(cfg);
+    let a = ip("203.0.113.10");
+    // a thousand refused requests within one second are one strike
+    for _ in 0..1000 {
+        s.check(&get(a), sim.at(0));
+    }
+    assert_eq!(s.client_status(a, sim.at(0)).strikes, 1);
+    assert!(s.client_status(a, sim.at(0)).banned_for.is_none());
+    // strikes are forgotten after their window
+    assert_eq!(s.client_status(a, sim.at(61_000)).strikes, 0);
+}
+
+#[test]
+fn offences_are_forgotten_after_the_memory_period() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.bans.memory_secs = 100;
+    let s = sim.shield(cfg);
+    let a = ip("203.0.113.11");
+    s.ban(a, false, None, sim.at(0));
+    assert_eq!(s.client_status(a, sim.at(0)).banned_for, Some(Duration::from_secs(60)));
+    s.ban(a, false, None, sim.at(60_000));
+    assert_eq!(s.client_status(a, sim.at(60_000)).banned_for, Some(Duration::from_secs(120)));
+    // 100 s after the second ban ended
+    s.ban(a, false, None, sim.at(280_000));
+    assert_eq!(s.client_status(a, sim.at(280_000)).banned_for, Some(Duration::from_secs(60)));
+    s.unban(a, false);
+    assert!(s.should_accept(a, sim.at(280_000)));
+    // the sweep in tick frees expired bans once they no longer count
+    s.ban(a, false, Some(Duration::from_secs(1)), sim.at(300_000));
+    s.tick(sim.at(500_000));
+    assert_eq!(s.tracked().2, 0);
+}
+
+#[test]
+fn allow_list_is_never_limited() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig {
+        allow: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+        ..ShieldConfig::default()
+    };
+    cfg.requests.per_ip = Rate::new(1.0, 1.0);
+    cfg.connections.per_ip = Rate::new(1.0, 1.0);
+    cfg.connections.max_open_per_ip = 1;
+    let s = sim.shield(cfg);
+    for a in [ip("10.1.2.3"), ip("::ffff:10.1.2.3"), ip("2001:db8::5")] {
+        s.ban(a, false, None, sim.at(0));
+        s.ban(a, true, None, sim.at(0));
+        for i in 0..10_000 {
+            assert!(s.check(&get(a), sim.at(i / 100)).is_allow());
+            assert!(s.should_accept(a, sim.at(i / 100)));
+        }
+        let guards: Vec<_> = (0..100).map(|_| s.open_connection(a).unwrap()).collect();
+        assert_eq!(guards.len(), 100);
+        assert!(s.client_status(a, sim.at(0)).allowed);
+    }
+    // the same limits do apply elsewhere
+    let other = ip("11.1.2.3");
+    assert!(s.check(&get(other), sim.at(0)).is_allow());
+    assert!(!s.check(&get(other), sim.at(0)).is_allow());
+}
+
+#[test]
+fn open_connections_are_capped_per_address() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.connections.max_open_per_ip = 3;
+    let s = sim.shield(cfg);
+    let a = ip("192.0.2.50");
+    let mut held: Vec<_> = (0..3).map(|_| s.open_connection(a).unwrap()).collect();
+    assert!(s.open_connection(a).is_none());
+    assert!(s.open_connection(ip("192.0.2.51")).is_some());
+    assert_eq!(s.client_status(a, sim.at(0)).open_connections, 3);
+    held.pop();
+    assert!(s.open_connection(a).is_some());
+}
+
+#[test]
+fn network_limits_group_neighbours() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(10.0, 10.0);
+    cfg.requests.per_network = Rate::new(50.0, 50.0);
+    cfg.bans.strikes = 2;
+    let s = sim.shield(cfg);
+    // ten neighbours in 198.51.100.0/24, five requests each: within their own limit,
+    // but together they use up the network's
+    let mut decisions = Vec::new();
+    for host in 1..=20u8 {
+        for _ in 0..5 {
+            decisions.push(s.check(&get(ip(&format!("198.51.100.{host}"))), sim.at(0)));
+        }
+    }
+    assert_eq!(decisions.iter().filter(|d| d.is_allow()).count(), 50);
+    assert_eq!(reason(decisions[99]), "net-rate");
+    // the next network is not affected
+    assert!(s.check(&get(ip("198.51.101.1")), sim.at(0)).is_allow());
+    // a second second of excess bans the whole network, at accept time too
+    let d = (1..=60u8)
+        .map(|h| s.check(&get(ip(&format!("198.51.100.{h}"))), sim.at(1000)))
+        .find(|d| matches!(d, Decision::Drop { .. }));
+    assert_eq!(d, Some(Decision::Drop { reason: Reason::NetworkBanned }));
+    assert!(!s.should_accept(ip("198.51.100.200"), sim.at(2000)));
+    assert!(s.client_status(ip("198.51.100.200"), sim.at(2000)).network_banned_for.is_some());
+    assert!(s.should_accept(ip("198.51.101.200"), sim.at(2000)));
+
+    // IPv6: one /48
+    s.ban(ip("2001:db8:aaaa:1::1"), true, None, sim.at(0));
+    assert!(!s.should_accept(ip("2001:db8:aaaa:ffff::99"), sim.at(0)));
+    assert!(s.should_accept(ip("2001:db8:aaab::1"), sim.at(0)));
+    assert!(s.should_accept(IpAddr::V6(Ipv6Addr::LOCALHOST), sim.at(0)));
+}
+
+/// Sends `rate` requests per second, from many addresses, for `secs` seconds, ticking
+/// once per second.
+fn steady(s: &Shield, sim: &Sim, from_s: u64, secs: u64, rate: u64, rng: &mut Lcg) -> Vec<Decision> {
+    let mut out = Vec::new();
+    for sec in from_s..from_s + secs {
+        for i in 0..rate {
+            let now = sim.at(sec * 1000 + i * 1000 / rate.max(1));
+            out.push(s.check(&get(v4(0x6400_0000 + rng.below(1 << 20) as u32)), now));
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+    out
+}
+
+#[test]
+fn attack_mode_tightens_and_challenges() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(1);
+    assert!(steady(&s, &sim, 0, 700, 20, &mut rng).iter().all(|d| d.is_allow()));
+    assert!(!s.under_attack(Some("example.com")));
+    let st = s.status(Some("example.com")).unwrap();
+    assert!((st.baseline - 20.0).abs() < 2.0, "{st:?}");
+    assert_eq!(st.threshold, 100.0);
+
+    // 400 rps from many addresses: above the floor and four times the baseline
+    let during = steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    assert!(s.status(Some("example.com")).unwrap().attack_since.is_some());
+    assert_eq!(reason(*during.last().unwrap()), "attack");
+
+    // limits are a quarter: 62 of the 250 burst, then throttled
+    let now = sim.at(711_000);
+    let a = ip("192.0.2.77");
+    let allowed = (0..300).take_while(|_| !matches!(s.check(&get(a), now), Decision::Throttle { .. })).count();
+    assert_eq!(allowed, 62);
+    // a verified client is let through, not challenged
+    let b = ip("192.0.2.78");
+    assert!(s.check(&Request { verified: true, ..get(b) }, now).is_allow());
+    assert_eq!(reason(s.check(&get(b), now)), "attack");
+
+    // back to normal: the attack ends after its minimum duration and the calm period
+    let after = steady(&s, &sim, 711, 120, 20, &mut rng);
+    assert!(!s.under_attack(Some("example.com")));
+    assert!(after.last().unwrap().is_allow());
+    let st = s.status(Some("example.com")).unwrap();
+    assert!(st.baseline < 25.0, "the attack leaked into the baseline: {st:?}");
+}
+
+#[test]
+fn unknown_sites_are_bounded() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.capacity.sites = 3;
+    let s = sim.shield(cfg);
+    for i in 0..100 {
+        let name = format!("site{i}");
+        assert!(s.check(&Request { site: &name, ..get(v4(i)) }, sim.at(0)).is_allow());
+    }
+    assert!(s.status(Some("site2")).is_some());
+    assert!(s.status(Some("site3")).is_none());
+}
+
+/// Normal traffic: a few thousand visitors, a dominant browser and a long tail.
+struct Crowd {
+    rng: Lcg,
+    pool: u32,
+    offset: u32,
+}
+
+const JA4S: [&str; 6] = [
+    "t13d1516h2_8daaf6152771_02713d6af862",
+    "t13d1715h2_5b57614c22b0_3d5424432f57",
+    "t13d1517h2_8daaf6152771_b0da82dd1658",
+    "t13d1311h2_e8f1e7e78f70_d339722ba4af",
+    "t13d1812h2_e8a523a41297_ef7df7f74e48",
+    "t12d1209h2_d34a8e72043a_b39be8c56a14",
+];
+const UAS: [&str; 10] = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) Safari/605",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Firefox/133",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5) Mobile Safari",
+    "Mozilla/5.0 (Linux; Android 14) Chrome/131 Mobile",
+    "Mozilla/5.0 (Windows NT 10.0) Edg/131",
+    "Mozilla/5.0 (Macintosh) Chrome/130",
+    "Mozilla/5.0 (Windows NT 10.0; rv:132.0) Firefox/132",
+    "Mozilla/5.0 (iPad; CPU OS 17_4) Safari/604",
+    "Mozilla/5.0 (Linux; Android 13) SamsungBrowser/25",
+];
+
+impl Crowd {
+    fn new(seed: u64, pool: u32, offset: u32) -> Self {
+        Self {
+            rng: Lcg(seed),
+            pool,
+            offset,
+        }
+    }
+
+    fn request(&mut self, path: &mut String) -> Request<'static> {
+        // 45% the leading browser, then a long tail
+        let ja4 = match self.rng.below(100) {
+            0..=44 => JA4S[0],
+            45..=69 => JA4S[1],
+            70..=84 => JA4S[2],
+            85..=92 => JA4S[3],
+            93..=97 => JA4S[4],
+            _ => JA4S[5],
+        };
+        path.clear();
+        match self.rng.below(10) {
+            0..=2 => path.push('/'),
+            n => path.push_str(&format!("/page/{}", n * 7 + self.rng.below(5))),
+        }
+        Request {
+            // spread over many networks
+            ip: v4(self.offset + (self.rng.below(self.pool as u64) as u32) * 4099),
+            ja4: Some(ja4),
+            user_agent: Some(UAS[self.rng.below(UAS.len() as u64) as usize]),
+            ..get(v4(0))
+        }
+    }
+}
+
+/// Per-second traffic: `legit` crowd requests plus `bots` botnet requests, ticking each
+/// second. Returns the decisions for (crowd, botnet).
+#[allow(clippy::too_many_arguments)]
+fn mixed(
+    s: &Shield,
+    sim: &Sim,
+    from_s: u64,
+    secs: u64,
+    crowd: &mut Crowd,
+    legit: u64,
+    bots: u32,
+    rng: &mut Lcg,
+) -> (Vec<Decision>, Vec<Decision>) {
+    let (mut ok, mut bad) = (Vec::new(), Vec::new());
+    let mut path = String::new();
+    for sec in from_s..from_s + secs {
+        let total = legit + bots as u64;
+        let mut sent_legit = 0;
+        for i in 0..total {
+            let now = sim.at(sec * 1000 + i * 1000 / total);
+            // interleave the two populations evenly over the second
+            if (i + 1) * legit / total > sent_legit {
+                sent_legit += 1;
+                let req = crowd.request(&mut path);
+                let req = Request { path: &path, ..req };
+                ok.push(s.check(&req, now));
+            } else {
+                // 5000 addresses in 250 networks, one shared TLS stack, the User-Agents
+                // of real browsers, a different path every time
+                let bot = rng.below(bots as u64) as u32;
+                let addr = v4(0xc000_0000 + (bot / 20) * 256 + bot % 20);
+                let p = format!("/item/{}", rng.below(1_000_000));
+                let req = Request {
+                    ip: addr,
+                    path: &p,
+                    ja4: Some("t13d1011h2_botnet000000_000000000000"),
+                    user_agent: Some(UAS[rng.below(UAS.len() as u64) as usize]),
+                    ..get(addr)
+                };
+                bad.push(s.check(&req, now));
+            }
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+    (ok, bad)
+}
+
+fn count(ds: &[Decision], r: &str) -> usize {
+    ds.iter().filter(|d| reason(**d) == r).count()
+}
+
+#[test]
+fn botnet_sharing_a_fingerprint_is_throttled_by_it() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    let mut rng = Lcg(11);
+
+    // a normal day: the leading browser has 45% of the traffic and is left alone
+    let (calm, _) = mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    assert!(calm.iter().all(|d| d.is_allow()));
+    assert!(!s.under_attack(Some("example.com")));
+    let top = s.heavy_hitters(Some("example.com"));
+    assert!(top.iter().any(|h| h.dimension == Dimension::Ja4 && h.value == JA4S[0]));
+    assert!(top.iter().all(|h| !h.throttled));
+
+    // 5000 bots at one request per second each, under every per-address limit
+    let (crowd_during, bots) = mixed(&s, &sim, 600, 60, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    let status = s.status(Some("example.com")).unwrap();
+    assert!(
+        status.throttled.iter().any(|h| h.dimension == Dimension::Ja4 && h.value.contains("botnet")),
+        "{status:?}"
+    );
+    assert!(
+        status.throttled.iter().all(|h| !JA4S.contains(&h.value.as_str())),
+        "a browser fingerprint was throttled: {status:?}"
+    );
+
+    // the last 30 seconds: bots throttled by fingerprint, the crowd only challenged
+    let late_bots = &bots[bots.len() / 2..];
+    let throttled = count(late_bots, "attack-ja4");
+    assert!(
+        throttled * 100 >= late_bots.len() * 95,
+        "{throttled} of {} bot requests throttled",
+        late_bots.len()
+    );
+    assert!(crowd_during.iter().all(|d| !matches!(d, Decision::Throttle { .. } | Decision::Drop { .. })));
+    assert!(count(&crowd_during[crowd_during.len() / 2..], "attack") > 0);
+    // and verified visitors with the bots' fingerprint are not throttled at all
+    let verified = Request {
+        ja4: Some("t13d1011h2_botnet000000_000000000000"),
+        verified: true,
+        ..get(ip("192.0.2.200"))
+    };
+    assert!(s.check(&verified, sim.at(660_500)).is_allow());
+
+    // the botnet leaves: attack and throttling end
+    let (after, _) = mixed(&s, &sim, 660, 120, &mut crowd, 40, 0, &mut rng);
+    assert!(!s.under_attack(Some("example.com")));
+    assert!(s.status(Some("example.com")).unwrap().throttled.is_empty());
+    assert!(after[after.len() - 100..].iter().all(|d| d.is_allow()));
+}
+
+#[test]
+fn flash_crowd_is_challenged_but_nothing_is_singled_out() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(3, 3000, 0x5000_0000);
+    let mut rng = Lcg(5);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    // ten times the usual visitors, from many new addresses, same browsers and pages
+    let mut rush = Crowd::new(4, 200_000, 0x2000_0000);
+    let (during, _) = mixed(&s, &sim, 600, 60, &mut rush, 400, 0, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    assert_eq!(count(&during, "attack-ja4") + count(&during, "attack-path") + count(&during, "attack-ua"), 0);
+    assert!(s.status(Some("example.com")).unwrap().throttled.is_empty());
+}
+
+#[test]
+fn memory_stays_bounded() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.capacity.clients = 20_000;
+    cfg.capacity.networks = 5_000;
+    let s = sim.shield(cfg);
+    let banned = ip("203.0.113.66");
+    s.ban(banned, false, Some(Duration::from_secs(3600)), sim.at(0));
+    for i in 0..2_000_000u32 {
+        // a different address every time, spread over all networks
+        s.should_accept(v4(i.wrapping_mul(2_654_435_761)), sim.at(i as u64 / 1000));
+    }
+    let (clients, networks, bans) = s.tracked();
+    // quick_cache rounds each shard's share up, so the bound holds to within a couple of percent
+    assert!(clients <= 20_000 * 102 / 100, "{clients}");
+    assert!(networks <= 5_000 * 102 / 100, "{networks}");
+    assert_eq!(bans, 1);
+    let used = s.clients.memory_used();
+    let per_client = (used.entries + used.map) as f64 / clients as f64
+        + std::mem::size_of::<Entry>() as f64
+        + 16.0;
+    println!("shield: {clients} addresses held after 2M distinct, about {per_client:.0} bytes each");
+    assert!(per_client < 200.0);
+    // a flood of new addresses cannot evict a ban
+    assert!(!s.should_accept(banned, sim.at(2_000_000)));
+    // nor can it grow the site table
+    for i in 0..10_000u32 {
+        let name = format!("host-{i}");
+        s.check(&Request { site: &name, ..get(v4(i)) }, sim.at(2_000_000));
+    }
+    assert_eq!(s.sites.load().len(), 256);
+}
+
+#[test]
+fn config_parses_validates_and_rejects_unknown_fields() {
+    assert!(ShieldConfig::default().validate().is_ok());
+    let cfg: ShieldConfig = serde_json::from_str(
+        r#"{"allow": ["10.0.0.0/8"], "requests": {"per_ip": {"per_sec": 20, "burst": 100}}, "attack": {"floor": 50}}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.requests.per_ip, Rate::new(20.0, 100.0));
+    assert_eq!(cfg.requests.per_network, RequestConfig::default().per_network);
+    assert_eq!(cfg.attack.floor, 50.0);
+    assert_eq!(cfg.attack.multiple, 4.0);
+    assert!(cfg.validate().is_ok());
+
+    assert!(serde_json::from_str::<ShieldConfig>(r#"{"requests": {"per_ipp": {}}}"#).is_err());
+    assert!(serde_json::from_str::<ShieldConfig>(r#"{"bogus": 1}"#).is_err());
+
+    let bad = |f: fn(&mut ShieldConfig)| {
+        let mut c = ShieldConfig::default();
+        f(&mut c);
+        c.validate().is_err()
+    };
+    assert!(bad(|c| c.allow = vec!["10.0.0.0/40".into()]));
+    assert!(bad(|c| c.ipv4_prefix = 33));
+    assert!(bad(|c| c.requests.per_ip.per_sec = 0.0));
+    assert!(bad(|c| c.attack.multiple = 1.0));
+    assert!(bad(|c| c.attack.exit_fraction = 1.0));
+    assert!(bad(|c| c.attack.ceiling = 10.0));
+    assert!(bad(|c| c.bans.max_secs = 1));
+    assert!(bad(|c| c.heavy_hitters.slots = 0));
+    assert!(bad(|c| c.capacity.clients = 0));
+    assert!(Shield::new(
+        ShieldConfig {
+            ipv6_prefix: 8,
+            ..ShieldConfig::default()
+        },
+        Instant::now()
+    )
+    .is_err());
+}
+
+#[test]
+fn concurrent_decisions_are_exact_and_fast() {
+    const THREADS: usize = 8;
+    let per_thread: u64 = if cfg!(debug_assertions) { 100_000 } else { 1_000_000 };
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(1e6, 1e6);
+    cfg.requests.per_network = Rate::new(1e6, 1e6);
+    let s = Arc::new(sim.shield(cfg));
+    let t0 = sim.t0;
+
+    // throughput: a realistic mix over 65536 shared addresses, one hot site
+    let started = Instant::now();
+    let threads: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let mut rng = Lcg(t as u64 + 1);
+                let paths = ["/", "/login", "/search", "/static/app.js", "/api/items"];
+                let began = Instant::now();
+                let mut allowed = 0u64;
+                for i in 0..per_thread {
+                    let r = rng.next();
+                    let req = Request {
+                        ip: v4(0x5000_0000 + (r as u32 & 0xffff) * 37),
+                        path: paths[(r >> 16) as usize % paths.len()],
+                        ja4: Some(JA4S[(r >> 20) as usize % JA4S.len()]),
+                        user_agent: Some(UAS[(r >> 24) as usize % UAS.len()]),
+                        ..get(v4(0))
+                    };
+                    let now = t0 + Duration::from_micros(i);
+                    allowed += s.check(&req, now).is_allow() as u64;
+                }
+                (allowed, began.elapsed())
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let wall = started.elapsed();
+    for (allowed, _) in &results {
+        assert_eq!(*allowed, per_thread);
+    }
+    let per_thread_rate: f64 =
+        results.iter().map(|(_, d)| per_thread as f64 / d.as_secs_f64()).sum::<f64>() / THREADS as f64;
+    println!(
+        "shield: {THREADS} threads x {per_thread} decisions in {wall:?}: {:.2} M decisions/s per thread, {:.0} ns each, {:.2} M/s total",
+        per_thread_rate / 1e6,
+        1e9 / per_thread_rate,
+        (THREADS as u64 * per_thread) as f64 / wall.as_secs_f64() / 1e6
+    );
+
+    // exactness: every thread hammers one address, whose bucket holds 1000
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(0.001, 1000.0);
+    let s = Arc::new(sim.shield(cfg));
+    let threads: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let mut allowed = 0;
+                for _ in 0..2000 {
+                    allowed += s.check(&get(ip("192.0.2.1")), t0).is_allow() as usize;
+                    let _guard = s.open_connection(ip("192.0.2.1"));
+                }
+                allowed
+            })
+        })
+        .collect();
+    let allowed: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(allowed, 1000);
+    let st = s.client_status(ip("192.0.2.1"), t0);
+    assert_eq!(st.open_connections, 0);
+    // all refusals fell in one second: one strike, no ban
+    assert_eq!(st.strikes, 1);
+    assert!(st.banned_for.is_none());
+}

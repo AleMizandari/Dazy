@@ -501,6 +501,10 @@ fn put_utf8(text: &mut [u8], dst: &mut usize, value: u16) {
 /// Decodes HTML character references in place: `&name;` from the table below,
 /// `&#NNN;` and `&#xHHH;`. The result is UTF-8; numeric values wrap at 16 bits.
 pub(crate) fn escape_html(text: &mut Vec<u8>) {
+    // Without an ampersand every byte is copied as it is
+    if !text.contains(&b'&') {
+        return;
+    }
     #[derive(PartialEq)]
     enum State {
         Copy,
@@ -532,17 +536,20 @@ pub(crate) fn escape_html(text: &mut Vec<u8>) {
                     mark = src;
                     state = State::Escape;
                 } else {
-                    put(text, &mut dst, ch);
+                    // the plain run up to the next ampersand moves in one piece
+                    let run = text[src..last].iter().position(|c| *c == b'&').unwrap_or(last - src).min(last - dst);
+                    text.copy_within(src..src + run, dst);
+                    dst += run;
+                    src += run;
+                    continue;
                 }
             }
             State::Escape => {
                 if ch.is_ascii_alphabetic() {
                     candidates.clear();
-                    for (index, (name, _)) in HTML_ENTITIES.iter().enumerate() {
-                        if name.as_bytes()[0] == ch {
-                            candidates.push(index);
-                            last_candidate = index;
-                        }
+                    candidates.extend_from_slice(&ENTITIES_BY_FIRST_LETTER[ch as usize]);
+                    if let Some(&last_one) = candidates.last() {
+                        last_candidate = last_one;
                     }
 
                     if candidates.is_empty() {
@@ -898,6 +905,15 @@ fn trim_spaces(text: &mut Vec<u8>) {
 
 /// Named character references, from https://dev.w3.org/html5/html-author/charref.
 /// Order matters: when names share a prefix the scan relies on it.
+/// The entities starting with each letter, in table order.
+static ENTITIES_BY_FIRST_LETTER: std::sync::LazyLock<Vec<Vec<usize>>> = std::sync::LazyLock::new(|| {
+    let mut by_letter = vec![Vec::new(); 256];
+    for (index, (name, _)) in HTML_ENTITIES.iter().enumerate() {
+        by_letter[name.as_bytes()[0] as usize].push(index);
+    }
+    by_letter
+});
+
 const HTML_ENTITIES: &[(&str, u16)] = &[
     ("Tab;", 0x0009),
     ("NewLine;", 0x000A),

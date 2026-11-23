@@ -6,10 +6,17 @@ license = "Apache-2.0"
 
 [dependencies]
 aho-corasick = "1"
+# fast keyed hashing for the caches; seeded at random, so collisions cannot be planned
+ahash = "0.8"
 # the same backend the proxy ends up with; the pure-Rust one cuts damaged streams differently
 flate2 = { version = "1", features = ["zlib-ng"] }
 log = "0.4"
 # the signatures are written for PCRE: lookbehind, atomic groups, named groups
 pcre2 = "0.2"
+quick_cache = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# the benchmark measures with the allocator the proxy uses
+tikv-jemallocator = "0.6"

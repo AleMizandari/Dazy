@@ -30,7 +30,6 @@ pub mod type_filter;
 
 use crate::deep_parser::LearnedTypes;
 use crate::model::Model;
-use crate::util::get_sample_type;
 use confidence::Params;
 use keyword_filter::{KeywordIndicatorFilter, LearnedKeywords};
 use scanner_detector::ScannerDetector;
@@ -170,7 +169,26 @@ impl Learned {
 pub struct Indicators {
     learning: Mutex<Learning>,
     learned: RwLock<Learned>,
+    /// Requests' observations that found the learning log busy, waiting for
+    /// whoever holds it next.
+    inbox: Mutex<Vec<(Vec<Observation>, Source)>>,
+    /// Observations recorded in the current window. Learning counts the
+    /// different senders that showed something; the same sender showing the
+    /// same thing again in the same window changes nothing, and is not taken
+    /// to the learning log at all.
+    recorded: quick_cache::sync::Cache<u128, ()>,
+    recorded_keys: (ahash::RandomState, ahash::RandomState),
+    /// Windows closed so far: part of what an observation is remembered by.
+    window: std::sync::atomic::AtomicU64,
 }
+
+/// Observations remembered per window, to recognise repeats.
+const RECORDED_ENTRIES: usize = 512 * 1024;
+
+/// Batches that may wait in the inbox. Past this, under a load the learning log
+/// cannot keep up with, further batches are dropped: learning is a statistic
+/// over many requests and is not worth stalling the traffic for.
+const INBOX_LIMIT: usize = 4096;
 
 impl Indicators {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -184,13 +202,27 @@ impl Indicators {
             window_ends: None,
             config,
         };
-        Ok(Self { learning: Mutex::new(learning), learned: RwLock::new(Learned { trusted_sources, ..Learned::default() }) })
+        Ok(Self { learning: Mutex::new(learning), learned: RwLock::new(Learned { trusted_sources, ..Learned::default() }), inbox: Mutex::new(Vec::new()),
+            recorded: quick_cache::sync::Cache::new(RECORDED_ENTRIES),
+            recorded_keys: Default::default(),
+            window: Default::default(),
+        })
     }
 
     // A panic elsewhere must not stop a site from being served: the state
     // behind these locks is consistent after every single operation.
+    /// The learning log, with whatever waited in the inbox recorded first.
     fn learning(&self) -> MutexGuard<'_, Learning> {
-        self.learning.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let mut learning = self.learning.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.drain_inbox(&mut learning);
+        learning
+    }
+
+    fn drain_inbox(&self, learning: &mut Learning) {
+        let waiting = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for (observations, source) in waiting {
+            self.record_locked(learning, observations, &source);
+        }
     }
 
     fn learned(&self) -> RwLockReadGuard<'_, Learned> {
@@ -259,7 +291,7 @@ impl Indicators {
 
     /// Starts the work on one request.
     pub fn transaction<'a>(&'a self, model: &'a Model, context: KeyContext<'a>, sender: &Sender) -> Transaction<'a> {
-        Transaction { indicators: self, model, context, source: self.source(sender), ignored_keywords: BTreeSet::new() }
+        Transaction { indicators: self, model, context, source: self.source(sender), pending: Mutex::new(Vec::new()), ignored_keywords: BTreeSet::new() }
     }
 
     fn should_register(st: &mut Learning, key: &str, keywords: &BTreeSet<String>, sample_types: &BTreeSet<String>, source: &Source) -> bool {
@@ -286,9 +318,29 @@ impl Indicators {
     /// unescaped value).
     pub fn register_keywords(&self, key: &str, keywords: &BTreeSet<String>, sample_types: &BTreeSet<String>, source: &Source) {
         let mut learning = self.learning();
-        let st = &mut *learning;
+        self.register_locked(&mut learning, key, keywords, sample_types, source);
+    }
+
+    /// What an observation of `source` in the current window is remembered by.
+    fn seen_key(&self, source: &Source, observation: &Observation) -> u128 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let hash = |state: &ahash::RandomState| {
+            let mut hasher = state.build_hasher();
+            self.window.load(std::sync::atomic::Ordering::Relaxed).hash(&mut hasher);
+            source.id.hash(&mut hasher);
+            match observation {
+                Observation::Keywords { key, keywords, sample_types, .. } => (0u8, key, keywords, sample_types).hash(&mut hasher),
+                Observation::Sample { key, sample_types, .. } => (1u8, key, sample_types).hash(&mut hasher),
+            }
+            hasher.finish()
+        };
+        (u128::from(hash(&self.recorded_keys.0)) << 64) | u128::from(hash(&self.recorded_keys.1))
+    }
+
+    /// Returns whether the observation was taken into the window.
+    fn register_locked(&self, st: &mut Learning, key: &str, keywords: &BTreeSet<String>, sample_types: &BTreeSet<String>, source: &Source) -> bool {
         if !Self::should_register(st, key, keywords, sample_types, source) {
-            return;
+            return false;
         }
         let trusted = source.trusted.as_deref().unwrap_or("");
         if !keywords.is_empty() {
@@ -300,7 +352,7 @@ impl Indicators {
             if keywords_changed {
                 self.publish_trusted(st, key, true, false);
             }
-            return;
+            return true;
         }
         let types_changed = st.types.register(key, sample_types, &source.id, trusted);
         let html_changed = st.types.param_types(key, st.trusted_min_sources).contains("html_input")
@@ -311,18 +363,63 @@ impl Indicators {
         if html_changed {
             self.publish_trusted(st, "html_input", true, false);
         }
+        true
     }
 
     /// Records the kinds of content of a value the deep parser is about to
     /// split into a list, before the pieces hide what the whole looked like.
     pub fn push_sample(&self, key: &str, sample_types: &BTreeSet<String>, source: &Source) {
         let mut learning = self.learning();
+        self.sample_locked(&mut learning, key, sample_types, source);
+    }
+
+    fn sample_locked(&self, learning: &mut Learning, key: &str, sample_types: &BTreeSet<String>, source: &Source) -> bool {
         if !learning.config.learning || key.starts_with("url#") {
-            return;
+            return false;
         }
         let trusted = source.trusted.as_deref().unwrap_or("");
         if learning.types.register(key, sample_types, &source.id, trusted) {
-            self.publish_trusted(&learning, key, false, true);
+            self.publish_trusted(learning, key, false, true);
+        }
+        true
+    }
+
+    /// Records a request's observations in one go, in the order they were made.
+    /// Never waits for the learning log: if another request holds it, the batch
+    /// is left in the inbox for the holder to record.
+    fn record(&self, observations: Vec<Observation>, source: &Source) {
+        if observations.is_empty() {
+            return;
+        }
+        match self.learning.try_lock() {
+            Ok(mut learning) => {
+                self.drain_inbox(&mut learning);
+                self.record_locked(&mut learning, observations, source);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut learning = poisoned.into_inner();
+                self.record_locked(&mut learning, observations, source);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let mut inbox = self.inbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if inbox.len() < INBOX_LIMIT {
+                    inbox.push((observations, source.clone()));
+                }
+            }
+        }
+    }
+
+    fn record_locked(&self, learning: &mut Learning, observations: Vec<Observation>, source: &Source) {
+        let learning = &mut *learning;
+        for observation in observations {
+            let taken = match &observation {
+                Observation::Keywords { key, keywords, sample_types, .. } => self.register_locked(learning, key, keywords, sample_types, source),
+                Observation::Sample { key, sample_types, .. } => self.sample_locked(learning, key, sample_types, source),
+            };
+            // only what was taken into the window is a repeat when seen again
+            if taken {
+                self.recorded.insert(observation.seen(), ());
+            }
         }
     }
 
@@ -406,6 +503,8 @@ impl Indicators {
     }
 
     fn close_window(&self, st: &mut Learning, now: Duration) {
+        // a new window: nothing in it is a repeat yet
+        self.window.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Scanners first: the keyword filter leaves out what they sent. The
         // type filter does not, as in the original.
         st.scanners.process();
@@ -418,6 +517,7 @@ impl Indicators {
     /// in the original: see `ConfidenceCalculator::hard_reset`.
     pub fn reset(&self) {
         let mut learning = self.learning();
+        self.window.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         learning.types.reset();
         learning.keywords.reset();
         self.publish(&learning);
@@ -441,6 +541,8 @@ impl Indicators {
     /// in progress is dropped as on a configuration change. On an error the
     /// state is whatever was taken over up to it; start from `new` then.
     pub fn load(&self, saved: &Value) -> Result<(), String> {
+        // what was recorded before belongs to another state
+        self.window.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if saved["version"] != 1 {
             return Err(format!("learned state: unknown version {}", saved["version"]));
         }
@@ -462,13 +564,41 @@ impl Indicators {
     }
 }
 
+/// Something a request showed, waiting to be recorded.
+enum Observation {
+    Keywords { key: String, keywords: BTreeSet<String>, sample_types: BTreeSet<String>, seen: u128 },
+    Sample { key: String, sample_types: BTreeSet<String>, seen: u128 },
+}
+
+impl Observation {
+    fn seen(&self) -> u128 {
+        match self {
+            Observation::Keywords { seen, .. } | Observation::Sample { seen, .. } => *seen,
+        }
+    }
+
+    fn set_seen(&mut self, key: u128) {
+        match self {
+            Observation::Keywords { seen, .. } | Observation::Sample { seen, .. } => *seen = key,
+        }
+    }
+}
+
 /// One request's view of the site's indicators: knows the request's keys and
 /// its sender. Port of what `Waf2Transaction` supplies to the filters.
+///
+/// What the request shows is collected while it is inspected and recorded in
+/// one go when the transaction ends (`finish`, or when it is dropped), so that
+/// requests on different threads do not queue for the learning log once per
+/// value. Only a trusted sender's observations are recorded at once: what it
+/// sends is learned immediately, and may already be filtered later in the same
+/// request, as in the original.
 pub struct Transaction<'a> {
     indicators: &'a Indicators,
     model: &'a Model,
     context: KeyContext<'a>,
     source: Source,
+    pending: Mutex<Vec<Observation>>,
     /// Keywords that an exception of the site's policy says to ignore in this
     /// request (`getMatchedOverrideKeywords`). They are filtered like learned
     /// ones.
@@ -489,8 +619,27 @@ impl Transaction<'_> {
     /// every value the deep parser hands over, before it is scanned, with the
     /// unescaped value.
     pub fn log_param_hit(&self, location: &str, param: &str, sample: &[u8]) {
-        let sample_types = get_sample_type(&self.model.signatures, sample);
-        self.indicators.register_keywords(&self.key(location, param), &BTreeSet::new(), &sample_types, &self.source);
+        let sample_types = (*self.model.sample_types(sample)).clone();
+        self.observe(Observation::Keywords { key: self.key(location, param), keywords: BTreeSet::new(), sample_types, seen: 0 });
+    }
+
+    fn observe(&self, mut observation: Observation) {
+        let seen = self.indicators.seen_key(&self.source, &observation);
+        if self.indicators.recorded.get(&seen).is_some() {
+            return;
+        }
+        observation.set_seen(seen);
+        if self.source.trusted.is_some() {
+            self.indicators.record(vec![observation], &self.source);
+        } else {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(observation);
+        }
+    }
+
+    /// Records what the request showed. Also done when the transaction is dropped.
+    pub fn finish(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        self.indicators.record(pending, &self.source);
     }
 
     /// What `getScoreData` does with learning switched on: logs the keywords
@@ -501,8 +650,8 @@ impl Transaction<'_> {
     /// taken out.
     pub fn apply_learning(&self, location: &str, param: &str, sample: &[u8], keywords: &mut BTreeSet<String>) -> Vec<String> {
         let key = self.key(location, param);
-        let sample_types = get_sample_type(&self.model.signatures, sample);
-        self.indicators.register_keywords(&key, keywords, &sample_types, &self.source);
+        let sample_types = (*self.model.sample_types(sample)).clone();
+        self.observe(Observation::Keywords { key: key.clone(), keywords: keywords.clone(), sample_types, seen: 0 });
         let mut filtered = Vec::new();
         self.indicators.filter_keywords(&key, keywords, &mut filtered, &self.model.keyword_types, &self.ignored_keywords);
         filtered
@@ -511,13 +660,19 @@ impl Transaction<'_> {
     /// Records the kinds of content of a value that is about to be split at
     /// `|` or `;` (`pushSample`).
     pub fn push_sample(&self, location: &str, param: &str, sample: &[u8]) {
-        let sample_types = get_sample_type(&self.model.signatures, sample);
-        self.indicators.push_sample(&self.key(location, param), &sample_types, &self.source);
+        let sample_types = (*self.model.sample_types(sample)).clone();
+        self.observe(Observation::Sample { key: self.key(location, param), sample_types, seen: 0 });
     }
 
     /// Says which filter took each of `filtered` out of the value `param`.
     pub fn filter_verbose(&self, location: &str, param: &str, filtered: &[String], verbose: &mut BTreeMap<String, Vec<String>>) {
         self.indicators.filter_verbose(&self.key(location, param), filtered, &self.model.keyword_types, verbose);
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

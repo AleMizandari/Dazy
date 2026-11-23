@@ -143,7 +143,10 @@ impl Preconditions {
             literals.push(Literal { word, len: key.len(), literal });
             patterns.push(key);
         }
+        // A full DFA: more memory, but one table step per byte, and this scan
+        // runs over every value
         let matcher = AhoCorasickBuilder::new()
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .ascii_case_insensitive(true)
             .build(&patterns)
             .map_err(|e| format!("precondition matcher: {e}"))?;

@@ -119,11 +119,11 @@ impl SourceIdentifiers {
                 continue;
             }
             let found = if same(name, JWT) {
-                self.from_token(value)
+                self.token_claim(value)
             } else if same(name, XFF) {
                 forwarded_client(&String::from_utf8_lossy(value), Some(&self.proxies))
             } else if same(name, COOKIE) {
-                self.from_cookie(&String::from_utf8_lossy(value))
+                self.cookie_user(&String::from_utf8_lossy(value))
             } else {
                 Some(String::from_utf8_lossy(value).into_owned())
             };
@@ -135,7 +135,7 @@ impl SourceIdentifiers {
     }
 
     /// The first configured claim of a bearer token that is a string.
-    fn from_token(&self, value: &[u8]) -> Option<String> {
+    fn token_claim(&self, value: &[u8]) -> Option<String> {
         let claims = self.values_of(JWT);
         if claims.is_empty() {
             return None;
@@ -147,7 +147,7 @@ impl SourceIdentifiers {
         claims.iter().find_map(|claim| payload.get(claim)?.as_str().map(str::to_string))
     }
 
-    fn from_cookie(&self, header: &str) -> Option<String> {
+    fn cookie_user(&self, header: &str) -> Option<String> {
         let configured = self.values_of(COOKIE).iter().map(String::as_str);
         for name in configured.chain([OAUTH2_PROXY, JSESSIONID]) {
             let Some(value) = header.split(';').find_map(|element| cookie_value(element, name)) else {
