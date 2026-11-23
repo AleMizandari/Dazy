@@ -112,6 +112,9 @@ pub struct Output {
     pub reputation_mean: f64,
     /// Running variance of all reputations seen, after this request.
     pub variance: f64,
+    /// Not in the original: whether the sender had attacks held against it
+    /// before this request.
+    pub attacked_before: bool,
 }
 
 /// The shared stage 2 state of all assets. One call per request, from any thread.
@@ -170,6 +173,7 @@ impl D2Main {
     pub fn analyze_data(&mut self, input: &Input) -> Output {
         let mut output = Output::default();
         let has_findings = !input.keyword_matches.is_empty();
+        output.attacked_before = self.behavior_analyzer.has_attacked(input.site_id, input.source_identifier);
 
         if has_findings {
             output.fp_mitigation_score = self.fp_mitigation.calculate_fp_mitigation_score(input.uri, input.param);
@@ -407,6 +411,12 @@ impl BehaviorAnalyzer {
         let absolute_reputation = self.buckets.get_mut(site_id).map(|bucket| bucket.absolute_reputation(ip, ua, ua_ip)).unwrap_or_default();
         self.update_average_and_variance(absolute_reputation);
         ReputationData { relative_reputation: self.get_relative_reputation(absolute_reputation), absolute_reputation }
+    }
+
+    /// Whether attacks were held against `source` on the site, as far as the
+    /// counters still remember.
+    fn has_attacked(&self, site_id: &str, source: &str) -> bool {
+        self.buckets.get(site_id).and_then(|bucket| bucket.ips.sources.get(source)).is_some_and(|counters| counters.attacks_score_sum > 0.0)
     }
 
     fn get_relative_reputation(&self, reputation: f64) -> f64 {

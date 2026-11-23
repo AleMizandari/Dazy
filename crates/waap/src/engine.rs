@@ -327,8 +327,13 @@ pub fn inspect_part<'h>(
             location: hit.as_ref().map_or("", |h| h.location.as_str()),
         });
         if let Some(hit) = &mut hit {
-            hit.final_score = outcome.final_score;
-            hit.threat = ThreatLevel::of(outcome.final_score);
+            // Not in the original: a sender is held to its record only once it
+            // has one. The original's score treats a sender it has not seen
+            // much of nearly as one with attacks behind it, raising a weak
+            // finding up to 1.7 times, which turns ordinary visitors' noise
+            // into refusals. The record may still lower a score.
+            hit.final_score = if outcome.attacked_before { outcome.final_score } else { outcome.final_score.min(hit.finding.score) };
+            hit.threat = ThreatLevel::of(hit.final_score);
         }
         // and what this request was taken for adjusts the keyword scores
         let no_strings: Vec<String> = Vec::new();
@@ -1275,15 +1280,19 @@ mod tests {
         let origin = Origin { uri: doubtful, ..Default::default() };
         let raw = super::inspect(m, default_tuning(), None, &origin, Part::Head { headers: headers.iter().copied() }).unwrap();
         assert_eq!(raw.final_score, raw.finding.score);
-        // an unknown sender is given less benefit of the doubt than the bare score
-        assert!(stranger.final_score > raw.final_score, "{} vs {}", stranger.final_score, raw.final_score);
-
+        // a sender without a record is judged on the finding alone
+        assert_eq!(stranger.final_score, raw.final_score);
+        // one that has attacked is given less benefit of the doubt
+        learning_inspect(m, &learning, "198.51.100.66", "/products?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--").unwrap();
+        let attacker = learning_inspect(m, &learning, "198.51.100.66", doubtful).unwrap();
+        assert!(attacker.final_score > raw.final_score, "{} vs {}", attacker.final_score, raw.final_score);
+        // and one with a long clean record is not judged above the finding
         for _ in 0..1000 {
             learning_inspect(m, &learning, "198.51.100.9", "/products/shoes?page=2");
         }
         let regular = learning_inspect(m, &learning, "198.51.100.9", doubtful).unwrap();
-        eprintln!("raw {:.2}, stranger {:.2}, regular {:.2}", raw.final_score, stranger.final_score, regular.final_score);
-        assert!(regular.final_score < stranger.final_score);
+        eprintln!("raw {:.2}, stranger {:.2}, attacker {:.2}, regular {:.2}", raw.final_score, stranger.final_score, attacker.final_score, regular.final_score);
+        assert!(regular.final_score <= raw.final_score);
     }
 
     #[test]
