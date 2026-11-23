@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 use waf_ratelimit::{Limit, RateLimiter};
 use waf_rules::{Facts, RuleSet};
+use waf_security::challenge::Mode;
 
 pub enum Action {
     /// Refuse the request. Later rules are not checked.
@@ -16,6 +17,8 @@ pub enum Action {
     Log,
     /// Count the request; refuse it if its counter is over the limit.
     RateLimit(RateLimit),
+    /// Make the browser pass a check first. Once it has, later rules carry on.
+    Challenge(Mode),
 }
 
 impl Action {
@@ -25,8 +28,9 @@ impl Action {
             "allow" => no_params(name, params).map(|_| Action::Allow),
             "log" => no_params(name, params).map(|_| Action::Log),
             "rate_limit" => RateLimit::from_params(params).map(Action::RateLimit),
+            "challenge" => challenge_mode(params).map(Action::Challenge),
             // A typo here would otherwise leave a rule silently doing nothing
-            other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit)")),
+            other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit, challenge)")),
         }
     }
 }
@@ -34,6 +38,25 @@ impl Action {
 fn no_params(action: &str, params: &serde_yaml::Value) -> Result<(), String> {
     let empty = params.is_null() || params.as_mapping().is_some_and(|m| m.is_empty());
     empty.then_some(()).ok_or_else(|| format!("{action} takes no params"))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ChallengeParams {
+    mode: Option<String>,
+}
+
+fn challenge_mode(params: &serde_yaml::Value) -> Result<Mode, String> {
+    let p: ChallengeParams = if params.is_null() {
+        ChallengeParams::default()
+    } else {
+        serde_yaml::from_value(params.clone()).map_err(|e| format!("challenge params: {e}"))?
+    };
+    match p.mode.as_deref() {
+        None | Some("managed") => Ok(Mode::Managed),
+        Some("interactive") => Ok(Mode::Interactive),
+        Some(other) => Err(format!("challenge: unknown mode '{other}' (use managed, interactive)")),
+    }
 }
 
 fn error_status(action: &str, status: u16) -> Result<u16, String> {
@@ -63,6 +86,10 @@ impl Policy {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self { rules, actions })
+    }
+
+    pub fn uses_challenge(&self) -> bool {
+        self.actions.iter().any(|a| matches!(a, Action::Challenge(_)))
     }
 }
 
@@ -252,7 +279,10 @@ mod tests {
         assert!(action("block", "{ stauts: 403 }").is_err());
         assert!(action("allow", "{ status: 403 }").is_err());
         assert!(action("blok", "~").err().unwrap().contains("unknown action"));
-        assert!(action("challenge", "~").is_err());
+        assert!(matches!(action("challenge", "~"), Ok(Action::Challenge(Mode::Managed))));
+        assert!(matches!(action("challenge", "{ mode: interactive }"), Ok(Action::Challenge(Mode::Interactive))));
+        assert!(action("challenge", "{ mode: hard }").is_err());
+        assert!(action("challenge", "{ level: 1 }").is_err());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::time::Duration;
 use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
 use waf_security::bot::{self, Verdict};
+use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
@@ -54,6 +55,8 @@ pub struct Ctx {
     matched_rules: String,
     /// What the rules did to this request, for the access log.
     action: Option<&'static str>,
+    /// The id printed on a challenge page, to find its request in the log.
+    challenge_id: Option<String>,
     connect_tries: u8,
     body_bytes: u64,
     /// Visitor id from the sensor cookie, or the one about to be set.
@@ -126,6 +129,15 @@ fn sensor_cookie(value: &str, secure: bool) -> String {
     format!("{COOKIE_NAME}={value}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax{secure}")
 }
 
+fn accepts_gzip(session: &Session) -> bool {
+    session
+        .req_header()
+        .headers
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("gzip"))
+}
+
 fn gzip(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 2), flate2::Compression::new(3));
@@ -160,9 +172,15 @@ impl WafProxy {
             }
             let reply = std::str::from_utf8(&body).ok().and_then(|report| sensor.receive(report, &view.as_view()).ok());
             return match reply {
-                Some(json) => {
-                    let headers = [(http::header::CONTENT_TYPE, "application/json".to_string()), no_store];
-                    respond(session, 200, &headers, json.into()).await
+                Some(reply) => {
+                    let mut headers = vec![(http::header::CONTENT_TYPE, "application/json".to_string()), no_store];
+                    if reply.passed {
+                        ctx.action = Some("challenge-passed");
+                        let host = strip_port(request_host(session.req_header()).unwrap_or(""));
+                        let pass = sensor.challenge().pass_cookie(host, &view.ja4, &view.user_agent, view.ssl);
+                        headers.push((http::header::SET_COOKIE, pass));
+                    }
+                    respond(session, 200, &headers, reply.body.into()).await
                 }
                 // No reason given: whoever sent a bad report learns nothing from it
                 None => respond(session, 400, &[no_store], Bytes::new()).await,
@@ -184,19 +202,61 @@ impl WafProxy {
         if let Some(cookie) = cookie {
             headers.push((http::header::SET_COOKIE, sensor_cookie(&cookie, view.ssl)));
         }
-        let accepts_gzip = session
-            .req_header()
-            .headers
-            .get(http::header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("gzip"));
-        let body = if accepts_gzip {
+        let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
             gzip(script.as_bytes())
         } else {
             script.into_bytes()
         };
         respond(session, 200, &headers, body.into()).await
+    }
+
+    /// Answers a challenged request: with the check page if a browser is asking for
+    /// a page, otherwise with a plain refusal, since nothing else could run it.
+    async fn challenge(&self, session: &mut Session, ctx: &mut Ctx, mode: Mode, is_api: bool, score: u8) -> Result<()> {
+        let req = session.req_header();
+        let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let wants_page = req.method == http::Method::GET && accept.contains("text/html") && !is_api;
+        let Some(sensor) = self.sensor.as_ref().filter(|_| wants_page) else {
+            ctx.action = Some("challenge-refused");
+            let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
+            return respond(session, 403, &headers, Bytes::from_static(b"Challenge required\n")).await;
+        };
+
+        let host = strip_port(request_host(req).unwrap_or("")).to_string();
+        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        let view = ClientView::of(session, ctx.ip);
+        let checks = sensor.challenge();
+        let client = checks.client_key(client_ip, &view.ja4);
+        let mut headers = vec![
+            (http::header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (http::header::CACHE_CONTROL, "no-store".to_string()),
+        ];
+        let (page, id) = if checks.locked(client) {
+            ctx.action = Some("challenge-denied");
+            checks.page(&host, client_ip, None)
+        } else {
+            ctx.action = Some("challenge");
+            let sid = match ctx.sid.take() {
+                Some(sid) => sid,
+                None => {
+                    let (sid, cookie) = sensor.new_visitor();
+                    headers.push((http::header::SET_COOKIE, sensor_cookie(&cookie, view.ssl)));
+                    sid
+                }
+            };
+            let script = sensor.challenge_script(&sid, &view.as_view(), GateRequest { client, score, mode });
+            checks.page(&host, client_ip, Some(&script))
+        };
+        ctx.challenge_id = Some(id);
+        let body = if accepts_gzip(session) {
+            headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
+            gzip(page.as_bytes())
+        } else {
+            page.into_bytes()
+        };
+        // 403, so a script does not mistake this page for the one it asked for
+        respond(session, 403, &headers, body.into()).await
     }
 }
 
@@ -205,6 +265,18 @@ fn request_host(req: &RequestHeader) -> Option<&str> {
     req.uri
         .host()
         .or_else(|| req.headers.get(http::header::HOST)?.to_str().ok())
+}
+
+/// All cookies of a request. HTTP/2 clients send them as several header fields.
+fn cookies(req: &RequestHeader) -> String {
+    let mut all = String::new();
+    for value in req.headers.get_all(http::header::COOKIE).iter().filter_map(|v| v.to_str().ok()) {
+        if !all.is_empty() {
+            all.push_str("; ");
+        }
+        all.push_str(value);
+    }
+    all
 }
 
 fn is_tls(session: &Session) -> bool {
@@ -218,6 +290,7 @@ enum Outcome<'a> {
     Allow,
     /// Label for the log, status, body, and when to retry.
     Refuse(&'static str, u16, &'a str, Option<Duration>),
+    Challenge(Mode),
 }
 
 fn ip_facts(ip: &IpInfo) -> IpFacts<'_> {
@@ -273,13 +346,12 @@ impl ProxyHttp for WafProxy {
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
 
+        let cookies = cookies(req);
         if let Some(sensor) = &self.sensor {
             // The visitor id is only believed if we signed it
-            ctx.sid = req
-                .headers
-                .get(http::header::COOKIE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|cookies| cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('=')))
+            ctx.sid = cookies
+                .split(';')
+                .find_map(|c| c.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
                 .and_then(|value| sensor.visitor(value))
                 .map(str::to_string);
 
@@ -328,7 +400,7 @@ impl ProxyHttp for WafProxy {
                 },
                 user_agent: user_agent.unwrap_or(""),
                 referer: header(http::header::REFERER),
-                cookie: header(http::header::COOKIE),
+                cookie: &cookies,
                 headers: &req.headers,
                 ssl: is_tls(session),
                 is_api,
@@ -369,6 +441,18 @@ impl ProxyHttp for WafProxy {
                         );
                         Flow::Continue
                     }
+                    Action::Challenge(mode) => {
+                        let passed = self
+                            .sensor
+                            .as_ref()
+                            .is_some_and(|s| s.challenge().has_pass(facts.cookie, facts.host, facts.ja4, facts.user_agent));
+                        if passed {
+                            Flow::Continue
+                        } else {
+                            outcome = Some(Outcome::Challenge(*mode));
+                            Flow::Stop
+                        }
+                    }
                     Action::RateLimit(rl) => {
                         let key = rl.key(&self.limiter, &rule.id, &facts);
                         match self.limiter.check(key, &rl.limit) {
@@ -392,6 +476,10 @@ impl ProxyHttp for WafProxy {
                         headers.push((http::header::RETRY_AFTER, secs.to_string()));
                     }
                     respond(session, status, &headers, Bytes::copy_from_slice(body.as_bytes())).await?;
+                    return Ok(true);
+                }
+                Some(Outcome::Challenge(mode)) => {
+                    self.challenge(session, ctx, mode, is_api, verdict.score).await?;
                     return Ok(true);
                 }
                 Some(Outcome::Allow) => ctx.action = Some("allowed"),
@@ -626,7 +714,7 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} rules={} action={} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
@@ -640,6 +728,7 @@ impl ProxyHttp for WafProxy {
             },
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
             ctx.action.unwrap_or("-"),
+            ctx.challenge_id.as_ref().map(|id| format!(":{id}")).unwrap_or_default(),
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),

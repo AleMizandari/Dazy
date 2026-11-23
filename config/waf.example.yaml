@@ -53,6 +53,13 @@ sensor:
   grace_secs: 15                      # time allowed to report before silence counts
   interval_ms: 30000                  # heartbeat from an open page
   max_sessions: 500000
+  challenge:                          # the page served by the `challenge` rule action
+    pass_secs: 1800                   # how long a passed check lasts
+    base_bits: 15                     # proof-of-work size for an unsuspicious client:
+                                      # 8 puzzles of 2^bits hashes, about 0.1 s on a laptop.
+                                      # Low bot scores and failed attempts add to it.
+    max_attempts: 3                   # failed attempts before a client is locked out
+    lockout_secs: 300
 
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:

@@ -2,6 +2,7 @@ import { Recorder } from './behavior';
 import { solve } from './challenge';
 import { collect } from './collect';
 import { fromBase64Url, seal, toBase64Url } from './crypto';
+import { runGate } from './gate';
 import { callers, watchCallers } from './signals/callers';
 import type { Config } from './types';
 
@@ -92,7 +93,7 @@ function main(): void {
         return `${WIRE_VERSION}.${cfg.sid}.${seq}.${toBase64Url(sealed)}`;
     };
 
-    const post = async (kind: string, extra: Record<string, unknown>): Promise<void> => {
+    const post = async (kind: string, extra: Record<string, unknown>): Promise<any> => {
         try {
             const res = await fetch(endpoint, {
                 method: 'POST',
@@ -102,14 +103,16 @@ function main(): void {
                 cache: 'no-store',
                 keepalive: true,
             });
-            if (!res.ok) return;
+            if (!res.ok) return null;
             const reply = await res.json();
             if (typeof reply.key === 'string' && fromBase64Url(reply.key).length === 32) key = fromBase64Url(reply.key);
             if (typeof reply.nonce === 'string') nonce = reply.nonce;
             if (typeof reply.interval === 'number' && reply.interval >= 1000) interval = reply.interval;
             if (reply.stop === true) stopped = true;
+            return reply;
         } catch {
             // A failed report is the server's signal; the page must not notice.
+            return null;
         }
     };
 
@@ -132,16 +135,21 @@ function main(): void {
         }, delay);
     };
 
-    whenReady(async () => {
+    const firstReport = async (): Promise<Record<string, unknown>> => {
         const t0 = performance.now();
         const signals = await collect();
         const challenge = cfg.challenge ? solve(cfg.challenge) : undefined;
-        await post('init', {
-            signals,
-            challenge,
-            collectMs: Math.round(performance.now() - t0),
-            behaviour: recorder.flush(),
-        });
+        return { signals, challenge, collectMs: Math.round(performance.now() - t0), behaviour: recorder.flush() };
+    };
+
+    if (cfg.gate) {
+        // A challenge page: nothing else is waiting to load, and the visitor is
+        runGate(cfg.gate, post, recorder, firstReport);
+        return;
+    }
+
+    whenReady(async () => {
+        await post('init', await firstReport());
         initSent = true;
         beat(Math.min(FIRST_BEAT_MS, interval), interval);
     });

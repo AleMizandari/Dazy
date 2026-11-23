@@ -108,7 +108,7 @@ fn report_round_trip_with_key_rotation() {
     let mut report = chrome_report();
     report["seq"] = json!(1);
     report["nonce"] = json!(nonce);
-    let reply: Value = serde_json::from_str(&s.receive(&seal(key1, &sid, 1, &report), &view()).unwrap()).unwrap();
+    let reply: Value = serde_json::from_str(&s.receive(&seal(key1, &sid, 1, &report), &view()).unwrap().body).unwrap();
     let key2 = reply["key"].as_str().unwrap();
     assert_ne!(key1, key2);
     let got = s.assess(&sid).unwrap();
@@ -346,4 +346,51 @@ fn findings_decide_the_outcome() {
     assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Medium), finding(Kind::Automation, Severity::Medium)]), Outcome::Suspicious);
     assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Strong)]), Outcome::Inconsistent);
     assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Strong), finding(Kind::Automation, Severity::Strong)]), Outcome::Automation);
+}
+
+#[test]
+fn challenge_page_round_trip() {
+    use crate::challenge::{solve_pow, GateRequest, Mode};
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let cfg = config_of(&s.challenge_script(&sid, &view(), request));
+    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let bits = cfg["gate"]["bits"].as_u64().unwrap() as u8;
+    assert_eq!((bits, cfg["gate"]["n"].as_u64()), (15, Some(8)));
+
+    let mut report = chrome_report();
+    report["kind"] = json!("init");
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    report["pow"] = json!(solve_pow(&salt, bits));
+    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    assert!(reply.passed);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["gate"]["s"], "pass");
+
+    // the page is done: a later report earns nothing more
+    let beat = json!({ "kind": "init", "seq": 2, "nonce": cfg["nonce"], "pow": solve_pow(&salt, bits) });
+    let reply = s.receive(&seal(body["key"].as_str().unwrap(), &sid, 2, &beat), &view()).unwrap();
+    assert!(!reply.passed && !reply.body.contains("gate"));
+
+    // an ordinary page never earns a pass
+    let cfg = config_of(&s.script_for(&sid, &view()));
+    assert!(cfg["gate"].is_null());
+    report["nonce"] = cfg["nonce"].clone();
+    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    assert!(!reply.passed);
+
+    // a driven browser is shown the checkbox instead of being let through
+    let (sid, _) = s.new_visitor();
+    let cfg = config_of(&s.challenge_script(&sid, &view(), request));
+    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
+    report["nonce"] = cfg["nonce"].clone();
+    report["pow"] = json!(solve_pow(&salt, bits));
+    report["signals"]["webdriver"] = json!(true);
+    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(!reply.passed);
+    assert_eq!(body["gate"]["s"], "verify");
+    assert_ne!(body["gate"]["salt"], cfg["gate"]["salt"]);
 }

@@ -16,4 +16,13 @@ export interface Config {
     interval?: number;
     /// Inputs the server picked; the answers depend on the real browser and GPU.
     challenge?: { text: string; seed: number };
+    /// Present on a challenge page: the visitor is held until the server is satisfied.
+    gate?: Puzzle;
+}
+
+/// A proof of work: `n` puzzles of `bits` difficulty over the server's salt.
+export interface Puzzle {
+    salt: string;
+    bits: number;
+    n: number;
 }

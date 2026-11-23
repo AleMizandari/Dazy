@@ -22,8 +22,32 @@ const args = process.argv.slice(2);
 const plain = args.includes('--plain');
 const count = plain ? 1 : Number(args.find(a => a.startsWith('--variants='))?.split('=')[1] ?? 8);
 
+/// The proof-of-work loop, minified but not obfuscated: see src/kernel.ts.
+async function kernel() {
+    const result = await build({
+        entryPoints: ['src/kernel.ts'],
+        bundle: true,
+        write: false,
+        format: 'iife',
+        globalName: '__WAF_K__',
+        target: 'es2020',
+        minify: true,
+        legalComments: 'none',
+    });
+    return result.outputFiles[0].text.trim();
+}
+
+/// Points the main bundle at that separately built loop.
+const useKernel = {
+    name: 'kernel',
+    setup(b) {
+        b.onLoad({ filter: /src[\\/]kernel\.ts$/ }, () => ({ contents: 'export const search = __WAF_K__.search;', loader: 'js' }));
+    },
+};
+
 async function bundle(variantKey) {
     const result = await build({
+        plugins: [useKernel],
         entryPoints: ['src/index.ts'],
         bundle: true,
         write: false,
@@ -71,7 +95,7 @@ async function obfuscate(code, seed) {
         compact: true,
         simplify: true,
         // the config parameter of the wrapper below must keep its name
-        reservedNames: ['^__WAF_C__$'],
+        reservedNames: ['^__WAF_C__$', '^__WAF_K__$'],
         identifierNamesGenerator: 'mangled-shuffled',
         // program logic turned into state machines, with decoys mixed in
         controlFlowFlattening: true,
@@ -104,6 +128,7 @@ async function obfuscate(code, seed) {
 rmSync('dist', { recursive: true, force: true });
 mkdirSync('dist', { recursive: true });
 
+const kernelCode = await kernel();
 const variants = [];
 for (let i = 0; i < count; i++) {
     const id = randomBytes(4).toString('hex');
@@ -111,7 +136,7 @@ for (let i = 0; i < count; i++) {
     let code = await bundle(key);
     if (!plain) code = await obfuscate(code, randomBytes(4).readUInt32LE());
     // The proxy replaces the marker with the page's config.
-    const wrapped = `(function(__WAF_C__){${code}})("${MARKER}");`;
+    const wrapped = `(function(__WAF_C__){${kernelCode}${code}})("${MARKER}");`;
     if (wrapped.split(MARKER).length !== 2) throw new Error('build check failed: config marker must appear exactly once');
     if (!plain) {
         // Words that would tell a reader what the script looks for. If one survives,
@@ -130,7 +155,7 @@ console.log(`dist/manifest.json  ${variants.length} variant(s)${plain ? ' (plain
 
 if (args.includes('--test')) {
     await build({
-        entryPoints: ['src/crypto.ts', 'src/challenge.ts'],
+        entryPoints: ['src/crypto.ts', 'src/challenge.ts', 'src/pow.ts'],
         outdir: 'dist/test',
         bundle: true,
         format: 'esm',

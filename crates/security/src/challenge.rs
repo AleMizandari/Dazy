@@ -1,0 +1,586 @@
+//! The check a visitor passes before reaching a site: a short page that runs the
+//! browser sensor and a proof of work, and asks for a click when the automatic
+//! part is not convincing.
+//!
+//! Passing sets a signed cookie tied to the client's TLS stack and User-Agent, so
+//! it is worthless when copied to another client. A client that keeps failing is
+//! locked out for a while.
+
+use crate::sensor::Outcome;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use quick_cache::sync::Cache;
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const PASS_COOKIE: &str = "__waf_pass";
+/// Puzzles per proof of work. Several small ones take a far more predictable time
+/// than one large one, so an unlucky visitor does not wait ten times longer.
+pub const PUZZLES: usize = 8;
+const MAX_BITS: u8 = 22;
+/// Nobody sees a box appear and clicks it faster than this.
+const MIN_REACTION: Duration = Duration::from_millis(300);
+const PAGE: &str = include_str!("challenge.html");
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChallengeConfig {
+    /// Seconds a passed check stays valid.
+    pub pass_secs: u64,
+    /// Proof-of-work difficulty for a client nothing is known against: each of the
+    /// puzzles takes 2^bits hashes on average. Suspicion and failures add to it.
+    pub base_bits: u8,
+    /// Failed attempts before a client is locked out.
+    pub max_attempts: u32,
+    /// Seconds a locked-out client stays refused.
+    pub lockout_secs: u64,
+    /// Clients with failures tracked in memory.
+    pub max_clients: usize,
+}
+
+impl Default for ChallengeConfig {
+    fn default() -> Self {
+        Self {
+            pass_secs: 1800,
+            base_bits: 15,
+            max_attempts: 3,
+            lockout_secs: 300,
+            max_clients: 200_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Automatic; asks for a click only when the browser does not look clean.
+    Managed,
+    /// Always asks for a click.
+    Interactive,
+}
+
+/// What a page needs to be given a check.
+#[derive(Debug, Clone, Copy)]
+pub struct GateRequest {
+    pub client: u64,
+    /// Bot score of the request that was challenged.
+    pub score: u8,
+    pub mode: Mode,
+}
+
+/// The check one page is working through.
+pub(crate) struct Gate {
+    pub salt: [u8; 16],
+    pub bits: u8,
+    client: u64,
+    score: u8,
+    mode: Mode,
+    /// The automatic part is over; the page is showing the checkbox.
+    interactive: bool,
+    issued: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Step {
+    Pass,
+    /// Show the checkbox.
+    Verify,
+    /// The click was not accepted; show the checkbox again.
+    Retry,
+    Denied,
+}
+
+impl Step {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Step::Pass => "pass",
+            Step::Verify => "verify",
+            Step::Retry => "retry",
+            Step::Denied => "denied",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Client {
+    fails: u32,
+    last_fail: Instant,
+    locked_until: Option<Instant>,
+}
+
+pub struct Challenge {
+    secret: [u8; 32],
+    cfg: ChallengeConfig,
+    clients: Cache<u64, Client>,
+    hasher: RandomState,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes).expect("operating system randomness");
+    bytes
+}
+
+/// The part of JA4 that is the same on every connection a browser makes.
+fn tls_stack(ja4: &str) -> &str {
+    ja4.split('_').nth(1).unwrap_or("")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Challenge {
+    pub(crate) fn new(cfg: &ChallengeConfig, secret: [u8; 32]) -> Result<Self, String> {
+        if !(8..=18).contains(&cfg.base_bits) {
+            return Err("sensor.challenge.base_bits must be between 8 and 18".into());
+        }
+        if cfg.pass_secs == 0 || cfg.max_attempts == 0 {
+            return Err("sensor.challenge: pass_secs and max_attempts must be at least 1".into());
+        }
+        Ok(Self {
+            secret,
+            cfg: cfg.clone(),
+            clients: Cache::new(cfg.max_clients.max(1)),
+            hasher: RandomState::new(),
+        })
+    }
+
+    /// Who failures are counted against. IPv6 clients are grouped per /64, since one
+    /// subscriber owns the whole block.
+    pub fn client_key(&self, ip: Option<IpAddr>, ja4: &str) -> u64 {
+        let network = match ip.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V4(v4)) => u128::from(v4.to_ipv6_mapped()),
+            Some(IpAddr::V6(v6)) => u128::from(v6) & (!0u128 << 64),
+            None => 0,
+        };
+        self.hasher.hash_one((network, tls_stack(ja4)))
+    }
+
+    pub fn locked(&self, client: u64) -> bool {
+        self.clients.get(&client).is_some_and(|c| c.locked_until.is_some_and(|until| until > Instant::now()))
+    }
+
+    fn fails(&self, client: u64) -> u32 {
+        let window = Duration::from_secs(self.cfg.lockout_secs);
+        self.clients.get(&client).filter(|c| c.last_fail.elapsed() <= window).map_or(0, |c| c.fails)
+    }
+
+    /// Records a failed attempt. True if the client is now locked out.
+    fn fail(&self, client: u64) -> bool {
+        let now = Instant::now();
+        let fails = self.fails(client) + 1;
+        let locked = fails >= self.cfg.max_attempts;
+        let locked_until = locked.then(|| now + Duration::from_secs(self.cfg.lockout_secs));
+        self.clients.insert(client, Client { fails, last_fail: now, locked_until });
+        locked
+    }
+
+    /// Work asked of a client: more the worse it looks and the more often it failed.
+    fn bits(&self, client: u64, score: u8) -> u8 {
+        let suspicion = match score {
+            0..=29 => 4,
+            30..=49 => 2,
+            _ => 0,
+        };
+        let fails = self.fails(client).min(8) as u8;
+        (self.cfg.base_bits + suspicion + fails).min(MAX_BITS)
+    }
+
+    pub(crate) fn gate(&self, request: GateRequest) -> Gate {
+        Gate {
+            salt: random(),
+            bits: self.bits(request.client, request.score),
+            client: request.client,
+            score: request.score,
+            mode: request.mode,
+            interactive: false,
+            issued: Instant::now(),
+        }
+    }
+
+    fn renew(&self, gate: &mut Gate) {
+        gate.salt = random();
+        gate.bits = self.bits(gate.client, gate.score);
+        gate.interactive = true;
+        gate.issued = Instant::now();
+    }
+
+    /// Decides what a page's report means for its check. `None` when the report is
+    /// not an answer to the step the page is on.
+    pub(crate) fn judge(&self, gate: &mut Gate, report: &Value, outcome: Outcome, touch_device: bool) -> Option<Step> {
+        let expected = if gate.interactive { "gate" } else { "init" };
+        if report["kind"].as_str() != Some(expected) {
+            return None;
+        }
+        if self.locked(gate.client) {
+            return Some(Step::Denied);
+        }
+        let solved = report["pow"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| u32::try_from(v.as_u64()?).ok()).collect::<Vec<_>>())
+            .is_some_and(|counters| verify_pow(&gate.salt, gate.bits, &counters));
+
+        let passed = if gate.interactive {
+            solved
+                && gate.issued.elapsed() >= MIN_REACTION
+                && !matches!(outcome, Outcome::Automation | Outcome::Missing)
+                && human_click(report, touch_device)
+        } else if solved {
+            if gate.mode == Mode::Managed && outcome == Outcome::Clean {
+                true
+            } else {
+                // Not a failure yet: the visitor gets to show there is a person
+                self.renew(gate);
+                return Some(Step::Verify);
+            }
+        } else {
+            false
+        };
+
+        if passed {
+            self.clients.remove(&gate.client);
+            return Some(Step::Pass);
+        }
+        if self.fail(gate.client) {
+            return Some(Step::Denied);
+        }
+        self.renew(gate);
+        Some(Step::Retry)
+    }
+
+    fn pass_tag(&self, expires: u64, host: &str, ja4: &str, user_agent: &str) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.secret).expect("any key length");
+        mac.update(b"pass");
+        for part in [&expires.to_be_bytes()[..], host.as_bytes(), tls_stack(ja4).as_bytes(), user_agent.as_bytes()] {
+            // length-prefixed, so two different splits can never collide
+            mac.update(&(part.len() as u32).to_be_bytes());
+            mac.update(part);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    /// The `Set-Cookie` value for a client that passed, valid on this host only.
+    pub fn pass_cookie(&self, host: &str, ja4: &str, user_agent: &str, secure: bool) -> String {
+        let expires = now_secs() + self.cfg.pass_secs;
+        let tag = B64.encode(&self.pass_tag(expires, &host.to_ascii_lowercase(), ja4, user_agent)[..16]);
+        let secure = if secure { "; Secure" } else { "" };
+        format!("{PASS_COOKIE}={expires}.{tag}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", self.cfg.pass_secs)
+    }
+
+    /// Whether the request's cookies hold a pass that is ours, current, and was
+    /// given to this client for this host.
+    pub fn has_pass(&self, cookies: &str, host: &str, ja4: &str, user_agent: &str) -> bool {
+        let Some(value) = cookies.split(';').find_map(|c| c.trim().strip_prefix(PASS_COOKIE)?.strip_prefix('=')) else {
+            return false;
+        };
+        let Some((expires, tag)) = value.split_once('.') else {
+            return false;
+        };
+        let (Ok(expires), Ok(tag)) = (expires.parse::<u64>(), B64.decode(tag)) else {
+            return false;
+        };
+        let expected = self.pass_tag(expires, &host.to_ascii_lowercase(), ja4, user_agent);
+        // compared without stopping at the first difference
+        let same = tag.len() == 16 && tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        same && expires > now_secs()
+    }
+
+    /// The page shown instead of the site. With a script it runs the check; without
+    /// one it is the final refusal. Also returns the id printed on the page.
+    pub fn page(&self, host: &str, ip: Option<IpAddr>, script: Option<&str>) -> (String, String) {
+        let id: String = random::<8>().iter().map(|b| format!("{b:02x}")).collect();
+        let host = escape(host);
+        let ip = ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+        let time = utc(now_secs());
+        let script = script.map(|s| format!("<script>{s}</script>")).unwrap_or_default();
+        let state = if script.is_empty() { "denied" } else { "checking" };
+
+        let mut html = String::with_capacity(PAGE.len() + script.len() + 256);
+        let mut rest = PAGE;
+        while let Some((before, after)) = rest.split_once("{{") {
+            let (key, after) = after.split_once("}}").expect("placeholders are closed");
+            html.push_str(before);
+            html.push_str(match key {
+                "host" => &host,
+                "state" => state,
+                "id" => &id,
+                "ip" => &ip,
+                "time" => &time,
+                "script" => &script,
+                other => unreachable!("unknown placeholder {other}"),
+            });
+            rest = after;
+        }
+        html.push_str(rest);
+        (html, id)
+    }
+}
+
+/// Whether the click on the checkbox came from a person's hand.
+fn human_click(report: &Value, touch_device: bool) -> bool {
+    let click = &report["click"];
+    let num = |name: &str| click[name].as_f64().unwrap_or(-1.0);
+    if click["trusted"].as_bool() != Some(true) {
+        return false;
+    }
+    // Space or Enter on the focused box: real key presses must have been seen
+    if click["key"].as_bool() == Some(true) {
+        return report["behaviour"]["counts"]["keydown"].as_u64().unwrap_or(0) > 0;
+    }
+    let (x, y, w, h) = (num("x"), num("y"), num("w"), num("h"));
+    let inside = w > 0.0 && h > 0.0 && (0.0..=w).contains(&x) && (0.0..=h).contains(&y);
+    // Automation clicks the exact middle of an element; a hand never does
+    let dead_centre = (x - w / 2.0).abs() < 1.5 && (y - h / 2.0).abs() < 1.5;
+    let pointer = match click["pointer"].as_str() {
+        Some("touch" | "pen") => touch_device,
+        // A mouse has to travel to the box before it can click it
+        _ => num("moves") >= 3.0,
+    };
+    inside && !dead_centre && pointer
+}
+
+/// One puzzle is solved by a counter whose hash, together with the puzzle's number
+/// and the salt, starts with `bits` zero bits.
+pub fn verify_pow(salt: &[u8; 16], bits: u8, counters: &[u32]) -> bool {
+    counters.len() == PUZZLES
+        && counters.iter().enumerate().all(|(i, counter)| {
+            let mut hash = Sha256::new();
+            hash.update(counter.to_be_bytes());
+            hash.update((i as u32).to_be_bytes());
+            hash.update(salt);
+            let digest = hash.finalize();
+            u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]).leading_zeros() >= bits as u32
+        })
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `2026-11-23 14:02 UTC`
+fn utc(secs: u64) -> String {
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // civil-from-days, Howard Hinnant's algorithm
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+}
+
+#[cfg(test)]
+pub(crate) fn solve_pow(salt: &[u8; 16], bits: u8) -> Vec<u32> {
+    (0..PUZZLES as u32)
+        .map(|i| {
+            (0u32..)
+                .find(|counter| {
+                    let mut hash = Sha256::new();
+                    hash.update(counter.to_be_bytes());
+                    hash.update(i.to_be_bytes());
+                    hash.update(salt);
+                    let d = hash.finalize();
+                    u32::from_be_bytes([d[0], d[1], d[2], d[3]]).leading_zeros() >= bits as u32
+                })
+                .unwrap()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const JA4: &str = "t13d1516h2_8daaf6152771_02713d6af862";
+    const UA: &str = "Mozilla/5.0 Chrome/151.0.0.0";
+
+    fn challenge() -> Challenge {
+        let cfg = ChallengeConfig { base_bits: 8, ..Default::default() };
+        Challenge::new(&cfg, [5; 32]).unwrap()
+    }
+
+    fn request(c: &Challenge, mode: Mode) -> GateRequest {
+        GateRequest { client: c.client_key("203.0.113.9".parse().ok(), JA4), score: 60, mode }
+    }
+
+    fn click() -> Value {
+        json!({ "trusted": true, "key": false, "pointer": "mouse", "moves": 14, "x": 31.5, "y": 40.0, "w": 180.0, "h": 66.0 })
+    }
+
+    fn answer(gate: &Gate, kind: &str, click: Value) -> Value {
+        json!({ "kind": kind, "pow": solve_pow(&gate.salt, gate.bits), "click": click })
+    }
+
+    /// The checkbox step, as if it had been on screen for a while.
+    fn shown(c: &Challenge, mode: Mode) -> Gate {
+        let mut gate = c.gate(request(c, mode));
+        let init = answer(&gate, "init", Value::Null);
+        assert_eq!(c.judge(&mut gate, &init, Outcome::Odd, false), Some(Step::Verify));
+        gate.issued -= Duration::from_secs(2);
+        gate
+    }
+
+    #[test]
+    fn proof_of_work() {
+        let salt = [9u8; 16];
+        let solved = solve_pow(&salt, 10);
+        assert!(verify_pow(&salt, 10, &solved));
+        assert!(!verify_pow(&[8u8; 16], 10, &solved));
+        assert!(!verify_pow(&salt, 10, &solved[1..]));
+        assert!(!verify_pow(&salt, 10, &[0; PUZZLES]));
+        assert!(verify_pow(&salt, 0, &[0; PUZZLES]));
+    }
+
+    #[test]
+    fn clean_browser_passes_without_a_click() {
+        let c = challenge();
+        let mut gate = c.gate(request(&c, Mode::Managed));
+        let init = answer(&gate, "init", Value::Null);
+        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Pass));
+    }
+
+    #[test]
+    fn doubtful_browser_is_asked_to_click() {
+        let c = challenge();
+        let mut gate = shown(&c, Mode::Managed);
+        // a heartbeat is not an answer
+        assert_eq!(c.judge(&mut gate, &json!({ "kind": "beat" }), Outcome::Odd, false), None);
+        let report = answer(&gate, "gate", click());
+        assert_eq!(c.judge(&mut gate, &report, Outcome::Odd, false), Some(Step::Pass));
+
+        // interactive mode asks even a clean browser
+        let mut gate = c.gate(request(&c, Mode::Interactive));
+        let init = answer(&gate, "init", Value::Null);
+        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Verify));
+    }
+
+    #[test]
+    fn clicks_that_no_hand_made() {
+        let c = challenge();
+        let edit = |change: Value| {
+            let mut click = click();
+            click.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            json!({ "click": click, "behaviour": { "counts": { "keydown": 0 } } })
+        };
+        assert!(human_click(&edit(json!({})), false));
+        assert!(!human_click(&edit(json!({ "trusted": false })), false));
+        assert!(!human_click(&edit(json!({ "moves": 1 })), false));
+        assert!(!human_click(&edit(json!({ "x": 90.0, "y": 33.0 })), false));
+        assert!(!human_click(&edit(json!({ "x": 91.0, "y": 32.5 })), false));
+        assert!(!human_click(&edit(json!({ "x": 400.0 })), false));
+        assert!(!human_click(&edit(json!({ "key": true })), false));
+        // a finger does not move a mouse first, but only a touch screen has fingers
+        assert!(human_click(&edit(json!({ "pointer": "touch", "moves": 0 })), true));
+        assert!(!human_click(&edit(json!({ "pointer": "touch", "moves": 0 })), false));
+
+        // too fast after the box appeared
+        let mut gate = c.gate(request(&c, Mode::Managed));
+        let init = answer(&gate, "init", Value::Null);
+        c.judge(&mut gate, &init, Outcome::Odd, false);
+        let report = answer(&gate, "gate", click());
+        assert_eq!(c.judge(&mut gate, &report, Outcome::Odd, false), Some(Step::Retry));
+    }
+
+    #[test]
+    fn repeated_failures_lock_the_client_out() {
+        let c = challenge();
+        let mut gate = shown(&c, Mode::Managed);
+        let first_bits = gate.bits;
+        for expected in [Step::Retry, Step::Retry, Step::Denied] {
+            gate.issued -= Duration::from_secs(2);
+            // an automated browser never passes, however good its click
+            let report = answer(&gate, "gate", click());
+            assert_eq!(c.judge(&mut gate, &report, Outcome::Automation, false), Some(expected));
+        }
+        // each failure made the next attempt more expensive
+        assert_eq!(gate.bits, first_bits + 2);
+        let client = request(&c, Mode::Managed).client;
+        assert!(c.locked(client));
+        // a new page, even a clean one, is refused while locked
+        let mut gate = c.gate(request(&c, Mode::Managed));
+        let init = answer(&gate, "init", Value::Null);
+        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Denied));
+        // someone else is not affected
+        assert!(!c.locked(c.client_key("203.0.113.10".parse().ok(), JA4)));
+    }
+
+    #[test]
+    fn wrong_work_is_a_failure() {
+        let c = challenge();
+        let mut gate = c.gate(request(&c, Mode::Managed));
+        let report = json!({ "kind": "init", "pow": [1, 2, 3, 4, 5, 6, 7, 8] });
+        assert_eq!(c.judge(&mut gate, &report, Outcome::Clean, false), Some(Step::Retry));
+    }
+
+    #[test]
+    fn suspicion_costs_work() {
+        let c = challenge();
+        let client = 1;
+        assert_eq!((c.bits(client, 90), c.bits(client, 40), c.bits(client, 5)), (8, 10, 12));
+    }
+
+    #[test]
+    fn pass_is_bound_to_client_and_host() {
+        let c = challenge();
+        let set = c.pass_cookie("Example.com", JA4, UA, true);
+        assert!(set.ends_with("; Path=/; Max-Age=1800; HttpOnly; SameSite=Lax; Secure"));
+        let cookies = format!("other=1; {}", set.split(';').next().unwrap());
+        assert!(c.has_pass(&cookies, "example.com", JA4, UA));
+        // same browser on a resumed connection: only the last JA4 part differs
+        assert!(c.has_pass(&cookies, "example.com", "t13d1516h2_8daaf6152771_d8a2da3f94cd", UA));
+        assert!(!c.has_pass(&cookies, "other.example", JA4, UA));
+        assert!(!c.has_pass(&cookies, "example.com", "t13d1516h2_9dc949149365_97f8aa674fd9", UA));
+        assert!(!c.has_pass(&cookies, "example.com", JA4, "curl/8.0"));
+        assert!(!c.has_pass("other=1", "example.com", JA4, UA));
+
+        // a later expiry needs a new signature
+        let (expires, tag) = cookies.rsplit_once('=').unwrap().1.split_once('.').unwrap();
+        let forged = format!("{PASS_COOKIE}={}.{tag}", expires.parse::<u64>().unwrap() + 1);
+        assert!(!c.has_pass(&forged, "example.com", JA4, UA));
+        // and an expired one is refused
+        let old = now_secs() - 1;
+        let tag = B64.encode(&c.pass_tag(old, "example.com", JA4, UA)[..16]);
+        assert!(!c.has_pass(&format!("{PASS_COOKIE}={old}.{tag}"), "example.com", JA4, UA));
+    }
+
+    #[test]
+    fn page_is_filled_in_safely() {
+        let c = challenge();
+        let (html, id) = c.page("exa<mple>.com", "2001:db8::1".parse().ok(), Some("var a='{{host}}';"));
+        assert!(html.contains("exa&lt;mple&gt;.com") && !html.contains("exa<mple>"));
+        assert!(html.contains(&id) && html.contains("2001:db8::1"));
+        assert!(html.contains(r#"data-s="checking""#));
+        // text that looks like a placeholder inside the script is left alone
+        assert!(html.contains("<script>var a='{{host}}';</script>"));
+        let (html, _) = c.page("example.com", None, None);
+        assert!(html.contains(r#"data-s="denied""#) && !html.contains("<script"));
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_795_442_520), "2026-11-23 14:02 UTC");
+        assert_eq!(utc(1_709_251_199), "2024-02-29 23:59 UTC");
+    }
+}

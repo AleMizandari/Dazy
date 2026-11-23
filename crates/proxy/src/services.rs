@@ -20,6 +20,8 @@ pub struct RulesReloader {
     pub policy: Arc<ArcSwap<Policy>>,
     /// Modification time of the version currently loaded.
     pub loaded: Option<SystemTime>,
+    /// The challenge action cannot work without the sensor.
+    pub sensor_enabled: bool,
 }
 
 #[async_trait]
@@ -39,6 +41,9 @@ impl BackgroundService for RulesReloader {
             loaded = now;
             match Policy::load(&self.path) {
                 Ok(policy) => {
+                    if policy.uses_challenge() && !self.sensor_enabled {
+                        warn!("rules use the challenge action but the sensor is off: those requests are refused");
+                    }
                     info!("rules reloaded: {} active", policy.rules.len());
                     self.policy.store(Arc::new(policy));
                 }

@@ -16,6 +16,14 @@
 #                  by: [ip]               one counter per: ip host path ja4 country asn
 #                                         user_agent header:<name>   (default [ip])
 #                  status: 429
+#   challenge    Hold the visitor on a short check page before the site. The page runs
+#                the browser sensor and a proof of work; a browser that looks clean is
+#                sent on by itself, a doubtful one is asked to tick a box. Passing
+#                sets a cookie (30 minutes by default), after which this action lets
+#                the request continue to the rules below it. Requests that cannot
+#                show a page (API endpoints, anything but a page load) get a 403.
+#                Needs the `sensor` section in the proxy config.
+#                  mode: managed          managed | interactive (always ask for the click)
 #
 # Operators   eq ne lt le gt ge  contains  matches (regex)  wildcard  in {...}
 #             and or not xor  ( )
@@ -54,6 +62,16 @@ rules:
     expression: bot.class eq "spoofed-browser"
     action: block
     params: { status: 403, body: "Access denied\n" }
+
+  - id: doubtful-visitors
+    description: Anything that does not look like a person's browser proves itself first
+    expression: bot.score lt 50 and not ip.src.is_verified_bot
+    action: challenge
+
+  - id: login-needs-a-click
+    expression: http.request.uri.path eq "/login" and http.request.method eq "GET"
+    action: challenge
+    params: { mode: interactive }
 
   - id: bad-reputation
     description: Watch first; switch to block once the matches look right

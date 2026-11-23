@@ -43,6 +43,7 @@ A config per session, as base64url-encoded JSON:
 | `endpoint` | where to POST, default `/__waf/b` |
 | `interval` | ms between heartbeats, default 30000 |
 | `challenge` | optional `{ text, seed }` picked by the server |
+| `gate` | challenge pages only: `{ salt, bits, n }`, the proof of work to do. The script then drives the page (`src/gate.ts`) instead of sending heartbeats |
 
 Two ways to deliver it:
 
@@ -67,11 +68,13 @@ The opened JSON:
 
 | Field | |
 |---|---|
-| `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat` or `hide` |
+| `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat`, `hide`, or `gate` (a click on a challenge page) |
 | `time`, `uptime`, `path` | client clock, ms on page, `location.pathname` |
 | `signals` | `init` only: 34 named groups, see `src/collect.ts` |
 | `callers` | `beat` only: automation traces seen in call stacks so far |
 | `challenge` | `init` only: `{ canvas, math }` answers |
+| `pow` | challenge pages: the `n` counters that solve the puzzles, see `src/pow.ts` |
+| `click` | `gate` only: how the checkbox was clicked |
 | `behaviour` | samples since the previous report, see `src/behavior.ts` |
 
 The response may be empty, or JSON with any of `key`, `nonce`, `interval`,

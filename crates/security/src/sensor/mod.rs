@@ -9,6 +9,7 @@ mod analysis;
 
 pub use analysis::{Finding, Kind, ServerView, Severity};
 
+use crate::challenge::{Challenge, ChallengeConfig, Gate, GateRequest, Step, PUZZLES};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -43,6 +44,8 @@ pub struct SensorConfig {
     pub interval_ms: u64,
     /// Visitors tracked in memory.
     pub max_sessions: usize,
+    /// The check served by the `challenge` rule action.
+    pub challenge: ChallengeConfig,
 }
 
 impl Default for SensorConfig {
@@ -52,6 +55,7 @@ impl Default for SensorConfig {
             grace_secs: 15,
             interval_ms: 30_000,
             max_sessions: 500_000,
+            challenge: ChallengeConfig::default(),
         }
     }
 }
@@ -126,6 +130,8 @@ struct Page {
     touch_device: bool,
     /// Which build of the script this page was given.
     variant: usize,
+    /// Set while the page is a challenge the visitor has not finished.
+    gate: Option<Gate>,
 }
 
 struct Session {
@@ -167,8 +173,18 @@ pub enum Rejected {
     Replayed,
 }
 
+/// The answer to a report.
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    /// JSON for the script.
+    pub body: String,
+    /// The report completed a challenge: the client has earned its pass.
+    pub passed: bool,
+}
+
 pub struct Sensor {
     secret: [u8; 32],
+    challenge: Challenge,
     sessions: Cache<String, Arc<Mutex<Session>>>,
     hasher: RandomState,
     grace: Duration,
@@ -237,10 +253,18 @@ impl Sensor {
                 .split_once(CONFIG_MARKER)
                 .filter(|(_, after)| !after.contains(CONFIG_MARKER))
                 .ok_or("sensor script must contain the config marker exactly once")?;
+            // the challenge page carries the script inline
+            if script.to_ascii_lowercase().contains("</script") {
+                return Err("sensor script must not contain a closing script tag".into());
+            }
             variants.push(Variant { before: before.to_string(), after: after.to_string(), key: *key });
         }
+        // its own key, so a pass can never be mistaken for anything else we sign
+        let mut challenge_key = <Hmac<Sha256> as Mac>::new_from_slice(&secret).expect("any key length");
+        challenge_key.update(b"challenge-key");
         Ok(Self {
             secret,
+            challenge: Challenge::new(&cfg.challenge, challenge_key.finalize().into_bytes().into())?,
             sessions: Cache::new(cfg.max_sessions.max(1)),
             hasher: RandomState::new(),
             grace: Duration::from_secs(cfg.grace_secs),
@@ -300,18 +324,35 @@ impl Sensor {
         self.hasher.hash_one((tls_stack, view.user_agent))
     }
 
+    pub fn challenge(&self) -> &Challenge {
+        &self.challenge
+    }
+
     /// The script for one page load, with its own key, nonce and challenge inside.
     pub fn script_for(&self, sid: &str, view: &ServerView) -> String {
+        self.issue(sid, view, None)
+    }
+
+    /// The script for a challenge page: it also does the proof of work, drives the
+    /// page, and reports back for a verdict.
+    pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> String {
+        self.issue(sid, view, Some(self.challenge.gate(request)))
+    }
+
+    fn issue(&self, sid: &str, view: &ServerView, gate: Option<Gate>) -> String {
         let nonce = B64.encode(random::<9>());
         let challenge_text = B64.encode(random::<6>());
         let seed = u32::from_le_bytes(random());
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "sid": sid,
             "key": B64.encode(self.report_key(sid, &nonce, 1)),
             "nonce": nonce,
             "interval": self.interval_ms,
             "challenge": { "text": challenge_text, "seed": seed },
         });
+        if let Some(gate) = &gate {
+            config["gate"] = puzzle(gate);
+        }
 
         // A different build each time: taking one apart does not help with the next
         let variant = u32::from_le_bytes(random()) as usize % self.variants.len();
@@ -329,6 +370,7 @@ impl Sensor {
             served_to: self.served_to(view),
             touch_device: false,
             variant,
+            gate,
         });
         drop(s);
 
@@ -338,7 +380,7 @@ impl Sensor {
 
     /// Opens and judges a report. On success returns the JSON to answer with, which
     /// carries the key the next report must use.
-    pub fn receive(&self, body: &str, view: &ServerView) -> Result<String, Rejected> {
+    pub fn receive(&self, body: &str, view: &ServerView) -> Result<Reply, Rejected> {
         let mut parts = body.splitn(4, '.');
         let (Some("1"), Some(sid), Some(seq), Some(blob)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             return Err(Rejected::Malformed);
@@ -397,7 +439,24 @@ impl Sensor {
                 severity: Severity::Strong,
             });
         }
-        Ok(serde_json::json!({ "key": B64.encode(next_key) }).to_string())
+        let mut reply = serde_json::json!({ "key": B64.encode(next_key) });
+        let mut passed = false;
+        let outcome = Assessment::from_findings(s.findings.clone(), s.human_input).outcome;
+        let page = &mut s.pages[index];
+        if let Some(gate) = &mut page.gate {
+            if let Some(step) = self.challenge.judge(gate, &report, outcome, page.touch_device) {
+                reply["gate"] = match step {
+                    Step::Verify | Step::Retry => puzzle(gate),
+                    Step::Pass | Step::Denied => serde_json::json!({}),
+                };
+                reply["gate"]["s"] = step.name().into();
+                passed = step == Step::Pass;
+                if matches!(step, Step::Pass | Step::Denied) {
+                    page.gate = None;
+                }
+            }
+        }
+        Ok(Reply { body: reply.to_string(), passed })
     }
 
     /// What is known about a visitor right now. `None` while there is nothing to say:
@@ -419,6 +478,11 @@ impl Sensor {
             human_input: false,
         })
     }
+}
+
+/// What the script needs to do a gate's proof of work.
+fn puzzle(gate: &Gate) -> serde_json::Value {
+    serde_json::json!({ "salt": B64.encode(gate.salt), "bits": gate.bits, "n": PUZZLES })
 }
 
 fn parse_secret(hex: &str) -> Option<[u8; 32]> {

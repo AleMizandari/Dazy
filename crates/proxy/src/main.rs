@@ -152,6 +152,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(rc) => {
             let loaded = services::modified(&rc.path);
             let policy = actions::Policy::load(&rc.path)?;
+            if policy.uses_challenge() && sensor.is_none() {
+                return Err(format!("{}: the challenge action needs the `sensor` section in the config", rc.path));
+            }
             info!("rules: {} active from {}", policy.rules.len(), rc.path);
             Some((Arc::new(arc_swap::ArcSwap::from_pointee(policy)), loaded))
         }
@@ -237,6 +240,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 interval: Duration::from_secs(rc.reload_secs),
                 policy: policy.clone(),
                 loaded,
+                sensor_enabled: sensor.is_some(),
             };
             server.add_service(background_service("rules-reload", reloader));
         }
