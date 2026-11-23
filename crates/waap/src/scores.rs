@@ -3,15 +3,16 @@
 //! Port of open-appsec's `waap_clib/WaapScores.{h,cc}` and of the read side of
 //! `waap_clib/ScoreBuilder.{h,cc}`: the keyword table loaded from the `waap_scores`
 //! object of `waap.data`, the snapshot lookups, and the arithmetic that turns the
-//! keywords of one value into a score. Scores never change after loading here; the
-//! parts of ScoreBuilder that learn from traffic are not ported.
+//! keywords of one value into a score. A [`Scores`] never changes once built; the
+//! learning half of ScoreBuilder, in `score_learning`, builds new ones with
+//! [`Scores::snap`] from the live pools defined here.
 //!
 //! The numbers are meant to equal the original's bit for bit, so the lookups keep
 //! its quirks (which ones fall back to the base pool, which do not) and the
 //! arithmetic keeps its order of operations.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The pool every model has, and the one other pools fall back to.
 pub const KEYWORDS_SCORE_POOL_BASE: &str = "base_scores";
@@ -44,7 +45,7 @@ pub enum KeywordType {
 }
 
 impl KeywordType {
-    fn from_model(n: i64) -> Self {
+    pub(crate) fn from_model(n: i64) -> Self {
         match n {
             1 => Self::Keyword,
             2 => Self::Combination,
@@ -66,6 +67,7 @@ pub struct KeywordsStats {
     pub is_lin_model: bool,
 }
 
+#[derive(Clone)]
 struct KeywordData {
     score: f64,
     coef: f64,
@@ -74,6 +76,7 @@ struct KeywordData {
     special_links: Vec<String>,
 }
 
+#[derive(Clone, Default)]
 struct Pool {
     /// Keyed by bytes: url-decoding a key of the file may not leave valid UTF-8.
     keywords: HashMap<Vec<u8>, KeywordData>,
@@ -81,6 +84,10 @@ struct Pool {
 }
 
 /// The keyword table of a model: what ScoreBuilder holds after `restore()` and `snap()`.
+///
+/// This is the snapshot that scoring reads. Learning (see `score_learning`) keeps
+/// its own live pools and copies them in here with [`Scores::snap`].
+#[derive(Clone, Default)]
 pub struct Scores {
     pools: HashMap<String, Pool>,
 }
@@ -91,33 +98,38 @@ impl Scores {
     /// Without a `version` the `waap_scores` object is itself the base pool and its
     /// keys are url-encoded; with `version` 1 it holds named pools under `scorePools`.
     pub fn from_model(model: &Value) -> Result<Self, String> {
-        let root = model
-            .get("waap_scores")
-            .filter(|v| v.is_object())
-            .ok_or("waap_scores: missing or not an object")?;
-        let version = match root.get("version") {
-            None => 0,
-            Some(v) => v.as_u64().ok_or("waap_scores.version: not an unsigned integer")?,
-        };
+        let mut scores = Self::default();
+        scores.snap(&live_pools_from_model(model)?);
+        Ok(scores)
+    }
 
-        let mut pools = HashMap::new();
-        match version {
-            0 => {
-                pools.insert(KEYWORDS_SCORE_POOL_BASE.to_string(), Pool::from_model(root, true)?);
-            }
-            1 => {
-                for (name, pool) in pairs(root, "scorePools")? {
-                    let name = name.as_str().ok_or("scorePools: key is not a string")?;
-                    if !pools.contains_key(name) {
-                        pools.insert(name.to_string(), Pool::from_model(pool, false)?);
+    /// Copies live pools into the table, as the original's `snap()`: entries are
+    /// added or overwritten, never removed, so a keyword that learning dropped from
+    /// a live pool keeps its last value here.
+    pub(crate) fn snap(&mut self, live: &LivePools) {
+        for (name, live_pool) in live {
+            let pool = self.pools.entry(name.clone()).or_default();
+            pool.stats = if live_pool.keywords.is_empty() { KeywordsStats::default() } else { live_pool.stats };
+            for (key, kw) in &live_pool.keywords {
+                // A linear model keeps its scores in `new_score`.
+                let score = if live_pool.stats.is_lin_model { kw.new_score } else { kw.score };
+                match pool.keywords.get_mut(key) {
+                    Some(entry) => {
+                        entry.score = score;
+                        entry.coef = kw.coef;
+                        entry.kind = kw.kind;
+                        // Links are only ever set, so stale ones survive an empty list.
+                        if !kw.special_links.is_empty() {
+                            entry.special_links.clone_from(&kw.special_links);
+                        }
+                    }
+                    None => {
+                        let entry = KeywordData { score, coef: kw.coef, kind: kw.kind, special_links: kw.special_links.clone() };
+                        pool.keywords.insert(key.clone(), entry);
                     }
                 }
             }
-            // The original loads nothing for a version it does not know, which
-            // leaves every lookup on its default.
-            _ => log::warn!("waap_scores: unknown version {version}, no scores loaded"),
         }
-        Ok(Self { pools })
     }
 
     fn pool(&self, name: &str) -> Option<&Pool> {
@@ -165,29 +177,115 @@ impl Scores {
     }
 }
 
-impl Pool {
-    fn from_model(pool: &Value, decode_keys: bool) -> Result<Self, String> {
+/// A keyword as the original keeps it in a live pool: everything the model file
+/// holds for it, including the counters learning moves.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct LiveKeyword {
+    pub true_positives: u32,
+    pub false_positives: u32,
+    pub score: f64,
+    pub coef: f64,
+    pub new_score: f64,
+    pub kind: KeywordType,
+    pub special_links: Vec<String>,
+}
+
+/// One live pool, the original's `KeywordsScorePool`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LivePool {
+    /// Keyed by bytes, as [`Scores`].
+    pub keywords: HashMap<Vec<u8>, LiveKeyword>,
+    pub stats: KeywordsStats,
+}
+
+/// The live pools by name, the original's `m_keywordsScorePools`.
+pub(crate) type LivePools = BTreeMap<String, LivePool>;
+
+/// How a pool is written.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeyForm {
+    /// As in a model: keys and numbers as they are.
+    Plain,
+    /// As in a model without a version: keys url-encoded.
+    UrlEncoded,
+    /// As learning saves it: a key that is not UTF-8 is a list of bytes, and a
+    /// float may be a string, which unlike a JSON number reads back exactly.
+    Saved,
+}
+
+fn float(v: Option<&Value>, form: KeyForm) -> Option<f64> {
+    match v? {
+        Value::String(text) if form == KeyForm::Saved => text.parse().ok(),
+        v => v.as_f64(),
+    }
+}
+
+/// The live pools of a parsed `waap.data` document, as the original's `restore()`
+/// leaves them.
+pub(crate) fn live_pools_from_model(model: &Value) -> Result<LivePools, String> {
+    let root = model
+        .get("waap_scores")
+        .filter(|v| v.is_object())
+        .ok_or("waap_scores: missing or not an object")?;
+    let version = match root.get("version") {
+        None => 0,
+        Some(v) => v.as_u64().ok_or("waap_scores.version: not an unsigned integer")?,
+    };
+
+    let mut pools = LivePools::new();
+    match version {
+        0 => {
+            pools.insert(KEYWORDS_SCORE_POOL_BASE.to_string(), LivePool::from_json(root, KeyForm::UrlEncoded)?);
+        }
+        1 => pools = live_pools_from_list(root, KeyForm::Plain)?,
+        // The original loads nothing for a version it does not know, which
+        // leaves every lookup on its default.
+        _ => log::warn!("waap_scores: unknown version {version}, no scores loaded"),
+    }
+    Ok(pools)
+}
+
+/// Reads the `scorePools` list of `root`. The first of two pools with one name wins.
+pub(crate) fn live_pools_from_list(root: &Value, keys: KeyForm) -> Result<LivePools, String> {
+    let mut pools = LivePools::new();
+    for (name, pool) in pairs(root, "scorePools")? {
+        let name = c_string(name.as_str().ok_or("scorePools: key is not a string")?);
+        if !pools.contains_key(name) {
+            pools.insert(name.to_string(), LivePool::from_json(pool, keys)?);
+        }
+    }
+    Ok(pools)
+}
+
+impl LivePool {
+    pub(crate) fn from_json(pool: &Value, keys: KeyForm) -> Result<Self, String> {
         let stats = KeywordsStats::from_model(
             pool.get("keyword_stats").ok_or("keyword_stats: missing")?,
+            keys,
         )?;
 
         let mut keywords = HashMap::new();
         for (key, value) in pairs(pool, "keyword_data")? {
-            let key = key.as_str().ok_or("keyword_data: key is not a string")?;
-            let data = KeywordData::from_model(value, stats.is_lin_model)
-                .map_err(|e| format!("keyword_data {key:?}: {e}"))?;
-            let key = if decode_keys { unquote_plus(key.as_bytes()) } else { key.as_bytes().to_vec() };
+            let key = match (key, keys) {
+                (Value::Array(bytes), KeyForm::Saved) => bytes
+                    .iter()
+                    .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect::<Option<Vec<u8>>>()
+                    .ok_or("keyword_data: key is not a list of bytes")?,
+                (key, _) => {
+                    let key = c_string(key.as_str().ok_or("keyword_data: key is not a string")?);
+                    if keys == KeyForm::UrlEncoded { unquote_plus(key.as_bytes()) } else { key.as_bytes().to_vec() }
+                }
+            };
+            let data = LiveKeyword::from_model(value, keys).map_err(|e| format!("keyword_data {:?}: {e}", String::from_utf8_lossy(&key)))?;
             keywords.entry(key).or_insert(data);
         }
-
-        // A pool without keywords reports empty statistics.
-        let stats = if keywords.is_empty() { KeywordsStats::default() } else { stats };
         Ok(Self { keywords, stats })
     }
 }
 
 impl KeywordsStats {
-    fn from_model(v: &Value) -> Result<Self, String> {
+    fn from_model(v: &Value, form: KeyForm) -> Result<Self, String> {
         let counter = |name: &str| {
             v.get(name)
                 .and_then(Value::as_u64)
@@ -201,8 +299,8 @@ impl KeywordsStats {
         };
         // Both must be there for the pool to be a linear model.
         let lin = (
-            v.get("intercept").and_then(Value::as_f64),
-            v.get("log_nnz_coef").and_then(Value::as_f64),
+            float(v.get("intercept"), form),
+            float(v.get("log_nnz_coef"), form),
         );
         if let (Some(intercept), Some(nnz_coef)) = lin {
             stats.lin_model_intercept = intercept;
@@ -213,15 +311,16 @@ impl KeywordsStats {
     }
 }
 
-impl KeywordData {
-    fn from_model(v: &Value, is_lin_model: bool) -> Result<Self, String> {
-        let score = v.get("score").and_then(Value::as_f64).ok_or("score: missing or not a number")?;
+impl LiveKeyword {
+    fn from_model(v: &Value, form: KeyForm) -> Result<Self, String> {
+        let counter = |name: &str| v.get(name).and_then(Value::as_u64).map(|n| n as u32);
+        let score = float(v.get("score"), form).ok_or("score: missing or not a number")?;
         let kind = v.get("type").and_then(Value::as_i64).ok_or("type: missing or not an integer")?;
 
         // `coef` and `new_score` come as a pair: one without the other is dropped.
         let lin = (
-            v.get("coef").and_then(Value::as_f64),
-            v.get("new_score").and_then(Value::as_f64),
+            float(v.get("coef"), form),
+            float(v.get("new_score"), form),
         );
         let (coef, new_score) = match lin {
             (Some(coef), Some(new_score)) => (coef, new_score),
@@ -231,19 +330,28 @@ impl KeywordData {
         let special_links = match v.get("special_links").and_then(Value::as_array) {
             Some(links) => links
                 .iter()
-                .map(|l| l.as_str().map(str::to_string).ok_or("special_links: not a string"))
+                .map(|l| l.as_str().map(|l| c_string(l).to_string()).ok_or("special_links: not a string"))
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
 
         Ok(Self {
-            // A linear model keeps its scores in `new_score`.
-            score: if is_lin_model { new_score } else { score },
+            true_positives: counter("true_positives").unwrap_or(0),
+            false_positives: counter("false_positives").unwrap_or(0),
+            score,
             coef,
+            new_score,
             kind: KeywordType::from_model(kind),
             special_links,
         })
     }
+}
+
+/// A model string as the original reads it: its JSON reader stops at the first
+/// zero byte, so keys that differ only after one become the same key, and the
+/// first of them wins.
+fn c_string(text: &str) -> &str {
+    text.split('\0').next().unwrap_or("")
 }
 
 /// Iterates a map stored the way the model stores them: a list of `{key, value}`.
@@ -769,14 +877,18 @@ mod tests {
         assert!(!stats.is_lin_model);
         assert_eq!(s.get_snapshot_stats(HEADERS), stats);
 
-        // every key of the file is found as written: url-decoding changes none
+        // Every key is found as written (url-decoding changes none), except the 29
+        // that hold a zero byte: those are cut there, as the original reads them,
+        // and become one key, the first of them.
         let data = model["waap_scores"]["keyword_data"].as_array().unwrap();
         assert_eq!(data.len(), 3714);
-        assert_eq!(s.pools[BASE].keywords.len(), 3714);
+        assert_eq!(s.pools[BASE].keywords.len(), 3714 - 29 + 1);
+        let first_cut = data.iter().find(|item| item["key"].as_str().unwrap().contains('\0')).unwrap();
         for item in data {
             let key = item["key"].as_str().unwrap();
-            let score = item["value"]["score"].as_f64().unwrap();
-            assert_eq!(s.get_snapshot_keyword_score(key, -1.0, BASE), score, "{key:?}");
+            let expected = if key.contains('\0') { first_cut } else { item };
+            let score = expected["value"]["score"].as_f64().unwrap();
+            assert_eq!(s.get_snapshot_keyword_score(c_string(key), -1.0, BASE), score, "{key:?}");
         }
 
         assert_eq!(s.get_snapshot_keyword_type("union", BASE), KeywordType::Keyword);

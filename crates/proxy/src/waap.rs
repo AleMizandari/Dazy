@@ -225,7 +225,7 @@ impl Waap {
                     trusted_sources: trusted_sources.clone(),
                     ..Default::default()
                 };
-                let state = Learning::new(config).map_err(|e| format!("waap.learning: {e}"))?;
+                let state = Learning::new(&model, config).map_err(|e| format!("waap.learning: {e}"))?;
                 if let Some(saved) = saved.get(site) {
                     state.load(saved).map_err(|e| format!("waap.learning.state_file, site {site}: {e}"))?;
                 }

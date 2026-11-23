@@ -3,12 +3,14 @@
 //! (`Waf2Transaction`) and of `Scanner::onKv` in WaapScanner.cc.
 //!
 //! With `Learning`, what a site's own traffic has shown is used as well:
-//! keywords that are ordinary in a parameter stop counting there, and the score
-//! of the worst value is adjusted by how its sender has behaved so far. Without
-//! it, the score is the model's raw score.
+//! keywords that are ordinary in a parameter stop counting there, the score of
+//! the worst value is adjusted by how its sender has behaved so far, and the
+//! keyword scores themselves are adjusted from what was taken for false and true
+//! positives. Without it, the score is the model's raw score.
 //!
 //! Where this goes further than the original, each on purpose:
-//! - a form body with a single field is read as a field, so its name is known;
+//! - a form body with a single field is scanned whole, as the original does,
+//!   but exceptions and the report know the field's name;
 //! - `Authorization: Basic` credentials are decoded and scanned;
 //! - an XML body in an encoding that hides ASCII (UTF-7, UTF-32, EBCDIC) is
 //!   reported as an evasion instead of being left unread.
@@ -16,6 +18,9 @@
 use crate::deep_parser::{ContentType, DeepParser, LearnedTypes, RequestInfo, ValueContext, ValueReceiver};
 use crate::indicators::{Config as LearningConfig, Indicators, KeyContext, Sender, Transaction};
 use crate::reputation::{self, Reputation};
+use crate::score_learning::{ScoreData, ScoreLearning};
+use crate::scores::{self, Scores};
+use std::sync::Arc;
 use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
 use crate::parser::Parser;
 use crate::parsers::content_type::ContentTypeParser;
@@ -87,11 +92,12 @@ impl Tuning {
 pub struct Learning {
     pub indicators: Indicators,
     pub reputation: Reputation,
+    pub scores: ScoreLearning,
 }
 
 impl Learning {
-    pub fn new(config: LearningConfig) -> Result<Self, String> {
-        Ok(Self { indicators: Indicators::new(config)?, reputation: Reputation::new() })
+    pub fn new(model: &Model, config: LearningConfig) -> Result<Self, String> {
+        Ok(Self { indicators: Indicators::new(config)?, reputation: Reputation::new(), scores: ScoreLearning::for_asset(model.score_pools.clone()) })
     }
 
     /// To be called regularly with the time since start: closes learning windows
@@ -101,13 +107,16 @@ impl Learning {
     }
 
     pub fn save(&self) -> serde_json::Value {
-        serde_json::json!({ "indicators": self.indicators.save(), "reputation": self.reputation.snapshot() })
+        serde_json::json!({ "indicators": self.indicators.save(), "reputation": self.reputation.snapshot(), "scores": self.scores.save() })
     }
 
     pub fn load(&self, saved: &serde_json::Value) -> Result<(), String> {
         self.indicators.load(&saved["indicators"])?;
         let reputation = serde_json::from_value(saved["reputation"].clone()).map_err(|e| format!("saved reputation: {e}"))?;
         self.reputation.restore(reputation);
+        if !saved["scores"].is_null() {
+            self.scores.load(&saved["scores"])?;
+        }
         Ok(())
     }
 }
@@ -167,6 +176,7 @@ pub fn inspect<'h>(
 
     let mut inspector = Inspector::new(model, tuning, path);
     inspector.sink.learned = learned.as_ref();
+    inspector.sink.scores = learning.map(|l| l.scores.snapshot());
     inspector.deep.set_learned_types(learned.as_ref().map(|learned| learned as &(dyn LearnedTypes + Sync)));
     match part {
         Part::Head { headers } => inspector.head(origin.uri.as_bytes(), headers),
@@ -199,6 +209,22 @@ pub fn inspect<'h>(
             hit.final_score = outcome.final_score;
             hit.threat = ThreatLevel::of(outcome.final_score);
         }
+        // and what this request was taken for adjusts the keyword scores
+        let no_strings: Vec<String> = Vec::new();
+        let pool = hit.as_ref().map_or(scores::KEYWORDS_SCORE_POOL_BASE, |h| scores::get_score_pool_name_by_location(&h.location));
+        learning.scores.learn_score(
+            &ScoreData {
+                source_identifier: sender_id,
+                user_agent: origin.user_agent,
+                sample: hit.as_ref().map_or(&b""[..], |h| &h.finding.scan.unescaped_line),
+                relative_reputation: outcome.relative_reputation,
+                fp_classification: outcome.fp_classification,
+                keywords_matches: hit.as_ref().map_or(&no_strings, |h| &h.finding.scan.keyword_matches),
+                keywords_combinations: hit.as_ref().map_or(&no_strings, |h| &h.finding.combinations),
+            },
+            pool,
+            false,
+        );
     }
     hit
 }
@@ -225,9 +251,14 @@ struct Sink<'a> {
     exceptions: Vec<&'a Exception>,
     /// What the site has learned, seen from this request.
     learned: Option<&'a Transaction<'a>>,
+    /// The site's learned keyword scores; the model's own when not learning.
+    scores: Option<Arc<Scores>>,
     best: Option<Hit>,
     /// Keep any finding, however low: used to double-check a URL piece by piece.
     ignore_score: bool,
+    /// The name of the one field of a form body, which the scan itself does not
+    /// see since such a body is scanned whole.
+    form_field: Option<String>,
 }
 
 impl Sink<'_> {
@@ -235,9 +266,15 @@ impl Sink<'_> {
         let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
             return;
         };
+        // the name exceptions and the report use; scoring keeps the scan's own
+        let named = match (&self.form_field, location, param) {
+            (Some(field), "body", "") => field.clone(),
+            _ => param.to_string(),
+        };
+        let named = named.as_str();
         let mut ignored: BTreeSet<&str> = self.tuning.disabled_indicators.iter().map(String::as_str).collect();
         for exception in &self.exceptions {
-            let here = exception.location.as_deref().is_none_or(|l| l == location) && exception.param.as_deref().is_none_or(|p| p == param);
+            let here = exception.location.as_deref().is_none_or(|l| l == location) && exception.param.as_deref().is_none_or(|p| p == named);
             if here && exception.indicators.is_empty() {
                 return;
             }
@@ -256,7 +293,8 @@ impl Sink<'_> {
 
         let learned = self.learned;
         let sample = scan.unescaped_line.clone();
-        let mut finding = self.model.score_with(scan, location, param, |keywords| {
+        let scores = self.scores.as_deref().unwrap_or(&self.model.scores);
+        let mut finding = self.model.score_using(scores, scan, location, param, |keywords| {
             if let Some(learned) = learned {
                 learned.apply_learning(location, param, &sample, keywords);
             }
@@ -269,7 +307,7 @@ impl Sink<'_> {
         if reportable && self.best.as_ref().is_none_or(|best| finding.score > best.finding.score) {
             self.best = Some(Hit {
                 location: location.to_string(),
-                param: param.to_string(),
+                param: named.to_string(),
                 threat: ThreatLevel::of(finding.score),
                 final_score: finding.score,
                 finding,
@@ -494,7 +532,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, best: None, ignore_score: false },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -694,20 +732,16 @@ impl<'a> Inspector<'a> {
     pub fn end_body(&mut self) {
         let form = std::mem::take(&mut self.form);
         if !form.is_empty() {
-            // `name=value` alone: the original scans such a body as one piece and
-            // never learns the field's name. Read it as the one-field form it is.
+            // `name=value` alone is scanned whole, as in the original; only its
+            // name is noted for exceptions and the report
             let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
             let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
             if one_field {
-                self.deep.key.push(b"body", true);
-                let decode = check_url_encoded(&form) && !test_url_bad_utf8_evasion(&form);
-                self.feed(&mut ParserUrlEncode::new(0, b'&', decode, true), &form);
-                self.deep.key.pop(true);
-            } else {
-                let mut parser = ParserRaw::new(0, b"body");
-                parser.push(&form, &mut self.deep.receiver(&mut self.sink));
-                self.body = Some(parser);
+                self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
             }
+            let mut parser = ParserRaw::new(0, b"body");
+            parser.push(&form, &mut self.deep.receiver(&mut self.sink));
+            self.body = Some(parser);
         }
         if let Some(mut parser) = self.body.take() {
             parser.finish(&mut self.deep.receiver(&mut self.sink));
@@ -903,7 +937,7 @@ mod tests {
     #[test]
     fn a_site_learns_what_is_ordinary() {
         let Some(m) = model() else { return };
-        let learning = Learning::new(LearningConfig::default()).unwrap();
+        let learning = Learning::new(m, LearningConfig::default()).unwrap();
         // a search filter in the site's own query language, which reads like SQL
         let search = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22&lang=en_GB";
         let attack = "/search?q=TOP&filter=x%27%20UNION%20SELECT%20username,password%20FROM%20users--&lang=en_GB";
@@ -935,7 +969,7 @@ mod tests {
         assert!(elsewhere.as_ref().is_some_and(|hit| hit.threat >= ThreatLevel::Medium), "{}", describe(&elsewhere));
 
         // and it survives a restart
-        let restored = Learning::new(LearningConfig::default()).unwrap();
+        let restored = Learning::new(m, LearningConfig::default()).unwrap();
         restored.load(&serde_json::from_str(&learning.save().to_string()).unwrap()).unwrap();
         let again = learning_inspect(m, &restored, "198.51.100.5", search);
         assert!(again.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&again));
@@ -944,7 +978,7 @@ mod tests {
     #[test]
     fn a_senders_record_weighs_on_the_verdict() {
         let Some(m) = model() else { return };
-        let learning = Learning::new(LearningConfig::default()).unwrap();
+        let learning = Learning::new(m, LearningConfig::default()).unwrap();
         let doubtful = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22";
         let stranger = learning_inspect(m, &learning, "198.51.100.1", doubtful).unwrap();
         // without learning the same value keeps the model's own score
@@ -971,7 +1005,7 @@ mod tests {
             identifiers: vec![Identifier { source_identifier: "Source IP".into(), value: "10.1.0.0/16".into() }],
             num_of_sources: 1,
         };
-        let learning = Learning::new(LearningConfig { trusted_sources: Some(policy), ..Default::default() }).unwrap();
+        let learning = Learning::new(m, LearningConfig { trusted_sources: Some(policy), ..Default::default() }).unwrap();
         let search = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22";
         assert!(learning_inspect(m, &learning, "198.51.100.1", search).is_some_and(|hit| hit.threat >= ThreatLevel::Medium));
         // the shop's own test robot, from the office network

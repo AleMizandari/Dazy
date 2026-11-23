@@ -73,6 +73,8 @@ pub struct Model {
     /// Which keywords are a normal part of which kind of content
     /// (`waap_kw_type_map`), for the learned type filter.
     pub keyword_types: KeywordTypes,
+    /// The score tables as a starting point for what each site learns.
+    pub score_pools: std::sync::Arc<crate::score_learning::ScorePools>,
 }
 
 impl Model {
@@ -89,6 +91,7 @@ impl Model {
             signatures: Signatures::new(&model["waap_signatures"])?,
             scores: Scores::from_model(model)?,
             keyword_types: KeywordTypes::from_model(model)?,
+            score_pools: std::sync::Arc::new(crate::score_learning::ScorePools::from_model(model)?),
         })
     }
 
@@ -108,7 +111,13 @@ impl Model {
 
     /// Scores what a scan found, after `learned` has had the chance to take out
     /// the keywords that are known to be ordinary in this place.
-    pub fn score_with(&self, mut scan: ScanResult, location: &str, param: &str, learned: impl FnOnce(&mut BTreeSet<String>)) -> Finding {
+    pub fn score_with(&self, scan: ScanResult, location: &str, param: &str, learned: impl FnOnce(&mut BTreeSet<String>)) -> Finding {
+        self.score_using(&self.scores, scan, location, param, learned)
+    }
+
+    /// [`Model::score_with`], reading keyword scores from `scores` (a site's
+    /// learned snapshot) instead of the model's own table.
+    pub fn score_using(&self, scores: &Scores, mut scan: ScanResult, location: &str, param: &str, learned: impl FnOnce(&mut BTreeSet<String>)) -> Finding {
         // A pattern's name counts as a keyword only when none of the texts it
         // matched is one already: otherwise the same thing would be counted twice.
         let mut set: BTreeSet<String> = scan.keyword_matches.iter().cloned().collect();
@@ -145,10 +154,10 @@ impl Model {
         let pool = scores::get_score_pool_name_by_location(location);
         let (mut score_array, mut coef_array, mut combinations) = (Vec::new(), Vec::new(), Vec::new());
         if !keywords.is_empty() {
-            scores::calc_individual_keywords(&self.scores, pool, &keywords, &mut score_array, &mut coef_array);
-            scores::calc_combinations(&self.scores, pool, &keywords, &mut score_array, &mut coef_array, &mut combinations);
+            scores::calc_individual_keywords(scores, pool, &keywords, &mut score_array, &mut coef_array);
+            scores::calc_combinations(scores, pool, &keywords, &mut score_array, &mut coef_array, &mut combinations);
         }
-        let stats = self.scores.get_snapshot_stats(pool);
+        let stats = scores.get_snapshot_stats(pool);
         let score = if stats.is_lin_model {
             scores::calc_logistic_regression_score(&coef_array, stats.lin_model_intercept, stats.lin_model_nnz_coef)
         } else {

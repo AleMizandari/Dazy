@@ -16,6 +16,7 @@ pub mod preconditions;
 pub mod regex;
 pub mod reputation;
 pub mod scan;
+pub mod score_learning;
 pub mod scores;
 pub mod signatures;
 pub mod source_id;
