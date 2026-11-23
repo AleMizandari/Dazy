@@ -13,6 +13,7 @@ pub mod parser;
 pub mod parsers;
 pub mod preconditions;
 pub mod regex;
+pub mod reputation;
 pub mod scan;
 pub mod scores;
 pub mod signatures;
