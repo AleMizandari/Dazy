@@ -1052,11 +1052,21 @@ impl<'a> DeepParser<'a> {
 
         let is_cookie_parameter = self.key.depth() == 2 && at.cookie;
         // `a=1&b=2`: spaces are allowed only in the value of a cookie
+        // Not in the original: a body sent as a form and too long to arrive as
+        // one piece is decided on its first piece alone, which a long field
+        // (padding) can fill without a single `&`. Its content type says what
+        // it is.
+        let long_form = self.depth == 1
+            && at.body
+            && self.request.content_type == ContentType::UrlEncoded
+            && flags & F_LAST == 0
+            && value_stats.has_char_equal;
         let pairs_detected = |deep_parser: &Self| {
-            (!value_stats.has_space || is_cookie_parameter)
-                && value_stats.has_char_ampersand
-                && value_stats.has_two_chars_equal
-                && !deep_parser.is_binary_data()
+            long_form
+                || (!value_stats.has_space || is_cookie_parameter)
+                    && value_stats.has_char_ampersand
+                    && value_stats.has_two_chars_equal
+                    && !deep_parser.is_binary_data()
         };
 
         if offset.is_none() {
@@ -1247,6 +1257,20 @@ mod tests {
         assert!(deep_parser.key.empty());
         assert_eq!((deep_parser.depth(), deep_parser.slots.len()), (0, 0));
         out.seen
+    }
+
+    #[test]
+    fn a_long_form_is_read_as_a_form() {
+        let Some(signatures) = signatures() else { return };
+        // however long the first field, the fields after it are read
+        for n in [60_000usize, 70_000, 1 << 20] {
+            let body = [b"pad=".to_vec(), vec![b'a'; n], b"&q=1+union+select".to_vec()].concat();
+            let seen = body_of(&signatures, ContentType::UrlEncoded, &body);
+            assert!(seen.iter().any(|s| s.param == "q" && s.value == "1 union select"), "{n}");
+        }
+        // a body that is not sent as a form is decided as before
+        let body = [b"pad=".to_vec(), vec![b'a'; 70_000], b"&q=x".to_vec()].concat();
+        assert!(!body_of(&signatures, ContentType::Unknown, &body).iter().any(|s| s.param == "q"));
     }
 
     #[test]

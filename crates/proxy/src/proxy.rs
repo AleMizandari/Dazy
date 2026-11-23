@@ -3,7 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
-use crate::waap::{BeyondLimit, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
+use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -49,7 +49,7 @@ pub struct WafProxy {
     pub sensor: Option<Arc<Sensor>>,
     /// The first line: floods are turned away here, before anything costly runs.
     pub shield: Option<Arc<Shield>>,
-    pub waap: Option<Arc<Waap>>,
+    pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
 }
 
@@ -84,9 +84,9 @@ pub struct Ctx {
     /// The request body, held back until it has been inspected. `None` once it
     /// was let through, or when bodies are not inspected.
     waf_body: Option<Vec<u8>>,
-    /// Past the size limit: the end of what was last forwarded, to be scanned
-    /// again together with the next piece.
-    waf_tail: Option<Vec<u8>>,
+    /// Past the size limit: the inspection that reads the rest of the body as
+    /// it arrives.
+    waf_stream: Option<BodyStream>,
     is_api: bool,
     /// Why the shield stopped or challenged the request, for the log.
     shield: Option<&'static str>,
@@ -319,7 +319,7 @@ impl WafProxy {
             Some(Outcome::Allow) => {
                 ctx.action = Some("allowed");
                 ctx.waf_prevent = false;
-                ctx.waf_tail = None;
+                ctx.waf_stream = None;
                 return Ok(());
             }
             _ => {}
@@ -331,10 +331,17 @@ impl WafProxy {
         Ok(())
     }
 
+    /// Judges what a body stream found, when it is worse than anything known:
+    /// a stream reports its worst so far after every piece.
+    fn judge_stream(&self, session: &Session, ctx: &mut Ctx, waap: &Waap, found: Option<WaapVerdict>) -> Result<()> {
+        let new = found.filter(|found| ctx.waf.as_ref().is_none_or(|known| found.score > known.score));
+        self.judge_body(session, ctx, waap, new)
+    }
+
     /// The body's time for inspection ran out before it was read through:
     /// refuse it, or let the rest through unread, as configured.
     fn out_of_time(&self, ctx: &mut Ctx, waap: &Waap) -> Result<()> {
-        ctx.waf_tail = None;
+        ctx.waf_stream = None;
         if ctx.waf_prevent && waap.time.when_exceeded == Exceeded::Refuse {
             ctx.action = Some("waf-over-time");
             return Error::e_explain(ErrorType::HTTPStatus(413), "request body takes too long to inspect");
@@ -477,7 +484,7 @@ impl WafProxy {
                 // an allow rule also lets the content through unjudged
                 ctx.waf_prevent = false;
                 ctx.waf_body = None;
-                ctx.waf_tail = None;
+                ctx.waf_stream = None;
                 ctx.waf_selection = Some(Selection::Skip("allowed"));
                 Ok(false)
             }
@@ -921,6 +928,23 @@ impl ProxyHttp for WafProxy {
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
+            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
+                // Too large to hold back whole: read as a stream from here on,
+                // each piece forwarded once it has been read
+                let mut stream = waap.body_stream(req.uri.path(), content_type);
+                let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
+                    let complete = stream.push(&held, deadline);
+                    (stream.worst(), complete)
+                });
+                self.judge_stream(session, ctx, waap, found)?;
+                if !complete {
+                    self.out_of_time(ctx, waap)?;
+                } else {
+                    ctx.waf_stream = Some(stream);
+                }
+                *body = Some(Bytes::from(held));
+                return Ok(());
+            }
             let (found, complete) = timed_inspection(ctx, waap, held.len(), |ctx, deadline| {
                 let cookies = cookies(req);
                 let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
@@ -932,33 +956,28 @@ impl ProxyHttp for WafProxy {
                 *body = Some(Bytes::from(held));
                 return Ok(());
             }
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
-                ctx.waf_tail = Some(held[held.len().saturating_sub(TAIL_OVERLAP)..].to_vec());
-            }
             *body = Some(Bytes::from(held));
-        } else if let Some(mut window) = ctx.waf_tail.take() {
-            // Past the limit nothing is held back any more: each piece is scanned
-            // as it comes, together with the end of the one before it.
-            if let Some(chunk) = body.as_ref().filter(|chunk| !chunk.is_empty()) {
-                window.extend_from_slice(chunk);
-                let req = session.req_header();
-                let (found, complete) = timed_inspection(ctx, waap, chunk.len(), |ctx, deadline| {
-                    let cookies = cookies(req);
-                    let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
-                    waap.inspect_body(&origin, None, &window)
-                });
-                self.judge_body(session, ctx, waap, found)?;
-                if !complete {
-                    return self.out_of_time(ctx, waap);
+        } else if let Some(mut stream) = ctx.waf_stream.take() {
+            let chunk = body.as_ref().filter(|chunk| !chunk.is_empty());
+            let len = chunk.map_or(0, |chunk| chunk.len());
+            let (found, complete) = timed_inspection(ctx, waap, len, |_, deadline| {
+                let mut complete = chunk.is_none_or(|chunk| stream.push(chunk, deadline));
+                if end_of_stream && complete {
+                    complete = stream.finish(deadline);
                 }
-                window.drain(..window.len().saturating_sub(TAIL_OVERLAP));
+                (stream.worst(), complete)
+            });
+            self.judge_stream(session, ctx, waap, found)?;
+            if !complete {
+                return self.out_of_time(ctx, waap);
             }
             if !end_of_stream {
-                ctx.waf_tail = Some(window);
+                ctx.waf_stream = Some(stream);
             }
         }
         Ok(())
     }
+
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let site = ctx.site.as_ref().expect("site is set by request_filter");

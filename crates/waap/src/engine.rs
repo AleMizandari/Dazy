@@ -36,6 +36,10 @@ use crate::value_stats::check_url_encoded;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
+/// A form body is held up to this size before it is read, to tell whether it
+/// is a single field (which is scanned whole, as in the original).
+const FORM_HOLD: usize = 64 * 1024;
+
 /// With a deadline, a body is read in pieces of this size, the deadline
 /// checked between them: the most that runs over it.
 const TIMED_PIECE: usize = 16 * 1024;
@@ -970,9 +974,13 @@ impl<'a> Inspector<'a> {
         if self.body_len == 0 && matches!(self.content_type, ContentType::Xml | ContentType::Html | ContentType::Unknown) && hides_as_xml(data) {
             self.sink.report_certain("body", "", "xml_encoding", "Evasion Techniques", 9.0);
         }
-        if self.content_type == ContentType::UrlEncoded {
+        if self.content_type == ContentType::UrlEncoded && self.body.is_none() {
             self.form.extend_from_slice(data);
             self.body_len += data.len();
+            // a form this long is no single field: read it as it comes
+            if self.form.len() > FORM_HOLD {
+                self.start_form();
+            }
             return;
         }
         let mut parser = self.body.take().unwrap_or_else(|| ParserRaw::new(0, b"body"));
@@ -981,25 +989,31 @@ impl<'a> Inspector<'a> {
         self.body_len += data.len();
     }
 
+    /// What was held of a form goes to the parser; pieces after it follow it
+    /// there directly.
+    fn start_form(&mut self) {
+        let form = std::mem::take(&mut self.form);
+        // `name=value` alone is scanned whole, as in the original; only its
+        // name is noted for exceptions and the report
+        let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
+        let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
+        if one_field {
+            self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
+        }
+        let mut parser = ParserRaw::new(0, b"body");
+        for piece in form.chunks(if self.deadline.is_some() { TIMED_PIECE } else { form.len().max(1) }) {
+            if self.past_deadline() {
+                break;
+            }
+            parser.push(piece, &mut self.deep.receiver(&mut self.sink));
+        }
+        self.body = Some(parser);
+    }
+
     /// The body is complete.
     pub fn end_body(&mut self) {
-        let form = std::mem::take(&mut self.form);
-        if !form.is_empty() {
-            // `name=value` alone is scanned whole, as in the original; only its
-            // name is noted for exceptions and the report
-            let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
-            let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
-            if one_field {
-                self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
-            }
-            let mut parser = ParserRaw::new(0, b"body");
-            for piece in form.chunks(if self.deadline.is_some() { TIMED_PIECE } else { form.len() }) {
-                if self.past_deadline() {
-                    break;
-                }
-                parser.push(piece, &mut self.deep.receiver(&mut self.sink));
-            }
-            self.body = Some(parser);
+        if !self.form.is_empty() {
+            self.start_form();
         }
         if let Some(mut parser) = self.body.take() {
             parser.finish(&mut self.deep.receiver(&mut self.sink));

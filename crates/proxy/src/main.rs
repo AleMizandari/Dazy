@@ -168,7 +168,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
     let site_names: Vec<String> = cfg.sites.iter().map(site_name).collect();
-    let waap = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(Arc::new);
+    // Lives as long as the process: requests keep inspections that borrow it
+    let waap: Option<&'static waap::Waap> = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(|w| &*Box::leak(Box::new(w)));
     let shield = cfg
         .shield
         .clone()
@@ -272,7 +273,7 @@ fn run(cli: Cli) -> Result<(), String> {
         server.add_service(background_service("shield", services::ShieldTicker(shield.clone())));
     }
     if let Some(waap) = waap.as_ref().filter(|w| w.learns()) {
-        server.add_service(background_service("waap-learning", services::WaapLearning(waap.clone())));
+        server.add_service(background_service("waap-learning", services::WaapLearning(waap)));
     }
 
     let ip_intel = ip_intel.map(|(intel, worker)| {

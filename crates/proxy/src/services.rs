@@ -55,7 +55,7 @@ impl BackgroundService for RulesReloader {
 
 /// Keeps content inspection's learning going: closes its time windows and
 /// writes what was learned to disk.
-pub struct WaapLearning(pub Arc<crate::waap::Waap>);
+pub struct WaapLearning(pub &'static crate::waap::Waap);
 
 #[async_trait]
 impl BackgroundService for WaapLearning {

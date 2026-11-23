@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use waf_waap::engine::{self, Exception, Hit, Learning, Origin, Part, Tuning};
+use waf_waap::engine::{self, Exception, Hit, Inspector, Learning, Origin, Part, Tuning};
 use waf_waap::model::{Model, ThreatLevel};
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
@@ -36,8 +36,9 @@ pub enum Sensitivity {
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BeyondLimit {
-    /// It is scanned as plain text, piece by piece as it arrives. Costs time on
-    /// large uploads, and does not see into nested formats.
+    /// It is read as it arrives, by the same parsers that read the start of
+    /// the body, so a field behind any amount of padding is read as it would
+    /// be without. It is forwarded piece by piece, each once it has been read.
     #[default]
     Scan,
     /// It passes unread.
@@ -45,10 +46,6 @@ pub enum BeyondLimit {
     /// Bodies that large are refused with 413.
     Block,
 }
-
-/// How much of the previous piece is looked at again together with the next, so
-/// an attack cut in two by a piece boundary is still seen whole.
-pub const TAIL_OVERLAP: usize = 2048;
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -440,11 +437,57 @@ impl Waap {
         std::time::Duration::from_millis(self.time.per_request_ms.saturating_add(u64::try_from(per_megabyte).unwrap_or(u64::MAX)))
     }
 
+    /// An inspection of a body that is read as it arrives, for bodies larger
+    /// than can be held back whole. It reads without what the site has
+    /// learned: that needs the request's own strings, which do not outlive the
+    /// call that inspects.
+    pub fn body_stream(&'static self, path: &str, content_type: Option<&[u8]>) -> BodyStream {
+        let mut inspector = Inspector::new(&self.model, &self.tuning, path);
+        if let Some(content_type) = content_type {
+            inspector.content_type(content_type);
+        }
+        BodyStream { inspector: std::sync::Mutex::new(inspector) }
+    }
+
     /// What the body holds, and whether it was read through before
     /// `origin.deadline`.
     pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> (Option<Verdict>, bool) {
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data: body };
         let inspected = engine::inspect_part(&self.model, &self.tuning, self.learning.get(origin.site), origin, part);
         (inspected.hit.map(Verdict::from), inspected.complete)
+    }
+}
+
+/// See `Waap::body_stream`.
+pub struct BodyStream {
+    /// Only ever reached through `&mut self`, so never locked: the mutex is
+    /// there because a request's state has to be `Sync`, and parsers are not.
+    inspector: std::sync::Mutex<Inspector<'static>>,
+}
+
+impl BodyStream {
+    fn inspector(&mut self) -> &mut Inspector<'static> {
+        self.inspector.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads the next piece of the body; false if `deadline` came first.
+    pub fn push(&mut self, data: &[u8], deadline: std::time::Instant) -> bool {
+        let inspector = self.inspector();
+        inspector.deadline = Some(deadline);
+        inspector.body(data);
+        !inspector.out_of_time
+    }
+
+    /// The body has ended: the parsers finish what they were reading.
+    pub fn finish(&mut self, deadline: std::time::Instant) -> bool {
+        let inspector = self.inspector();
+        inspector.deadline = Some(deadline);
+        inspector.end_body();
+        !inspector.out_of_time
+    }
+
+    /// The worst value read so far.
+    pub fn worst(&mut self) -> Option<Verdict> {
+        self.inspector().worst().cloned().map(Verdict::from)
     }
 }
