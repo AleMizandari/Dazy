@@ -5,9 +5,16 @@ use serde_json::{json, Value};
 const SCRIPT: &str = "(function(){var c='%%WAF_SENSOR_CONFIG%%';})()";
 const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 
+/// The key baked into the one build of the script these tests use.
+const VARIANT_KEY: [u8; 32] = [3; 32];
+
+fn scripts() -> Vec<(String, [u8; 32])> {
+    vec![(SCRIPT.to_string(), VARIANT_KEY)]
+}
+
 fn sensor() -> Sensor {
     let cfg = SensorConfig { grace_secs: 0, ..Default::default() };
-    Sensor::with(&cfg, SCRIPT, [7; 32]).unwrap()
+    Sensor::with(&cfg, &scripts(), [7; 32]).unwrap()
 }
 
 fn view() -> ServerView<'static> {
@@ -45,17 +52,24 @@ fn config_of(script: &str) -> Value {
     serde_json::from_slice(&B64.decode(encoded).unwrap()).unwrap()
 }
 
-/// What the script does: seal a report under a key.
-fn seal(key: &str, sid: &str, seq: u32, report: &Value) -> String {
-    let key = B64.decode(key).unwrap();
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+fn seal_layer(key: &[u8], aad: &str, plain: &[u8]) -> Vec<u8> {
     let nonce = random::<12>();
-    let aad = format!("{sid}.{seq}");
-    let plain = report.to_string();
-    let payload = Payload { msg: plain.as_bytes(), aad: aad.as_bytes() };
+    let payload = Payload { msg: plain, aad: aad.as_bytes() };
     let mut sealed = nonce.to_vec();
-    sealed.extend(cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap());
-    format!("1.{sid}.{seq}.{}", B64.encode(sealed))
+    sealed.extend(ChaCha20Poly1305::new(Key::from_slice(key)).encrypt(Nonce::from_slice(&nonce), payload).unwrap());
+    sealed
+}
+
+fn seal_with(variant_key: &[u8], key: &str, sid: &str, seq: u32, report: &Value) -> String {
+    let aad = format!("{sid}.{seq}");
+    let inner = seal_layer(variant_key, &aad, report.to_string().as_bytes());
+    let outer = seal_layer(&B64.decode(key).unwrap(), &aad, &inner);
+    format!("1.{sid}.{seq}.{}", B64.encode(outer))
+}
+
+/// What the script does: seal a report under its own key, then the session's.
+fn seal(key: &str, sid: &str, seq: u32, report: &Value) -> String {
+    seal_with(&VARIANT_KEY, key, sid, seq, report)
 }
 
 #[test]
@@ -77,7 +91,7 @@ fn cookies_are_signed() {
     assert_eq!(s.visitor(&format!("{sid}.AAAAAAAAAAAAAAAA")), None);
     assert_eq!(s.visitor("made-up-id"), None);
     // another deployment's cookie means nothing here
-    let other = Sensor::with(&SensorConfig::default(), SCRIPT, [8; 32]).unwrap();
+    let other = Sensor::with(&SensorConfig::default(), &scripts(), [8; 32]).unwrap();
     assert_eq!(other.visitor(&cookie), None);
 }
 
@@ -106,6 +120,8 @@ fn report_round_trip_with_key_rotation() {
     let beat = json!({ "kind": "beat", "seq": 2, "nonce": nonce, "behaviour": {} });
     assert_eq!(s.receive(&seal(key1, &sid, 2, &beat), &view()), Err(Rejected::Unopenable));
     assert!(s.receive(&seal(key2, &sid, 2, &beat), &view()).is_ok());
+    // sealed with the session key, but by code from some other build of the script
+    assert_eq!(s.receive(&seal_with(&[9; 32], key2, &sid, 3, &beat), &view()), Err(Rejected::Unopenable));
     // a sequence number that does not match the envelope
     assert_eq!(s.receive(&seal(key2, &sid, 3, &beat), &view()), Err(Rejected::Unopenable));
 
@@ -170,7 +186,7 @@ fn silence_is_noticed() {
     assert_eq!(s.assess(&scraper).unwrap().outcome, Outcome::Missing);
 
     // within the grace period nothing is concluded
-    let patient = Sensor::with(&SensorConfig::default(), SCRIPT, [7; 32]).unwrap();
+    let patient = Sensor::with(&SensorConfig::default(), &scripts(), [7; 32]).unwrap();
     let (sid, _) = patient.new_visitor();
     (0..3).for_each(|_| drop(patient.script_for(&sid, &view())));
     assert_eq!(patient.assess(&sid), None);
@@ -250,13 +266,14 @@ fn script_must_agree_with_itself() {
 
 #[test]
 fn automation_is_caught() {
-    let cases: [(&[&str], Value, &str); 9] = [
+    let cases: [(&[&str], Value, &str); 10] = [
         (&["webdriver"], json!(true), "webdriver"),
         (&["iframe", "webdriver"], json!(true), "webdriver"),
         (&["selenium"], json!(true), "selenium"),
         (&["playwright"], json!(true), "playwright"),
         (&["tamper", "native"], json!("11011111111111111111"), "patched-apis"),
         (&["tamper", "ownToString"], json!("00000000100000000000"), "patched-apis"),
+        (&["tamper", "pipeline"], json!("011111"), "report-path-hooked"),
         (&["tamper", "notificationPermission"], json!("denied/prompt"), "headless-permissions"),
         (&["callers"], json!({ "calls": 5, "anonymous": 2, "frameworks": ["puppeteer"] }), "automation-callers"),
         (&["languages", "languages"], json!([]), "no-languages"),
@@ -270,6 +287,11 @@ fn automation_is_caught() {
         *target = value;
         assert!(names(&r, &view()).contains(&expected), "{expected}");
     }
+
+    // an error tracker wrapping fetch and console is not a stealth tool
+    let mut r = chrome_report();
+    r["signals"]["tamper"]["native"] = json!("11111111111111100111");
+    assert!(!names(&r, &view()).contains(&"patched-apis"));
 
     // the fixture as captured: headless, driven by script
     let headless: Value = serde_json::from_str(include_str!("fixtures/chrome-mac.json")).unwrap();

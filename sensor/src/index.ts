@@ -18,10 +18,17 @@ const MAX_INTERVAL_MS = 300_000;
 // Must be read while the script is executing; it is null afterwards.
 const ownTag = document.currentScript as HTMLScriptElement | null;
 
-/// The proxy can write the config straight into the script by replacing this
-/// marker, or leave the script cacheable and put it in the tag's `data-config`.
-/// Either way it is base64url-encoded JSON.
-const INLINE_CONFIG = '%%WAF_SENSOR_CONFIG%%';
+/// Passed in by the wrapper the build puts around this script. The proxy writes the
+/// page's config there; left as it is, the config is read from the tag's
+/// `data-config` instead. Either way it is base64url-encoded JSON.
+declare const __WAF_C__: string;
+const INLINE_CONFIG = __WAF_C__;
+
+/// Baked into this build of the script and different in every build. Reports are
+/// sealed under it before they are sealed under the session key, so a report can
+/// only be produced by code taken from the exact build the server handed out.
+declare const __VARIANT_KEY__: string;
+const VARIANT_KEY = fromBase64Url(__VARIANT_KEY__);
 
 function parseConfig(encoded: string | undefined): Config | null {
     try {
@@ -78,12 +85,10 @@ function main(): void {
             ...extra,
         };
         const encoder = new TextEncoder();
-        const sealed = seal(
-            key,
-            crypto.getRandomValues(new Uint8Array(12)),
-            encoder.encode(`${cfg.sid}.${seq}`),
-            encoder.encode(JSON.stringify(payload)),
-        );
+        const aad = encoder.encode(`${cfg.sid}.${seq}`);
+        const nonce12 = () => crypto.getRandomValues(new Uint8Array(12));
+        const inner = seal(VARIANT_KEY, nonce12(), aad, encoder.encode(JSON.stringify(payload)));
+        const sealed = seal(key, nonce12(), aad, inner);
         return `${WIRE_VERSION}.${cfg.sid}.${seq}.${toBase64Url(sealed)}`;
     };
 

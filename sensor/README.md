@@ -7,11 +7,29 @@ against what the proxy saw at the TLS and HTTP layers.
 
 ```sh
 npm install
-npm run build     # dist/sensor.js
+npm run build     # dist/sensor-<id>.js (8 obfuscated builds) and dist/manifest.json
 npm test          # crypto against Node's implementation and the RFC vector
 npm run e2e       # headless Chrome through a stand-in server
 npm run demo      # http://localhost:8787, reports printed in the terminal
 ```
+
+## Builds
+
+`npm run build` produces several builds of the same script. Each is obfuscated
+with a different seed and carries its own key. Nothing readable is left in them:
+strings, property names and regular expressions are encoded, and the build fails
+if a telltale word such as `webdriver` survives.
+
+The server hands out a random build per page load and only accepts a report that
+was sealed with that build's key, inside the session key. `dist/manifest.json`
+maps builds to keys: it is a secret, kept on the server and never served.
+
+Rebuild and restart on a schedule. Anything an attacker worked out about the old
+builds stops being useful the moment they are replaced. `--plain` makes one
+readable build for debugging; `--variants=N` changes how many are made.
+
+Obfuscation buys time, not certainty. What actually stops a forged report is the
+server checking it against what it saw itself.
 
 ## What the server must provide
 
@@ -41,8 +59,9 @@ Two ways to deliver it:
 1.<sid>.<seq>.<base64url(nonce12 | ciphertext | tag16)>
 ```
 
-ChaCha20-Poly1305 (RFC 8439) under the session key, with `<sid>.<seq>` as
-associated data. `seq` starts at 1 and only goes up; reject anything else.
+Two layers of ChaCha20-Poly1305 (RFC 8439), both with `<sid>.<seq>` as
+associated data: the session key outside, the build's own key inside. `seq`
+starts at 1 and only goes up; reject anything else.
 
 The opened JSON:
 

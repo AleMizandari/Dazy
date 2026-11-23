@@ -275,8 +275,15 @@ fn automation(f: &mut Findings, s: &Value) {
     f.add(flag(s, &["playwright"]) == Some(true), "playwright", Automation, Strong);
     f.add(flag(s, &["webdriverWritable"]) == Some(true), "webdriver-writable", Automation, Medium);
 
-    // Browser functions swapped for look-alikes: how stealth tools hide the above
-    f.add(text(s, &["tamper", "native"]).is_some_and(|m| m.contains('0')), "patched-apis", Automation, Strong);
+    // Browser functions swapped for look-alikes: how stealth tools hide the above.
+    // `fetch` and `console` are left out: error trackers and analytics wrap those
+    // on perfectly ordinary sites.
+    const OFTEN_WRAPPED: [usize; 2] = [15, 16];
+    let patched = text(s, &["tamper", "native"])
+        .is_some_and(|m| m.bytes().enumerate().any(|(i, b)| b == b'0' && !OFTEN_WRAPPED.contains(&i)));
+    f.add(patched, "patched-apis", Automation, Strong);
+    // The functions our own report passes through: a hook there reads or rewrites it
+    f.add(text(s, &["tamper", "pipeline"]).is_some_and(|m| m.contains('0')), "report-path-hooked", Automation, Medium);
     f.add(text(s, &["tamper", "ownToString"]).is_some_and(|m| m.contains('1')), "patched-apis", Automation, Strong);
     f.add(num(s, &["tamper", "navigatorOwnProps"]).is_some_and(|n| n > 0.0), "patched-navigator", Automation, Medium);
     f.add(text(s, &["tamper", "notificationPermission"]) == Some("denied/prompt"), "headless-permissions", Automation, Medium);

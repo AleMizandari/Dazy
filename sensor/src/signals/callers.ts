@@ -10,16 +10,17 @@ const MAX_CALLS = 60;
 const METHODS = ['querySelector', 'querySelectorAll', 'getElementById'] as const;
 
 // Order is part of the wire format: append only.
+// Written as strings, not regex literals: the build can hide a string, not a literal.
 const PATTERNS: [string, RegExp][] = [
-    ['puppeteer', /pptr:|__puppeteer_evaluation_script__|puppeteer/i],
-    ['playwright', /playwright|UtilityScript|__pw|injectedScript/i],
-    ['selenium', /selenium|webdriver|\$cdc_|callFunction@|executeScript/i],
-    ['phantom', /phantomjs|nightmare|slimer/i],
+    ['puppeteer', new RegExp('pptr:|__puppeteer_evaluation_script__|puppeteer', 'i')],
+    ['playwright', new RegExp('playwright|UtilityScript|__pw|injectedScript', 'i')],
+    ['selenium', new RegExp('selenium|webdriver|\\$cdc_|callFunction@|executeScript', 'i')],
+    ['phantom', new RegExp('phantomjs|nightmare|slimer', 'i')],
 ];
 
 /// A frame like `at <anonymous>:1:23` with no file or URL: code that was typed into
 /// the DevTools console or pushed in by a tool driving the browser.
-const ANONYMOUS_FRAME = /^\s*at (?:[\w.$<>]+ \()?<anonymous>:\d+:\d+\)?$/m;
+const ANONYMOUS_FRAME = new RegExp('^\\s*at (?:[\\w.$<>]+ \\()?<anonymous>:\\d+:\\d+\\)?$', 'm');
 
 export interface Callers {
     /// Calls inspected.

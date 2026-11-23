@@ -44,9 +44,12 @@ rules:
 # from inside the browser; the proxy checks them against what it saw itself and
 # folds the result into the bot score. Remove this section to turn it off.
 # Build the script first: cd sensor && npm install && npm run build
+# That writes several obfuscated builds and a manifest with their keys into
+# sensor/dist. Rebuild and restart regularly: each rebuild makes any reverse-
+# engineering of the previous builds worthless.
 # Set WAF_SENSOR_SECRET (64 hex chars) to keep sessions across restarts and nodes.
 sensor:
-  script: sensor/dist/sensor.js
+  bundle: sensor/dist
   grace_secs: 15                      # time allowed to report before silence counts
   interval_ms: 30000                  # heartbeat from an open page
   max_sessions: 500000

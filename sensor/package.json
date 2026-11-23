@@ -12,7 +12,10 @@
     "e2e": "node scripts/build.mjs && node scripts/demo-server.mjs --e2e"
   },
   "devDependencies": {
+    "@babel/core": "^7.29.13",
+    "@babel/plugin-transform-template-literals": "^7.29.7",
     "esbuild": "^0.27.3",
+    "javascript-obfuscator": "^5.10.1",
     "typescript": "^5.9.3"
   }
 }

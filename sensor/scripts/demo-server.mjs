@@ -13,14 +13,17 @@ import { join } from 'node:path';
 const PORT = Number(process.env.PORT ?? 8787);
 const E2E = process.argv.includes('--e2e');
 const MARKER = '%%WAF_SENSOR_CONFIG%%';
-const sensor = readFileSync('dist/sensor.js', 'utf8');
+const manifest = JSON.parse(readFileSync('dist/manifest.json', 'utf8'));
+const variants = manifest.variants.map(v => ({ code: readFileSync(`dist/${v.file}`, 'utf8'), key: Buffer.from(v.key, 'base64url') }));
 
 /// sid -> { key, nonce, lastSeq, reports }
 const sessions = new Map();
 
 function newSession() {
     const sid = randomBytes(12).toString('base64url');
-    const session = { key: randomBytes(32), nonce: randomBytes(8).toString('hex'), lastSeq: 0, reports: [] };
+    // a different build of the script for each page load
+    const variant = variants[randomBytes(1)[0] % variants.length];
+    const session = { key: randomBytes(32), nonce: randomBytes(8).toString('hex'), lastSeq: 0, reports: [], variant };
     sessions.set(sid, session);
     const config = {
         sid,
@@ -29,8 +32,8 @@ function newSession() {
         interval: E2E ? 1500 : 10_000,
         challenge: { text: randomBytes(4).toString('hex'), seed: randomBytes(4).readUInt32LE() },
     };
-    session.challenge = config.challenge;
-    return Buffer.from(JSON.stringify(config)).toString('base64url');
+    session.encoded = Buffer.from(JSON.stringify(config)).toString('base64url');
+    return { sid, encoded: session.encoded };
 }
 
 function open(body) {
@@ -39,11 +42,14 @@ function open(body) {
     if (version !== '1' || !session) throw new Error('unknown session');
     const seq = Number(seqText);
     if (!(seq > session.lastSeq)) throw new Error('replayed or out-of-order report');
-    const sealed = Buffer.from(blob, 'base64url');
-    const d = createDecipheriv('chacha20-poly1305', session.key, sealed.subarray(0, 12), { authTagLength: 16 });
-    d.setAAD(Buffer.from(`${sid}.${seq}`));
-    d.setAuthTag(sealed.subarray(sealed.length - 16));
-    const report = JSON.parse(Buffer.concat([d.update(sealed.subarray(12, sealed.length - 16)), d.final()]));
+    const unseal = (key, sealed) => {
+        const d = createDecipheriv('chacha20-poly1305', key, sealed.subarray(0, 12), { authTagLength: 16 });
+        d.setAAD(Buffer.from(`${sid}.${seq}`));
+        d.setAuthTag(sealed.subarray(sealed.length - 16));
+        return Buffer.concat([d.update(sealed.subarray(12, sealed.length - 16)), d.final()]);
+    };
+    // outer layer: this session's key; inner layer: the key of the build that was served
+    const report = JSON.parse(unseal(session.variant.key, unseal(session.key, Buffer.from(blob, 'base64url'))));
     if (report.seq !== seq || report.nonce !== session.nonce) throw new Error('report does not match its envelope');
     session.lastSeq = seq;
     session.reports.push(report);
@@ -85,15 +91,20 @@ const server = createServer((req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/') {
         // cacheable script, config in the tag
-        return send(200, 'text/html', page(`<script src="/__waf/s.js" data-config="${newSession()}"></script>`, synthetic));
+        const config = newSession();
+        return send(200, 'text/html', page(`<script src="/__waf/s.js?t=${config.sid}" data-config="${config.encoded}"></script>`, synthetic));
     }
     if (req.method === 'GET' && url.pathname === '/inline') {
         // config written into the script body
-        return send(200, 'text/html', page(`<script src="/__waf/s.js?c=${newSession()}"></script>`, synthetic));
+        const config = newSession();
+        return send(200, 'text/html', page(`<script src="/__waf/s.js?t=${config.sid}&inline=1"></script>`, synthetic));
     }
     if (req.method === 'GET' && url.pathname === '/__waf/s.js') {
-        const config = url.searchParams.get('c');
-        return send(200, 'text/javascript', config ? sensor.replace(MARKER, config) : sensor);
+        // serve the build chosen for this session, with or without the config inside
+        const session = sessions.get(url.searchParams.get('t'));
+        if (!session) return send(404, 'text/plain', 'not found');
+        const code = session.variant.code;
+        return send(200, 'text/javascript', url.searchParams.has('inline') ? code.replace(MARKER, session.encoded) : code);
     }
     if (req.method === 'POST' && url.pathname === '/__waf/b') {
         let body = '';
@@ -135,6 +146,7 @@ function describe(sid, report, bytes) {
         console.log(`    canvas=${s.canvas?.canvasFingerprint} audio=${s.audio} fonts=${s.fonts?.bitmask} tamper.native=${s.tamper?.native}`);
         console.log(`    challenge answers: ${JSON.stringify(report.challenge)}`);
         console.log(`    speed: ${JSON.stringify(s.speed)}  callers: ${JSON.stringify(s.callers)}`);
+        console.log(`    served build: ${manifest.variants[variants.indexOf(sessions.get(sid).variant)].file}`);
         if (!E2E) console.log(JSON.stringify(s, null, 1).split('\n').map(l => '      ' + l).join('\n'));
     }
 }
@@ -196,6 +208,7 @@ async function e2e() {
         expect(Number(s.audio) > 0, 'audio fingerprint');
         expect(/^[01]{24}$/.test(s.fonts?.bitmask) && s.fonts.count > 0, 'fonts');
         expect(/^[01-]{20}$/.test(s.tamper?.native) && !s.tamper.native.includes('0'), `native functions: ${s.tamper?.native}`);
+        expect(s.tamper?.pipeline === '111111', `report path: ${s.tamper?.pipeline}`);
         expect(s.worker?.userAgent === s.userAgent && s.iframe?.userAgent === s.userAgent, 'contexts agree on user agent');
         expect(/^[0-9a-f]{14}$/.test(init.challenge?.canvas) && /^[0-9a-f]{14}$/.test(init.challenge?.math), 'challenge answers');
         const all = session.reports.map(r => r.behaviour?.counts).filter(Boolean).at(-1);

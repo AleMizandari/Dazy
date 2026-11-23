@@ -33,8 +33,9 @@ pub const MAX_REPORT_BYTES: usize = 64 * 1024;
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorConfig {
-    /// The built script, `sensor/dist/sensor.js`.
-    pub script: String,
+    /// Folder with the built script variants and their `manifest.json`: `sensor/dist`.
+    /// The manifest holds each variant's key and must never be served.
+    pub bundle: String,
     /// How long a client may hold the script without reporting before it counts
     /// as not running it.
     pub grace_secs: u64,
@@ -47,7 +48,7 @@ pub struct SensorConfig {
 impl Default for SensorConfig {
     fn default() -> Self {
         Self {
-            script: "sensor/dist/sensor.js".into(),
+            bundle: "sensor/dist".into(),
             grace_secs: 15,
             interval_ms: 30_000,
             max_sessions: 500_000,
@@ -123,6 +124,8 @@ struct Page {
     /// Hash of the TLS fingerprint and User-Agent the script was served to.
     served_to: u64,
     touch_device: bool,
+    /// Which build of the script this page was given.
+    variant: usize,
 }
 
 struct Session {
@@ -170,8 +173,27 @@ pub struct Sensor {
     hasher: RandomState,
     grace: Duration,
     interval_ms: u64,
+    variants: Vec<Variant>,
+}
+
+/// One build of the script. All do the same thing; each is obfuscated differently
+/// and seals its reports with its own key.
+struct Variant {
     /// The script, split around the config marker.
-    script: (String, String),
+    before: String,
+    after: String,
+    key: [u8; 32],
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    variants: Vec<ManifestVariant>,
+}
+
+#[derive(Deserialize)]
+struct ManifestVariant {
+    file: String,
+    key: String,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -182,28 +204,48 @@ fn random<const N: usize>() -> [u8; N] {
 
 impl Sensor {
     pub fn new(cfg: &SensorConfig) -> Result<Self, String> {
-        let script = std::fs::read_to_string(&cfg.script)
-            .map_err(|e| format!("sensor.script {}: {e} (build it with `npm run build` in sensor/)", cfg.script))?;
+        let dir = std::path::Path::new(&cfg.bundle);
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .map_err(|e| format!("sensor.bundle {}/{name}: {e} (build it with `npm run build` in sensor/)", cfg.bundle))
+        };
+        let manifest: Manifest = serde_json::from_str(&read("manifest.json")?).map_err(|e| format!("sensor manifest: {e}"))?;
+        let mut scripts = Vec::new();
+        for v in &manifest.variants {
+            let key: [u8; 32] = B64
+                .decode(&v.key)
+                .ok()
+                .and_then(|k| k.try_into().ok())
+                .ok_or_else(|| format!("sensor manifest: bad key for {}", v.file))?;
+            scripts.push((read(&v.file)?, key));
+        }
         let secret = match std::env::var(SECRET_ENV) {
             Ok(hex) => parse_secret(&hex).ok_or_else(|| format!("{SECRET_ENV} must be 64 hex characters"))?,
             // Fine for one node; sessions do not survive a restart
             Err(_) => random(),
         };
-        Self::with(cfg, &script, secret)
+        Self::with(cfg, &scripts, secret)
     }
 
-    fn with(cfg: &SensorConfig, script: &str, secret: [u8; 32]) -> Result<Self, String> {
-        let (before, after) = script
-            .split_once(CONFIG_MARKER)
-            .filter(|(_, after)| !after.contains(CONFIG_MARKER))
-            .ok_or("sensor script must contain the config marker exactly once")?;
+    fn with(cfg: &SensorConfig, scripts: &[(String, [u8; 32])], secret: [u8; 32]) -> Result<Self, String> {
+        if scripts.is_empty() {
+            return Err("sensor manifest lists no script variants".into());
+        }
+        let mut variants = Vec::new();
+        for (script, key) in scripts {
+            let (before, after) = script
+                .split_once(CONFIG_MARKER)
+                .filter(|(_, after)| !after.contains(CONFIG_MARKER))
+                .ok_or("sensor script must contain the config marker exactly once")?;
+            variants.push(Variant { before: before.to_string(), after: after.to_string(), key: *key });
+        }
         Ok(Self {
             secret,
             sessions: Cache::new(cfg.max_sessions.max(1)),
             hasher: RandomState::new(),
             grace: Duration::from_secs(cfg.grace_secs),
             interval_ms: cfg.interval_ms,
-            script: (before.to_string(), after.to_string()),
+            variants,
         })
     }
 
@@ -271,6 +313,9 @@ impl Sensor {
             "challenge": { "text": challenge_text, "seed": seed },
         });
 
+        // A different build each time: taking one apart does not help with the next
+        let variant = u32::from_le_bytes(random()) as usize % self.variants.len();
+
         let session = self.session(sid);
         let mut s = session.lock().unwrap();
         s.scripts_served += 1;
@@ -283,10 +328,11 @@ impl Sensor {
             last_seq: 0,
             served_to: self.served_to(view),
             touch_device: false,
+            variant,
         });
         drop(s);
 
-        let (before, after) = &self.script;
+        let Variant { before, after, .. } = &self.variants[variant];
         format!("{before}{}{after}", B64.encode(config.to_string()))
     }
 
@@ -305,13 +351,18 @@ impl Sensor {
         let session = self.sessions.get(sid).ok_or(Rejected::UnknownSession)?;
         let mut s = session.lock().unwrap();
 
-        // The nonce is inside the sealed part, so try each open page's key
+        // Two layers: the session's key for this report on the outside, and inside it
+        // the key of the script build that page was given. The nonce is in the sealed
+        // part, so each open page's keys are tried.
         let aad = format!("{sid}.{seq}");
+        let unseal = |key: &[u8; 32], sealed: &[u8]| {
+            let (nonce, msg) = sealed.split_at_checked(12)?;
+            let payload = Payload { msg, aad: aad.as_bytes() };
+            ChaCha20Poly1305::new(Key::from_slice(key)).decrypt(Nonce::from_slice(nonce), payload).ok()
+        };
         let opened = s.pages.iter().enumerate().find_map(|(i, page)| {
-            let key = self.report_key(sid, &page.nonce, seq);
-            let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-            let payload = Payload { msg: &sealed[12..], aad: aad.as_bytes() };
-            cipher.decrypt(Nonce::from_slice(&sealed[..12]), payload).ok().map(|plain| (i, plain))
+            let inner = unseal(&self.report_key(sid, &page.nonce, seq), &sealed)?;
+            unseal(&self.variants[page.variant].key, &inner).map(|plain| (i, plain))
         });
         let Some((index, plain)) = opened else {
             return Err(Rejected::Unopenable);

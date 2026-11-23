@@ -52,6 +52,9 @@ never runs the script. Findings reach the backend in `X-Bot-Sensor` and rules as
 cd sensor && npm install && npm run build
 ```
 
+The build writes several obfuscated variants of the script, each with its own key.
+The proxy serves a random one per page load. Rebuild and restart regularly.
+
 ## API endpoints
 
 Mark what programs call, per site: `api: true`, or `api: ["/api/", "/graphql"]`
