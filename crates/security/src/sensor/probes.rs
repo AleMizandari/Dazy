@@ -9,6 +9,9 @@ use crate::bot::Engine;
 use crate::ua;
 use serde_json::{json, Value};
 
+/// Something is listening on the DevTools protocol: an automation tool, or the
+/// developer tools.
+pub(crate) const PROTOCOL_FINDING: &str = "devtools-protocol";
 /// Feature tests asked per round.
 const FEATURES_PER_ROUND: usize = 12;
 /// Milliseconds the script is asked to wait on a timer, to compare its clocks.
@@ -103,8 +106,9 @@ impl Spec {
         }
 
         if self.protocol {
-            // Also true with the developer tools open, so not proof on its own
-            add(answers["d"].as_bool() == Some(true), "devtools-protocol", Kind::Automation, Severity::Medium);
+            // Also true for a developer with the tools open, so it does not count
+            // against the client. A challenge asks for the click instead.
+            add(answers["d"].as_bool() == Some(true), PROTOCOL_FINDING, Kind::Automation, Severity::Weak);
             incomplete |= !answers["d"].is_boolean();
         }
 
@@ -258,7 +262,7 @@ mod tests {
             answers.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             names(&all[round].check(&answers, CHROME_151))
         };
-        assert_eq!(check(0, json!({ "d": true })), [("devtools-protocol", Severity::Medium)]);
+        assert_eq!(check(0, json!({ "d": true })), [("devtools-protocol", Severity::Weak)]);
         assert_eq!(check(0, json!({ "t": [12.0, 12.0] })), [("clock-anomaly", Severity::Medium)]);
         assert_eq!(check(0, json!({ "t": [61.0, 900.0] })), [("clock-anomaly", Severity::Medium)]);
         // a slow or throttled tab is not an anomaly

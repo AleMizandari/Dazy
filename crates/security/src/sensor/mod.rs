@@ -451,6 +451,9 @@ impl Sensor {
         let mut passed = false;
         // Answers to the questions a challenge page was sent count like any other finding
         let probed = s.pages[index].gate.as_ref().map(|gate| gate.check_probes(&report, view.user_agent)).unwrap_or_default();
+        if probed.iter().any(|f| f.name == probes::PROTOCOL_FINDING) {
+            s.pages[index].gate.as_mut().expect("probed pages have a gate").require_click();
+        }
         for finding in probed {
             match s.findings.iter_mut().find(|f| f.name == finding.name) {
                 Some(known) => known.severity = if finding.severity > known.severity { finding.severity } else { known.severity },

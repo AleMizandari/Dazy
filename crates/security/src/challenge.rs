@@ -88,6 +88,9 @@ pub(crate) struct Gate {
     /// The follow-up questions, chosen once the first report is in.
     rounds: Vec<Spec>,
     drawing: Drawing,
+    /// Something was seen that is not held against the client, but is reason
+    /// enough to ask for the click.
+    needs_click: bool,
     issued: Instant,
 }
 
@@ -109,6 +112,10 @@ impl Gate {
             Stage::Probe(round) => self.rounds.get(round).map(Spec::to_json),
             _ => None,
         }
+    }
+
+    pub fn require_click(&mut self) {
+        self.needs_click = true;
     }
 
     /// What a report's probe answers show, if the page was asked for any.
@@ -247,6 +254,7 @@ impl Challenge {
             stage: Stage::Init,
             rounds: Vec::new(),
             drawing,
+            needs_click: false,
             issued: Instant::now(),
         }
     }
@@ -292,7 +300,7 @@ impl Challenge {
                 return Some(Step::Probe);
             }
             Stage::Probe(_) => {
-                if gate.mode == Mode::Managed && outcome == Outcome::Clean {
+                if gate.mode == Mode::Managed && outcome == Outcome::Clean && !gate.needs_click {
                     true
                 } else {
                     // Not a failure yet: the visitor gets to show there is a person
@@ -545,6 +553,11 @@ mod tests {
     #[test]
     fn doubtful_browser_is_asked_to_click() {
         let c = challenge();
+        // clean, but being watched over the DevTools protocol
+        let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
+        gate.require_click();
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Verify));
+
         let mut gate = shown(&c, Mode::Managed);
         // a heartbeat is not an answer, and neither is a report for an earlier step
         assert_eq!(c.judge(&mut gate, &json!({ "kind": "beat" }), Outcome::Odd, false), None);

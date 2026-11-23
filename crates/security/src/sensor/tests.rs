@@ -434,11 +434,42 @@ fn probes_decide_a_challenge() {
     let asked = body["gate"]["p"]["f"].as_array().unwrap().len();
 
     // a clean first report, but the features are those of some other browser
-    let answers = json!({ "f": "0".repeat(asked), "d": true, "t": [61.0, 61.0] });
+    let answers = json!({ "f": "0".repeat(asked), "d": false, "t": [61.0, 61.0] });
     let probe = json!({ "kind": "probe", "seq": 2, "nonce": cfg["nonce"], "probes": answers });
     s.receive(&seal(body["key"].as_str().unwrap(), &sid, 2, &probe), &view()).unwrap();
     let got = s.assess(&sid).unwrap();
     let found: Vec<_> = got.finding_names().collect();
     assert_eq!(got.outcome, Outcome::Inconsistent, "{found:?}");
-    assert!(found.contains(&"version-features-mismatch") && found.contains(&"devtools-protocol"));
+    assert!(found.contains(&"version-features-mismatch"));
+}
+
+#[test]
+fn open_devtools_cost_a_click_not_the_score() {
+    use crate::challenge::{solve_pow, GateRequest, Mode};
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let cfg = config_of(&s.challenge_script(&sid, &view(), request));
+    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let mut report = chrome_report();
+    report["kind"] = json!("init");
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    report["pow"] = json!(solve_pow(&salt, 10));
+    report["challenge"] = json!({ "canvas": "first-picture" });
+    let mut body: Value = serde_json::from_str(&s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap().body).unwrap();
+    let mut seq = 1;
+    while body["gate"]["s"] == "probe" {
+        seq += 1;
+        let mut answers = probes::honest_answers(&body["gate"]["p"], CHROME_UA, "first-picture");
+        answers["d"] = json!(true);
+        let probe = json!({ "kind": "probe", "seq": seq, "nonce": cfg["nonce"], "probes": answers });
+        body = serde_json::from_str(&s.receive(&seal(body["key"].as_str().unwrap(), &sid, seq, &probe), &view()).unwrap().body).unwrap();
+    }
+    // not let through by itself
+    assert_eq!(body["gate"]["s"], "verify");
+    // but nothing is held against the visitor
+    let got = s.assess(&sid).unwrap();
+    assert_eq!(got.outcome, Outcome::Clean);
+    assert!(got.finding_names().any(|f| f == "devtools-protocol"));
 }
