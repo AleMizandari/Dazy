@@ -68,13 +68,14 @@ The opened JSON:
 
 | Field | |
 |---|---|
-| `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat`, `hide`, or `gate` (a click on a challenge page) |
+| `v`, `kind`, `seq`, `nonce` | `kind` is `init`, `beat`, `hide`, or on a challenge page `probe` (answers to follow-up questions) and `gate` (a click) |
 | `time`, `uptime`, `path` | client clock, ms on page, `location.pathname` |
 | `signals` | `init` only: 34 named groups, see `src/collect.ts` |
 | `callers` | `beat` only: automation traces seen in call stacks so far |
 | `challenge` | `init` only: `{ canvas, math }` answers |
 | `pow` | challenge pages: the `n` counters that solve the puzzles, see `src/pow.ts` |
 | `click` | `gate` only: how the checkbox was clicked |
+| `probes` | `probe` only: answers to the questions the server sent after the previous report, see `src/probes.ts` |
 | `behaviour` | samples since the previous report, see `src/behavior.ts` |
 
 The response may be empty, or JSON with any of `key`, `nonce`, `interval`,
@@ -90,3 +91,20 @@ The response may be empty, or JSON with any of `key`, `nonce`, `interval`,
 
 Key presses are reported as timings only. Which key, and anything typed, never
 leaves the browser.
+
+## Challenge pages
+
+On a page served by the `challenge` rule action the script works in rounds:
+
+1. `init`: all signals plus the proof of work.
+2. `probe`, twice: the server answers each report with questions picked for this
+   client, different every time. They cover which features the browser has (held
+   against the version it claims), whether something is listening on the DevTools
+   protocol, whether its clocks agree, and whether it draws the same picture twice
+   and a different one for different inputs.
+3. `gate`: only if the server asks for the checkbox.
+
+The feature table comes from MDN's compatibility data. Refresh it when browsers
+ship new features, and commit the two files it writes:
+
+    npm run features

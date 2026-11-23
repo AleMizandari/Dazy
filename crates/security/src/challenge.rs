@@ -6,7 +6,8 @@
 //! it is worthless when copied to another client. A client that keeps failing is
 //! locked out for a while.
 
-use crate::sensor::Outcome;
+use crate::sensor::probes::{self, Drawing, Spec};
+use crate::sensor::{Finding, Outcome};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
@@ -83,14 +84,49 @@ pub(crate) struct Gate {
     score: u8,
     mobile: bool,
     mode: Mode,
-    /// The automatic part is over; the page is showing the checkbox.
-    interactive: bool,
+    stage: Stage,
+    /// The follow-up questions, chosen once the first report is in.
+    rounds: Vec<Spec>,
+    drawing: Drawing,
     issued: Instant,
+}
+
+/// Where a page is in its check, which is also the report expected next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    /// Waiting for the first report: signals and proof of work.
+    Init,
+    /// Waiting for the answers to this round of probes.
+    Probe(usize),
+    /// The automatic part is over; the page is showing the checkbox.
+    Interactive,
+}
+
+impl Gate {
+    /// The probes the page should run now, if it is at that stage.
+    pub fn probe_request(&self) -> Option<Value> {
+        match self.stage {
+            Stage::Probe(round) => self.rounds.get(round).map(Spec::to_json),
+            _ => None,
+        }
+    }
+
+    /// What a report's probe answers show, if the page was asked for any.
+    pub fn check_probes(&self, report: &Value, user_agent: &str) -> Vec<Finding> {
+        match self.stage {
+            Stage::Probe(round) if report["kind"].as_str() == Some("probe") => {
+                self.rounds.get(round).map(|spec| spec.check(&report["probes"], user_agent)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Step {
     Pass,
+    /// Run the next round of probes.
+    Probe,
     /// Show the checkbox.
     Verify,
     /// The click was not accepted; show the checkbox again.
@@ -102,6 +138,7 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Step::Pass => "pass",
+            Step::Probe => "probe",
             Step::Verify => "verify",
             Step::Retry => "retry",
             Step::Denied => "denied",
@@ -199,7 +236,7 @@ impl Challenge {
 
     /// `mobile` is what the client says it is. A desktop claiming to be a phone
     /// saves some work here and is then caught by the sensor for the claim.
-    pub(crate) fn gate(&self, request: GateRequest, mobile: bool) -> Gate {
+    pub(crate) fn gate(&self, request: GateRequest, mobile: bool, drawing: Drawing) -> Gate {
         Gate {
             salt: random(),
             bits: self.bits(request.client, request.score, mobile),
@@ -207,7 +244,9 @@ impl Challenge {
             client: request.client,
             score: request.score,
             mode: request.mode,
-            interactive: false,
+            stage: Stage::Init,
+            rounds: Vec::new(),
+            drawing,
             issued: Instant::now(),
         }
     }
@@ -215,40 +254,58 @@ impl Challenge {
     fn renew(&self, gate: &mut Gate) {
         gate.salt = random();
         gate.bits = self.bits(gate.client, gate.score, gate.mobile);
-        gate.interactive = true;
+        gate.stage = Stage::Interactive;
         gate.issued = Instant::now();
     }
 
     /// Decides what a page's report means for its check. `None` when the report is
     /// not an answer to the step the page is on.
     pub(crate) fn judge(&self, gate: &mut Gate, report: &Value, outcome: Outcome, touch_device: bool) -> Option<Step> {
-        let expected = if gate.interactive { "gate" } else { "init" };
+        let expected = match gate.stage {
+            Stage::Init => "init",
+            Stage::Probe(_) => "probe",
+            Stage::Interactive => "gate",
+        };
         if report["kind"].as_str() != Some(expected) {
             return None;
         }
         if self.locked(gate.client) {
             return Some(Step::Denied);
         }
-        let solved = report["pow"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| u32::try_from(v.as_u64()?).ok()).collect::<Vec<_>>())
-            .is_some_and(|counters| verify_pow(&gate.salt, gate.bits, &counters));
+        let solved = || {
+            report["pow"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| u32::try_from(v.as_u64()?).ok()).collect::<Vec<_>>())
+                .is_some_and(|counters| verify_pow(&gate.salt, gate.bits, &counters))
+        };
 
-        let passed = if gate.interactive {
-            solved
-                && gate.issued.elapsed() >= MIN_REACTION
-                && !matches!(outcome, Outcome::Automation | Outcome::Missing)
-                && human_click(report, touch_device)
-        } else if solved {
-            if gate.mode == Mode::Managed && outcome == Outcome::Clean {
-                true
-            } else {
-                // Not a failure yet: the visitor gets to show there is a person
-                self.renew(gate);
-                return Some(Step::Verify);
+        let passed = match gate.stage {
+            Stage::Init if solved() => {
+                gate.drawing.answer = report["challenge"]["canvas"].as_str().map(str::to_string);
+                gate.rounds = probes::rounds(&gate.drawing);
+                gate.stage = Stage::Probe(0);
+                return Some(Step::Probe);
             }
-        } else {
-            false
+            Stage::Init => false,
+            Stage::Probe(round) if round + 1 < gate.rounds.len() => {
+                gate.stage = Stage::Probe(round + 1);
+                return Some(Step::Probe);
+            }
+            Stage::Probe(_) => {
+                if gate.mode == Mode::Managed && outcome == Outcome::Clean {
+                    true
+                } else {
+                    // Not a failure yet: the visitor gets to show there is a person
+                    self.renew(gate);
+                    return Some(Step::Verify);
+                }
+            }
+            Stage::Interactive => {
+                solved()
+                    && gate.issued.elapsed() >= MIN_REACTION
+                    && !matches!(outcome, Outcome::Automation | Outcome::Missing)
+                    && human_click(report, touch_device)
+            }
         };
 
         if passed {
@@ -443,11 +500,28 @@ mod tests {
 
     /// The checkbox step, as if it had been on screen for a while.
     fn shown(c: &Challenge, mode: Mode) -> Gate {
-        let mut gate = c.gate(request(c, mode), false);
-        let init = answer(&gate, "init", Value::Null);
-        assert_eq!(c.judge(&mut gate, &init, Outcome::Odd, false), Some(Step::Verify));
+        let mut gate = c.gate(request(c, mode), false, drawing());
+        assert_eq!(auto(c, &mut gate, Outcome::Odd), Some(Step::Verify));
         gate.issued -= Duration::from_secs(2);
         gate
+    }
+
+    /// The automatic part: first report, then every round of probes.
+    fn auto(c: &Challenge, gate: &mut Gate, outcome: Outcome) -> Option<Step> {
+        let init = answer(gate, "init", Value::Null);
+        let mut step = c.judge(gate, &init, outcome, false);
+        let mut rounds = 0;
+        while step == Some(Step::Probe) {
+            assert!(gate.probe_request().is_some());
+            step = c.judge(gate, &json!({ "kind": "probe" }), outcome, false);
+            rounds += 1;
+        }
+        assert!(rounds == 0 || rounds == 2, "{rounds} rounds");
+        step
+    }
+
+    fn drawing() -> Drawing {
+        Drawing { text: "abc".into(), seed: 1, answer: None }
     }
 
     #[test]
@@ -464,24 +538,23 @@ mod tests {
     #[test]
     fn clean_browser_passes_without_a_click() {
         let c = challenge();
-        let mut gate = c.gate(request(&c, Mode::Managed), false);
-        let init = answer(&gate, "init", Value::Null);
-        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Pass));
+        let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Pass));
     }
 
     #[test]
     fn doubtful_browser_is_asked_to_click() {
         let c = challenge();
         let mut gate = shown(&c, Mode::Managed);
-        // a heartbeat is not an answer
+        // a heartbeat is not an answer, and neither is a report for an earlier step
         assert_eq!(c.judge(&mut gate, &json!({ "kind": "beat" }), Outcome::Odd, false), None);
+        assert_eq!(c.judge(&mut gate, &json!({ "kind": "probe" }), Outcome::Odd, false), None);
         let report = answer(&gate, "gate", click());
         assert_eq!(c.judge(&mut gate, &report, Outcome::Odd, false), Some(Step::Pass));
 
         // interactive mode asks even a clean browser
-        let mut gate = c.gate(request(&c, Mode::Interactive), false);
-        let init = answer(&gate, "init", Value::Null);
-        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Verify));
+        let mut gate = c.gate(request(&c, Mode::Interactive), false, drawing());
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Verify));
     }
 
     #[test]
@@ -504,9 +577,8 @@ mod tests {
         assert!(!human_click(&edit(json!({ "pointer": "touch", "moves": 0 })), false));
 
         // too fast after the box appeared
-        let mut gate = c.gate(request(&c, Mode::Managed), false);
-        let init = answer(&gate, "init", Value::Null);
-        c.judge(&mut gate, &init, Outcome::Odd, false);
+        let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
+        auto(&c, &mut gate, Outcome::Odd);
         let report = answer(&gate, "gate", click());
         assert_eq!(c.judge(&mut gate, &report, Outcome::Odd, false), Some(Step::Retry));
     }
@@ -527,9 +599,8 @@ mod tests {
         let client = request(&c, Mode::Managed).client;
         assert!(c.locked(client));
         // a new page, even a clean one, is refused while locked
-        let mut gate = c.gate(request(&c, Mode::Managed), false);
-        let init = answer(&gate, "init", Value::Null);
-        assert_eq!(c.judge(&mut gate, &init, Outcome::Clean, false), Some(Step::Denied));
+        let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Denied));
         // someone else is not affected
         assert!(!c.locked(c.client_key("203.0.113.10".parse().ok(), JA4)));
     }
@@ -537,7 +608,7 @@ mod tests {
     #[test]
     fn wrong_work_is_a_failure() {
         let c = challenge();
-        let mut gate = c.gate(request(&c, Mode::Managed), false);
+        let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
         let report = json!({ "kind": "init", "pow": [1, 2, 3, 4, 5, 6, 7, 8] });
         assert_eq!(c.judge(&mut gate, &report, Outcome::Clean, false), Some(Step::Retry));
     }

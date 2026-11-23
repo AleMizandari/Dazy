@@ -6,6 +6,8 @@
 //! answers is noticed too.
 
 mod analysis;
+mod features;
+pub(crate) mod probes;
 
 pub use analysis::{Finding, Kind, ServerView, Severity};
 
@@ -338,13 +340,17 @@ impl Sensor {
     pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> String {
         let claimed = crate::ua::parse(view.user_agent);
         let mobile = claimed.mobile || matches!(claimed.os, crate::ua::Os::Android | crate::ua::Os::Ios);
-        self.issue(sid, view, Some(self.challenge.gate(request, mobile)))
+        self.issue(sid, view, Some((request, mobile)))
     }
 
-    fn issue(&self, sid: &str, view: &ServerView, gate: Option<Gate>) -> String {
+    fn issue(&self, sid: &str, view: &ServerView, gate: Option<(GateRequest, bool)>) -> String {
         let nonce = B64.encode(random::<9>());
         let challenge_text = B64.encode(random::<6>());
         let seed = u32::from_le_bytes(random());
+        let gate = gate.map(|(request, mobile)| {
+            let drawing = probes::Drawing { text: challenge_text.clone(), seed, answer: None };
+            self.challenge.gate(request, mobile, drawing)
+        });
         let mut config = serde_json::json!({
             "sid": sid,
             "key": B64.encode(self.report_key(sid, &nonce, 1)),
@@ -443,12 +449,21 @@ impl Sensor {
         }
         let mut reply = serde_json::json!({ "key": B64.encode(next_key) });
         let mut passed = false;
+        // Answers to the questions a challenge page was sent count like any other finding
+        let probed = s.pages[index].gate.as_ref().map(|gate| gate.check_probes(&report, view.user_agent)).unwrap_or_default();
+        for finding in probed {
+            match s.findings.iter_mut().find(|f| f.name == finding.name) {
+                Some(known) => known.severity = if finding.severity > known.severity { finding.severity } else { known.severity },
+                None => s.findings.push(finding),
+            }
+        }
         let outcome = Assessment::from_findings(s.findings.clone(), s.human_input).outcome;
         let page = &mut s.pages[index];
         if let Some(gate) = &mut page.gate {
             if let Some(step) = self.challenge.judge(gate, &report, outcome, page.touch_device) {
                 reply["gate"] = match step {
                     Step::Verify | Step::Retry => puzzle(gate),
+                    Step::Probe => serde_json::json!({ "p": gate.probe_request() }),
                     Step::Pass | Step::Denied => serde_json::json!({}),
                 };
                 reply["gate"]["s"] = step.name().into();

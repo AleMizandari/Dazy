@@ -1,6 +1,7 @@
 import type { Recorder } from './behavior';
 import { fromBase64Url } from './crypto';
 import { work } from './pow';
+import { runProbes } from './probes';
 import type { Puzzle } from './types';
 
 // Runs the page a visitor is held on until the server lets them through. The page
@@ -35,10 +36,13 @@ export function runGate(first: Puzzle, send: Send, recorder: Recorder, report: (
 
     const solve = () => work(fromBase64Url(puzzle.salt), puzzle.bits, puzzle.n);
 
-    const next = (reply: any): void => {
+    const next = async (reply: any): Promise<void> => {
         const step = reply?.gate;
         if (!step) return show('error');
-        if (step.s === 'pass') {
+        if (step.s === 'probe') {
+            // the server has more questions before it decides
+            await next(await send('probe', { probes: await runProbes(step.p) }));
+        } else if (step.s === 'pass') {
             if (!navigator.cookieEnabled || reloadedTooOften()) return show('error');
             show('success');
             setTimeout(() => location.reload(), 600);
@@ -84,7 +88,7 @@ export function runGate(first: Puzzle, send: Send, recorder: Recorder, report: (
         };
         show('checking');
         try {
-            next(await send('gate', { click, behaviour: recorder.flush(), pow: await solve() }));
+            await next(await send('gate', { click, behaviour: recorder.flush(), pow: await solve() }));
         } catch {
             show('error');
         }
@@ -93,7 +97,7 @@ export function runGate(first: Puzzle, send: Send, recorder: Recorder, report: (
     (async () => {
         try {
             const [pow, rest] = [await solve(), await report()];
-            next(await send('init', { ...rest, pow }));
+            await next(await send('init', { ...rest, pow }));
         } catch {
             show('error');
         }

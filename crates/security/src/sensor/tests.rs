@@ -349,35 +349,53 @@ fn findings_decide_the_outcome() {
     assert_eq!(outcome(vec![finding(Kind::Mismatch, Severity::Strong), finding(Kind::Automation, Severity::Strong)]), Outcome::Automation);
 }
 
+/// Plays a challenge page: first report, then honest answers to every round of
+/// probes. Returns the last reply, its body, and the sequence number reached.
+fn play_challenge(s: &Sensor, sid: &str, view: &ServerView, cfg: &Value, mut report: Value) -> (Reply, Value, u32) {
+    use crate::challenge::solve_pow;
+    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
+    report["kind"] = json!("init");
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    report["pow"] = json!(solve_pow(&salt, cfg["gate"]["bits"].as_u64().unwrap() as u8));
+    report["challenge"] = json!({ "canvas": "first-picture" });
+    let mut seq = 1;
+    let mut reply = s.receive(&seal(cfg["key"].as_str().unwrap(), sid, seq, &report), view).unwrap();
+    let mut body: Value = serde_json::from_str(&reply.body).unwrap();
+    while body["gate"]["s"] == "probe" {
+        seq += 1;
+        let answers = probes::honest_answers(&body["gate"]["p"], CHROME_UA, "first-picture");
+        let probe = json!({ "kind": "probe", "seq": seq, "nonce": cfg["nonce"], "probes": answers });
+        reply = s.receive(&seal(body["key"].as_str().unwrap(), sid, seq, &probe), view).unwrap();
+        body = serde_json::from_str(&reply.body).unwrap();
+    }
+    (reply, body, seq)
+}
+
 #[test]
 fn challenge_page_round_trip() {
-    use crate::challenge::{solve_pow, GateRequest, Mode};
+    use crate::challenge::{GateRequest, Mode};
     let s = sensor();
     let (sid, _) = s.new_visitor();
     let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
-    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
-    let bits = cfg["gate"]["bits"].as_u64().unwrap() as u8;
-    assert_eq!((bits, cfg["gate"]["n"].as_u64()), (10, Some(8)));
+    assert_eq!((cfg["gate"]["bits"].as_u64(), cfg["gate"]["n"].as_u64()), (Some(10), Some(8)));
 
-    let mut report = chrome_report();
-    report["kind"] = json!("init");
-    report["seq"] = json!(1);
-    report["nonce"] = cfg["nonce"].clone();
-    report["pow"] = json!(solve_pow(&salt, bits));
-    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
-    assert!(reply.passed);
-    let body: Value = serde_json::from_str(&reply.body).unwrap();
-    assert_eq!(body["gate"]["s"], "pass");
+    // first report, two rounds of probes, then the pass
+    let (reply, body, seq) = play_challenge(&s, &sid, &view(), &cfg, chrome_report());
+    assert!(reply.passed, "{:?}", s.assess(&sid));
+    assert_eq!((body["gate"]["s"].as_str(), seq), (Some("pass"), 3));
 
     // the page is done: a later report earns nothing more
-    let beat = json!({ "kind": "init", "seq": 2, "nonce": cfg["nonce"], "pow": solve_pow(&salt, bits) });
-    let reply = s.receive(&seal(body["key"].as_str().unwrap(), &sid, 2, &beat), &view()).unwrap();
+    let late = json!({ "kind": "probe", "seq": 4, "nonce": cfg["nonce"], "probes": {} });
+    let reply = s.receive(&seal(body["key"].as_str().unwrap(), &sid, 4, &late), &view()).unwrap();
     assert!(!reply.passed && !reply.body.contains("gate"));
 
     // an ordinary page never earns a pass
     let cfg = config_of(&s.script_for(&sid, &view()));
     assert!(cfg["gate"].is_null());
+    let mut report = chrome_report();
+    report["seq"] = json!(1);
     report["nonce"] = cfg["nonce"].clone();
     let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
     assert!(!reply.passed);
@@ -385,12 +403,9 @@ fn challenge_page_round_trip() {
     // a driven browser is shown the checkbox instead of being let through
     let (sid, _) = s.new_visitor();
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
-    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
-    report["nonce"] = cfg["nonce"].clone();
-    report["pow"] = json!(solve_pow(&salt, bits));
-    report["signals"]["webdriver"] = json!(true);
-    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
-    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    let mut driven = chrome_report();
+    driven["signals"]["webdriver"] = json!(true);
+    let (reply, body, _) = play_challenge(&s, &sid, &view(), &cfg, driven);
     assert!(!reply.passed);
     assert_eq!(body["gate"]["s"], "verify");
     assert_ne!(body["gate"]["salt"], cfg["gate"]["salt"]);
@@ -398,4 +413,32 @@ fn challenge_page_round_trip() {
     // a phone is asked for less work
     let phone = ServerView { user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", ..view() };
     assert_eq!(config_of(&s.challenge_script(&sid, &phone, request))["gate"]["bits"], 9);
+}
+
+#[test]
+fn probes_decide_a_challenge() {
+    use crate::challenge::{solve_pow, GateRequest, Mode};
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let cfg = config_of(&s.challenge_script(&sid, &view(), request));
+    let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let mut report = chrome_report();
+    report["kind"] = json!("init");
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    report["pow"] = json!(solve_pow(&salt, 10));
+    let reply = s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["gate"]["s"], "probe");
+    let asked = body["gate"]["p"]["f"].as_array().unwrap().len();
+
+    // a clean first report, but the features are those of some other browser
+    let answers = json!({ "f": "0".repeat(asked), "d": true, "t": [61.0, 61.0] });
+    let probe = json!({ "kind": "probe", "seq": 2, "nonce": cfg["nonce"], "probes": answers });
+    s.receive(&seal(body["key"].as_str().unwrap(), &sid, 2, &probe), &view()).unwrap();
+    let got = s.assess(&sid).unwrap();
+    let found: Vec<_> = got.finding_names().collect();
+    assert_eq!(got.outcome, Outcome::Inconsistent, "{found:?}");
+    assert!(found.contains(&"version-features-mismatch") && found.contains(&"devtools-protocol"));
 }

@@ -170,7 +170,12 @@ impl WafProxy {
                 }
                 body.extend_from_slice(&chunk);
             }
-            let reply = std::str::from_utf8(&body).ok().and_then(|report| sensor.receive(report, &view.as_view()).ok());
+            let reply = std::str::from_utf8(&body).ok().and_then(|report| {
+                sensor
+                    .receive(report, &view.as_view())
+                    .inspect_err(|reason| log::debug!("sensor report turned away: {reason:?} ({} bytes)", report.len()))
+                    .ok()
+            });
             return match reply {
                 Some(reply) => {
                     let mut headers = vec![(http::header::CONTENT_TYPE, "application/json".to_string()), no_store];
