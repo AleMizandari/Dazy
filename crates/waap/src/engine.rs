@@ -35,6 +35,13 @@ use crate::value_stats::check_url_encoded;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
+/// The original ignores what a CSP report field scores below this.
+const CSP_REPORT_FLOOR: f64 = 8.0;
+
+/// What a random token is reported at: only a high threat, as the weak
+/// findings in one are the chance sequences of its random characters.
+const TOKEN_FLOOR: f64 = 6.0;
+
 /// How a SQL construct ordinary text does not hold is scored: high, but below
 /// what a scan that finds a whole statement gives.
 const SQL_CONSTRUCT_SCORE: f64 = 7.0;
@@ -341,6 +348,9 @@ struct Sink<'a> {
     form_field: Option<String>,
     /// How many times a scan found anything, however little.
     found: usize,
+    /// The least score the value being judged is reported at: raised for
+    /// values whose shape explains weak findings (see `quiet_below`).
+    floor: f64,
 }
 
 impl Sink<'_> {
@@ -389,7 +399,13 @@ impl Sink<'_> {
         if finding.attack_types.is_empty() {
             return;
         }
-        let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD;
+        // a probe for a known path asks for that path, not for a static file
+        // in a folder of the same name
+        let probe_only = finding.attack_types.iter().all(|kind| kind == "Vulnerability Scanning");
+        if probe_only && location == "url" && (extra::static_asset_path(value) || extra::bare_system_folder(value)) {
+            return;
+        }
+        let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD.max(self.floor);
         if reportable && self.best.as_ref().is_none_or(|best| finding.score > best.finding.score) {
             self.best = Some(Hit {
                 location: location.to_string(),
@@ -454,6 +470,9 @@ impl ValueReceiver for Sink<'_> {
         if is("cookie") && ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].iter().any(|name| param.contains(name)) {
             return 0;
         }
+        if is("cookie") && extra::client_side_cookie(&param) {
+            return 0;
+        }
         // every value seen is an observation of what is normal in its place
         if let Some(learned) = self.learned {
             learned.log_param_hit(&location, &param, &unescape(value));
@@ -486,9 +505,38 @@ impl ValueReceiver for Sink<'_> {
             self.judge(key, &location, &param, false, None);
         }
 
+        if let Some(parts) = extra::parts(value).filter(|_| !context.is_binary_data) {
+            for part in parts {
+                self.judge(&part, &location, &param, false, None);
+            }
+            return 0;
+        }
+        self.floor = quiet_below(value, &location, &param, context);
         self.judge(value, &location, &param, context.is_binary_data, context.split_type);
+        self.floor = 0.0;
         0
     }
+}
+
+/// The least score a value is reported at, when its shape explains weak
+/// findings: a scan finds bits of everything in a report of a page's
+/// security policy, or in a random token.
+fn quiet_below(value: &[u8], location: &str, param: &str, context: &ValueContext) -> f64 {
+    // As the original: a CSP violation report quotes the page's policy and
+    // what it blocked
+    if location == "body" && context.actual_parser == "jsonParser" {
+        // a policy that is nothing but a policy is not reported at all
+        if matches!(param, "csp-report.original-policy" | "body.originalPolicy") && extra::csp_policy(value) {
+            return f64::INFINITY;
+        }
+        if extra::csp_report_field(param, value) {
+            return CSP_REPORT_FLOOR;
+        }
+    }
+    if location == "cookie" && extra::random_token(value) {
+        return TOKEN_FLOOR;
+    }
+    0.0
 }
 
 fn same_name(name: &[u8], other: &str) -> bool {
@@ -641,7 +689,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0 },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0 },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
