@@ -12,6 +12,8 @@ const DEFAULT_INTERVAL_MS = 30_000;
 const FIRST_BEAT_MS = 5000;
 /// A tab left open all day should not report forever.
 const MAX_BEATS = 40;
+/// Each heartbeat waits twice as long as the one before, up to this.
+const MAX_INTERVAL_MS = 300_000;
 
 // Must be read while the script is executing; it is null afterwards.
 const ownTag = document.currentScript as HTMLScriptElement | null;
@@ -106,14 +108,22 @@ function main(): void {
         }
     };
 
-    const beat = (delay: number): void => {
+    // A heartbeat is only sent when there is something new to say. An idle tab costs
+    // the server nothing, and a busy one reports less and less often.
+    let reportedCalls = 0;
+    const beat = (delay: number, next: number): void => {
         setTimeout(async () => {
             if (stopped || beats >= MAX_BEATS) return;
-            if (document.visibilityState === 'visible') {
+            const seen = callers();
+            const news = recorder.pending > 0 || seen.calls !== reportedCalls;
+            if (news && document.visibilityState === 'visible') {
                 beats += 1;
-                await post('beat', { behaviour: recorder.flush(), callers: callers() });
+                reportedCalls = seen.calls;
+                await post('beat', { behaviour: recorder.flush(), callers: seen });
+                beat(Math.min(next, MAX_INTERVAL_MS), Math.min(next * 2, MAX_INTERVAL_MS));
+            } else {
+                beat(next, next);
             }
-            beat(interval);
         }, delay);
     };
 
@@ -128,7 +138,7 @@ function main(): void {
             behaviour: recorder.flush(),
         });
         initSent = true;
-        beat(Math.min(FIRST_BEAT_MS, interval));
+        beat(Math.min(FIRST_BEAT_MS, interval), interval);
     });
 
     // Leaving or backgrounding the page: hand over what was recorded since the last beat.

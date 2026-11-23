@@ -61,7 +61,9 @@ The response may be empty, or JSON with any of `key`, `nonce`, `interval`,
 ## Reports
 
 - `init` once the page has loaded and the browser is idle.
-- `beat` after 5 s, then every `interval`, while the tab is visible; 40 at most.
+- `beat` after 5 s, then after `interval`, then at twice the previous gap each
+  time, up to 5 minutes. Only when something new was recorded and the tab is
+  visible, so an idle tab sends nothing. 40 at most.
 - `hide` when the tab is hidden or closed, if anything new was recorded.
 
 Key presses are reported as timings only. Which key, and anything typed, never

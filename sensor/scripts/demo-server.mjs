@@ -68,6 +68,10 @@ ${synthetic ? `<script>
     // what a tool driving the browser does: run code that belongs to no script file
     (0, eval)("document.querySelectorAll('button')//# sourceURL=pptr:evaluate");
   }, 300);
+  // later activity, to be carried by a heartbeat
+  setTimeout(() => {
+    for (let i = 0; i < 5; i++) window.dispatchEvent(new MouseEvent('mousemove', { clientX: 300 + i, clientY: 40 }));
+  }, 2500);
 </script>` : ''}
 </body></html>`;
 
@@ -162,8 +166,9 @@ async function e2e() {
     const browsers = pages.map((url, i) =>
         spawn(chrome, ['--headless=new', '--no-first-run', `--user-data-dir=${profile}/${i}`, url], { stdio: 'ignore' }));
 
-    // each page: an init report, then two heartbeats sealed with rotated keys
-    const done = () => [...sessions.values()].filter(s => s.reports.length >= 3).length === pages.length;
+    // each page: an init report, then a heartbeat sealed with the rotated key
+    const caughtUp = s => s.reports.some(r => r.kind === 'beat' && r.behaviour?.counts.mousemove === 25);
+    const done = () => [...sessions.values()].filter(caughtUp).length === pages.length;
     for (let waited = 0; waited < 30_000 && !done(); waited += 250) await new Promise(r => setTimeout(r, 250));
     browsers.forEach(b => b.kill());
     // Chrome is still closing its profile files for a moment after the kill
@@ -194,10 +199,10 @@ async function e2e() {
         expect(s.worker?.userAgent === s.userAgent && s.iframe?.userAgent === s.userAgent, 'contexts agree on user agent');
         expect(/^[0-9a-f]{14}$/.test(init.challenge?.canvas) && /^[0-9a-f]{14}$/.test(init.challenge?.math), 'challenge answers');
         const all = session.reports.map(r => r.behaviour?.counts).filter(Boolean).at(-1);
-        expect(all.mousemove === 20 && all.click === 1 && all.keydown === 1, `behaviour counts: ${JSON.stringify(all)}`);
-        expect(all.untrusted === 23, `untrusted events: ${all.untrusted}`);
+        expect(all.mousemove === 25 && all.click === 1 && all.keydown === 1, `behaviour counts: ${JSON.stringify(all)}`);
+        expect(all.untrusted === 28, `untrusted events: ${all.untrusted}`);
         const samples = session.reports.map(r => r.behaviour ?? {});
-        expect(samples.reduce((n, b) => n + (b.mouse?.length ?? 0), 0) === 60, 'mouse samples');
+        expect(samples.reduce((n, b) => n + (b.mouse?.length ?? 0), 0) === 75, 'mouse samples');
         expect(samples.reduce((n, b) => n + (b.keys?.length ?? 0), 0) === 2, 'key timing samples');
         expect(JSON.stringify(session.reports).includes('KeyA') === false, 'key identity must not be reported');
         const seen = session.reports.map(r => r.callers ?? r.signals?.callers).filter(Boolean).at(-1);

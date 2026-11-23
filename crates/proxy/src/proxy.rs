@@ -626,13 +626,18 @@ impl ProxyHttp for WafProxy {
             .unwrap_or_default();
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} rules={} action={} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} rules={} action={} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
             ctx.bot.map_or(0, |b| b.score),
             ctx.bot.map_or("-", |b| b.class),
             ctx.signals,
+            match &ctx.sensor {
+                Some(a) if !a.findings.is_empty() => a.finding_names().collect::<Vec<_>>().join("+"),
+                Some(_) => "none".to_string(),
+                None => "-".to_string(),
+            },
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
             ctx.action.unwrap_or("-"),
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
