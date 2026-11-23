@@ -73,8 +73,11 @@ waap:
   mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                 # low: refuse only near-certain attacks
                                       # medium: also likely ones   high: anything suspicious
-  max_body_bytes: 1048576             # bodies are held and inspected up to this size;
-                                      # anything beyond it passes without being read
+  max_body_bytes: 1048576             # bodies are held back and fully taken apart (JSON,
+                                      # XML, forms, base64, ...) up to this size
+  beyond_limit: scan                  # what happens to the rest of a larger body:
+                                      # scan  = read as plain text while it passes through
+                                      # pass  = not read    block = refuse such bodies (413)
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:

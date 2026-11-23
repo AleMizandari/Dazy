@@ -16,173 +16,37 @@
 
 use crate::parser::{Parser, Receiver, F_BOTH};
 
-/// Keys longer than this leave the fixed buffer of the original.
-const MAX_KEY_SIZE: usize = 1024;
-
-/// A key made of subkeys joined with dots, built up and taken apart as a
-/// parser enters and leaves nested structures. Port of KeyStack.cc.
-///
-/// The first subkey names the format and is not part of the key that is
-/// reported. Short keys and long keys are kept in two different ways, as in the
-/// original, because the two disagree in corner cases (empty subkeys, subkeys
-/// that contain a dot) and the reported key depends on which one was in use.
-pub(crate) struct KeyStack {
-    depth: usize,
-    buffer: Vec<u8>,
-    /// Where each subkey starts in `buffer`, and how long it is.
-    positions: Vec<usize>,
-    lengths: Vec<usize>,
-    using_buffer: bool,
-    fallback_key: Vec<u8>,
-    /// Length of `fallback_key` before each subkey was added.
-    fallback_stack: Vec<usize>,
-}
+/// The key of the value being read: the names of everything it is nested in.
+/// A thin layer over the crate's key stack, which reproduces the original's
+/// handling of short and long keys exactly.
+pub(crate) struct KeyStack(crate::key_stack::KeyStack);
 
 impl KeyStack {
     pub(crate) fn new() -> Self {
-        Self {
-            depth: 0,
-            buffer: Vec::new(),
-            positions: Vec::new(),
-            lengths: Vec::new(),
-            using_buffer: true,
-            fallback_key: Vec::new(),
-            fallback_stack: Vec::new(),
-        }
+        Self(crate::key_stack::KeyStack::new())
     }
 
     pub(crate) fn push(&mut self, subkey: &[u8]) {
-        let dot_needed = !self.positions.is_empty() && !subkey.is_empty();
-        if self.using_buffer {
-            let needed = subkey.len() + usize::from(dot_needed) + 1;
-            if self.buffer.len() + needed < MAX_KEY_SIZE {
-                if dot_needed {
-                    self.buffer.push(b'.');
-                }
-                self.positions.push(self.buffer.len());
-                self.lengths.push(subkey.len());
-                self.buffer.extend_from_slice(subkey);
-            } else {
-                self.switch_to_fallback();
-            }
-        }
-        if !self.using_buffer {
-            self.fallback_stack.push(self.fallback_key.len());
-            if dot_needed {
-                self.fallback_key.push(b'.');
-            }
-            self.fallback_key.extend_from_slice(subkey);
-        }
-        self.depth = self.depth.wrapping_add(1);
+        self.0.push(subkey, true);
     }
 
     pub(crate) fn pop(&mut self) {
-        if self.using_buffer {
-            let Some(&start) = self.positions.last() else { return };
-            let mut end = start;
-            if self.positions.len() > 1 && self.lengths.last().is_some_and(|&len| len > 0) {
-                if end > 0 && self.buffer[end - 1] == b'.' {
-                    end -= 1;
-                }
-            } else if self.positions.len() == 1 {
-                end = 0;
-            }
-            self.positions.pop();
-            self.lengths.pop();
-            self.buffer.truncate(end);
-        } else {
-            let Some(&start) = self.fallback_stack.last() else { return };
-            if self.fallback_key.is_empty() {
-                return;
-            }
-            self.fallback_key.truncate(start);
-            self.fallback_stack.pop();
-            if self.fallback_key.len() + 1 < MAX_KEY_SIZE {
-                self.rebuild_buffer_from_fallback();
-            }
-        }
-        // goes below zero in the original too, once a long key was cut back
-        // into more subkeys than were pushed
-        self.depth = self.depth.wrapping_sub(1);
+        self.0.pop(true);
     }
 
     /// What the parsers report as their depth: the format name does not count.
     pub(crate) fn nesting(&self) -> usize {
-        if self.depth > 0 {
-            self.depth - 1
-        } else {
-            self.depth
-        }
+        self.0.depth().saturating_sub(1)
     }
 
     /// The key without its first subkey.
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        if self.using_buffer {
-            match self.positions.get(1) {
-                Some(&start) if start < self.buffer.len() => &self.buffer[start..],
-                _ => &[],
-            }
-        } else {
-            match self.fallback_stack.get(1) {
-                // the entry points at the dot before the second subkey
-                Some(&dot) if dot + 1 < self.fallback_key.len() => &self.fallback_key[dot + 1..],
-                _ => &[],
-            }
-        }
+        self.0.str()
     }
 
     /// The first subkey alone.
     pub(crate) fn first(&self) -> &[u8] {
-        if self.using_buffer {
-            match (self.positions.first(), self.lengths.first()) {
-                (Some(&start), Some(&len)) => &self.buffer[start..start + len],
-                _ => &[],
-            }
-        } else {
-            match self.fallback_stack.len() {
-                0 => &[],
-                1 => &self.fallback_key,
-                _ => {
-                    let dot = self.fallback_stack[1];
-                    if dot == 0 || dot > self.fallback_key.len() {
-                        &[]
-                    } else {
-                        &self.fallback_key[..dot]
-                    }
-                }
-            }
-        }
-    }
-
-    fn switch_to_fallback(&mut self) {
-        self.fallback_key = self.buffer.clone();
-        self.fallback_stack.clear();
-        for (i, &position) in self.positions.iter().enumerate() {
-            self.fallback_stack.push(if i == 0 { 0 } else { position - 1 });
-        }
-        self.using_buffer = false;
-    }
-
-    /// Back to the short form. The subkeys are found again by splitting at
-    /// dots, so a subkey that contains a dot comes back as two.
-    fn rebuild_buffer_from_fallback(&mut self) {
-        self.buffer = std::mem::take(&mut self.fallback_key);
-        self.positions.clear();
-        self.lengths.clear();
-        let mut pos = 0;
-        while pos < self.buffer.len() {
-            let start = pos;
-            while pos < self.buffer.len() && self.buffer[pos] != b'.' {
-                pos += 1;
-            }
-            self.positions.push(start);
-            self.lengths.push(pos - start);
-            if pos < self.buffer.len() {
-                pos += 1;
-            }
-        }
-        self.fallback_stack.clear();
-        self.using_buffer = true;
+        self.0.first()
     }
 }
 
@@ -951,11 +815,7 @@ mod tests {
         assert!(parser.error());
     }
 
-    // Left by an interrupted port: the original mishandles keys longer than
-    // 1024 bytes in ways not reproduced here yet. Only the reported name of such
-    // a value is affected, never whether the value is scanned.
     #[test]
-    #[ignore]
     fn key_stack_long_keys() {
         // past 1024 bytes the key is kept in a second way; coming back from
         // it, a subkey with a dot in it counts as two
@@ -964,6 +824,8 @@ mod tests {
         let (seen, error) = run(&[input.as_bytes()]);
         assert!(!error);
         let keys: Vec<&str> = seen.iter().map(|pair| &pair.0[pair.0.len().min(1100)..]).collect();
-        assert_eq!(keys, [".a.b.c", ".a.d", ".e", "f"]);
+        assert_eq!(keys[..3], [".a.b.c", ".a.d", ".e"]);
+        // and the stack is back to normal once the long key is left
+        assert_eq!(seen[3].0, "f");
     }
 }

@@ -47,6 +47,15 @@ const WINDOWS_1252_HIGH: [u16; 32] = [
     0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
 ];
 
+/// Whether an encoding, named without punctuation and in lower case, writes
+/// ASCII characters as something other than their ASCII bytes.
+pub(crate) fn hides_ascii(name: &[u8]) -> bool {
+    let is = |prefix: &[u8]| name.starts_with(prefix);
+    // IBM code pages are EBCDIC, except the two that are ASCII and Latin-1
+    let ibm = (is(b"ibm") || is(b"cp0") || is(b"ebcdic")) && !matches!(name, b"ibm367" | b"ibm819");
+    is(b"utf7") || is(b"unicode11utf7") || is(b"utf32") || is(b"ucs4") || is(b"ucs2") || is(b"utf16") || ibm
+}
+
 fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
@@ -1331,12 +1340,18 @@ impl Sax {
                     b"utf8" | b"usascii" | b"ascii" | b"iso646us" | b"ansix341968" | b"csascii" | b"cp367" | b"ibm367" => {}
                     b"iso88591" | b"isolatin1" | b"latin1" | b"l1" | b"cp819" | b"ibm819" | b"csisolatin1" | b"isoir100" if !utf16 => self.reread_as(Encoding::Latin1),
                     b"windows1252" | b"cp1252" if !utf16 => self.reread_as(Encoding::Windows1252),
-                    _ => {
-                        // an encoding this port cannot convert
+                    // Encodings in which ASCII is not ASCII: these cannot be read here
+                    _ if utf16 || hides_ascii(&plain) => {
                         self.fatal();
                         self.halt();
                         return false;
                     }
+                    // Any other encoding keeps ASCII where it is, and the markup is
+                    // all ASCII. Reading the rest byte for byte garbles foreign
+                    // letters, which no check depends on, and keeps the document
+                    // from being scanned as raw text, where every tag looks like
+                    // an attack.
+                    _ => self.reread_as(Encoding::Latin1),
                 }
                 true
             }
@@ -2669,7 +2684,12 @@ mod tests {
             (b"<?xml version=\"1.0\" encoding=\"CP1252\" standalone=\"yes\"?><a>\x8a</a>", &[b"a=\xc5\xa0"], false),
             (b"<?xml version=\"1.0\" encoding=\"US-ASCII\"?><a>t</a>", &[b"a=t"], false),
             (b"<?xml version='1.0' encoding='UTF-8' standalone='no'?><a>t\xc3\xa9</a>", &[b"a=t\xc3\xa9"], false),
-            (b"<?xml version=\"1.0\" encoding=\"bogus\"?><a>t</a>", &[], true),
+            // Not as libxml2, on purpose: it refuses a name it cannot convert, which
+            // would leave the document to be scanned as raw text. See `hides_ascii`.
+            (b"<?xml version=\"1.0\" encoding=\"bogus\"?><a>t</a>", &[b"a=t"], false),
+            (b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>t</a>", &[b"a=t"], false),
+            (b"<?xml version=\"1.0\" encoding=\"UTF-7\"?><a>t</a>", &[], true),
+            (b"<?xml version=\"1.0\" encoding=\"IBM037\"?><a>t</a>", &[], true),
             (b"<?xml version=\"1.1\"?><a>t</a>", &[b"a=t"], false),
             (b"<?xml?><a>t</a>", &[b"a=t"], false),
             (b"<?XML version=\"1.0\"?><a>t</a>", &[b"a=t"], false),

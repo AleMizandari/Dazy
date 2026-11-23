@@ -4,8 +4,13 @@
 //!
 //! Not here yet, and therefore different from open-appsec: nothing is learned
 //! from the site's own traffic, so the score of a request is the model's raw
-//! score of its worst value. The `Authorization` header is scanned as plain
-//! text, without decoding Basic credentials or tokens.
+//! score of its worst value.
+//!
+//! Where this goes further than the original, each on purpose:
+//! - a form body with a single field is read as a field, so its name is known;
+//! - `Authorization: Basic` credentials are decoded and scanned;
+//! - an XML body in an encoding that hides ASCII (UTF-7, UTF-32, EBCDIC) is
+//!   reported as an evasion instead of being left unread.
 
 use crate::deep_parser::{ContentType, DeepParser, RequestInfo, ValueContext, ValueReceiver};
 use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
@@ -139,15 +144,18 @@ impl Sink<'_> {
 
 impl Sink<'_> {
     /// Something that needs no scoring to be called an attack.
-    fn report_certain(&mut self, location: &str, param: &str, keyword: &str, attack_type: &str) {
+    fn report_certain(&mut self, location: &str, param: &str, keyword: &str, attack_type: &str, score: f64) {
         let excepted = self.exceptions.iter().any(|e| {
             e.indicators.is_empty() && e.location.as_deref().is_none_or(|l| l == location) && e.param.as_deref().is_none_or(|p| p == param)
         });
         if excepted || self.tuning.disabled_attack_types.contains(attack_type) || self.tuning.disabled_indicators.contains(keyword) {
             return;
         }
+        if self.best.as_ref().is_some_and(|best| best.finding.score >= score) {
+            return;
+        }
         let finding = Finding {
-            score: 10.0,
+            score,
             keywords: vec![keyword.to_string()],
             combinations: Vec::new(),
             patterns: Vec::new(),
@@ -179,7 +187,7 @@ impl ValueReceiver for Sink<'_> {
         // The XML parser reports this in place of an external entity declaration:
         // a document that pulls in files or addresses is an attack in itself
         if value == XML_ENTITY_MARKER {
-            self.report_certain(&location, &param, "xml_entity", "XML External Entity");
+            self.report_certain(&location, &param, "xml_entity", "XML External Entity", 10.0);
             return 0;
         }
 
@@ -239,6 +247,66 @@ pub fn detect_content_type(value: &[u8]) -> ContentType {
     }
 }
 
+/// Base64 in either alphabet, with or without padding. `None` if it is not base64.
+fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+    let text: Vec<u8> = text.iter().copied().filter(|c| !c.is_ascii_whitespace() && *c != b'=').collect();
+    if text.is_empty() || text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in text {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The name of the encoding an XML document says it is in, without punctuation
+/// and in lower case.
+fn declared_xml_encoding(start: &[u8]) -> Option<Vec<u8>> {
+    let head = &start[..start.len().min(200)];
+    let declaration = &head[..head.windows(2).position(|w| w == b"?>")?];
+    let at = declaration.windows(8).position(|w| w.eq_ignore_ascii_case(b"encoding"))?;
+    let rest = &declaration[at + 8..];
+    let quote = rest.iter().position(|c| matches!(c, b'"' | b'\''))?;
+    let name = &rest[quote + 1..];
+    let end = name.iter().position(|c| *c == rest[quote])?;
+    Some(name[..end].iter().filter(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect())
+}
+
+/// Whether a body is XML written so that its tags are not ASCII bytes. The XML
+/// parser here does not read these encodings, and nothing legitimate sends them
+/// over HTTP, while they are a known way to walk an attack past a scanner.
+fn hides_as_xml(body: &[u8]) -> bool {
+    let start = &body[..body.len().min(4)];
+    let utf32 = matches!(start, [0, 0, 0xfe, 0xff] | [0xff, 0xfe, 0, 0] | [0, 0, 0, b'<'] | [b'<', 0, 0, 0]);
+    let ebcdic = start == [0x4c, 0x6f, 0xa7, 0x94];
+    let utf7 = start.starts_with(b"+/v") || body.starts_with(b"+ADw-");
+    if utf32 || ebcdic || utf7 {
+        return true;
+    }
+    let text = body.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(body);
+    let text = &text[text.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(text.len())..];
+    if !text.starts_with(b"<?xml") {
+        return false;
+    }
+    // UTF-16 is read by the XML parser; everything else that hides ASCII is not
+    declared_xml_encoding(text).is_some_and(|name| crate::parsers::xml::hides_ascii(&name) && !name.starts_with(b"utf16") && !name.starts_with(b"ucs2"))
+}
+
 /// `%41` to `A`, where the text is URL-encoded at all. A plus sign stays a plus.
 fn decode_percent(text: &[u8]) -> Vec<u8> {
     if !check_url_encoded(text) {
@@ -271,6 +339,8 @@ pub struct Inspector<'a> {
     content_type: ContentType,
     body: Option<ParserRaw>,
     body_len: usize,
+    /// A form body is kept whole: how it is read depends on all of it.
+    form: Vec<u8>,
     /// The whole request is excepted.
     skip: bool,
 }
@@ -288,6 +358,7 @@ impl<'a> Inspector<'a> {
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
+            form: Vec::new(),
             skip,
         }
     }
@@ -357,6 +428,37 @@ impl<'a> Inspector<'a> {
         self.deep.key.pop(true);
     }
 
+    /// Credentials. A token is opaque and left alone unless it is a JWT that
+    /// claims to need no signature; Basic credentials are decoded first, since a
+    /// user name is as good a place for an attack as any form field.
+    fn authorization(&mut self, name: &[u8], value: &[u8]) {
+        let scheme = |prefix: &str| starts_with_ignoring_case(value, prefix).then(|| &value[prefix.len()..]);
+        if let Some(token) = scheme("bearer ") {
+            let Some(dot) = token.iter().position(|c| *c == b'.') else {
+                return;
+            };
+            match decode_base64(&token[..dot]).filter(|header| !header.is_empty()) {
+                Some(header) => {
+                    static UNSIGNED: std::sync::LazyLock<crate::regex::Single> =
+                        std::sync::LazyLock::new(|| crate::regex::Single::new(r#""alg"\s*:\s*"none""#).expect("built-in expression compiles"));
+                    if UNSIGNED.has_match(&header.to_ascii_lowercase()) {
+                        self.sink.report_certain("header", &String::from_utf8_lossy(name), "alg:none", "JWT", 9.0);
+                    }
+                }
+                None => self.header_value(name, value),
+            }
+        } else if let Some(token) = scheme("negotiate ") {
+            if decode_base64(token).is_none() {
+                self.header_value(name, value);
+            }
+        } else if let Some(credentials) = scheme("basic ") {
+            match decode_base64(credentials) {
+                Some(decoded) => self.header_value(name, &decoded),
+                None => self.header_value(name, value),
+            }
+        }
+    }
+
     /// A value of the shape its header normally has is not worth scanning.
     fn is_clean(&self, name: &[u8], value: &[u8]) -> bool {
         self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_match(value))
@@ -377,7 +479,7 @@ impl<'a> Inspector<'a> {
                 self.uri(value, "referer");
             }
         } else if same_name(name, "authorization") {
-            self.header_value(name, value);
+            self.authorization(name, value);
         } else if self.is_clean(name, value) {
             // nothing to do
         } else if same_name(name, "user-agent") {
@@ -434,6 +536,14 @@ impl<'a> Inspector<'a> {
         if self.skip || data.is_empty() {
             return;
         }
+        if self.body_len == 0 && matches!(self.content_type, ContentType::Xml | ContentType::Html | ContentType::Unknown) && hides_as_xml(data) {
+            self.sink.report_certain("body", "", "xml_encoding", "Evasion Techniques", 9.0);
+        }
+        if self.content_type == ContentType::UrlEncoded {
+            self.form.extend_from_slice(data);
+            self.body_len += data.len();
+            return;
+        }
         let mut parser = self.body.take().unwrap_or_else(|| ParserRaw::new(0, b"body"));
         parser.push(data, &mut self.deep.receiver(&mut self.sink));
         self.body = Some(parser);
@@ -442,6 +552,23 @@ impl<'a> Inspector<'a> {
 
     /// The body is complete.
     pub fn end_body(&mut self) {
+        let form = std::mem::take(&mut self.form);
+        if !form.is_empty() {
+            // `name=value` alone: the original scans such a body as one piece and
+            // never learns the field's name. Read it as the one-field form it is.
+            let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
+            let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
+            if one_field {
+                self.deep.key.push(b"body", true);
+                let decode = check_url_encoded(&form) && !test_url_bad_utf8_evasion(&form);
+                self.feed(&mut ParserUrlEncode::new(0, b'&', decode, true), &form);
+                self.deep.key.pop(true);
+            } else {
+                let mut parser = ParserRaw::new(0, b"body");
+                parser.push(&form, &mut self.deep.receiver(&mut self.sink));
+                self.body = Some(parser);
+            }
+        }
         if let Some(mut parser) = self.body.take() {
             parser.finish(&mut self.deep.receiver(&mut self.sink));
             if self.content_type != ContentType::Unknown && self.body_len > 0 {
@@ -540,6 +667,10 @@ mod tests {
             ("/api/orders", vec![json], Some(br#"{"items":[{"sku":"A-1001","qty":2}],"note":"Leave at the door, please.","coupon":null}"#)),
             ("/login", vec![form], Some(b"email=jane.doe%40example.com&password=correct+horse+battery+staple&remember=on")),
             ("/api/profile", vec![json], Some(br#"{"name":"Jane O'Neil","bio":"I <3 hiking & photography","site":"https://jane.example/about?ref=profile"}"#)),
+            ("/newsletter", vec![form], Some(b"email=jane.doe%40example.com")),
+            ("/account", vec![("Authorization", "Basic amFuZS5kb2VAZXhhbXBsZS5jb206Y29ycmVjdCBob3JzZSBiYXR0ZXJ5")], None),
+            ("/api/me", vec![("Authorization", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")], None),
+            ("/feed", vec![("Content-Type", "application/xml")], Some(b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><feed><title>news</title></feed>")),
         ];
         for (uri, headers, body) in cases {
             let hit = inspect(m, t, uri, &headers, body);
@@ -569,6 +700,12 @@ mod tests {
             ("base64 in json", "/api/run", vec![json], Some(br#"{"cmd":"OyBjYXQgL2V0Yy9wYXNzd2QgfCBuYyBhdHRhY2tlci5leGFtcGxlIDQ0NDQ="}"#), "body"),
             ("xml body", "/soap", vec![xml], Some(b"<order><note>1' OR '1'='1' -- </note></order>"), "body"),
             ("xml external entity", "/soap", vec![xml], Some(b"<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>"), "body"),
+            ("one-field form", "/cms/save", vec![form], Some(b"title=%3Cscript%3Ealert(document.cookie)%3C/script%3E"), "body"),
+            ("basic credentials", "/", vec![("Authorization", "Basic YWRtaW4nIE9SICcxJz0nMScgLS0gOng=")], None, "header"),
+            ("unsigned token", "/", vec![("Authorization", "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.")], None, "header"),
+            ("xml in utf-7", "/soap", vec![xml], Some(b"<?xml version=\"1.0\" encoding=\"UTF-7\"?><a>+ADw-script+AD4-alert(1)+ADw-/script+AD4-</a>"), "body"),
+            ("xml in utf-32", "/soap", vec![xml], Some(b"\x00\x00\xfe\xff\x00\x00\x00<\x00\x00\x00a\x00\x00\x00>"), "body"),
+            ("xml in ebcdic", "/soap", vec![xml], Some(b"<?xml version='1.0' encoding='IBM037'?><a>x</a>"), "body"),
             ("multipart field", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--XyZ--\r\n"), "body"),
         ];
         let mut missed = Vec::new();
@@ -601,6 +738,10 @@ mod tests {
             r#"{"path":"/products","location":"url_param","param":"id"}"#,
             r#"{"param":"id"}"#,
         ] {
+            assert!(hides_as_xml(b"<?xml version=\"1.0\" encoding=\"utf-7\"?>") && !hides_as_xml(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>"));
+            assert!(!hides_as_xml(b"<a>plain</a>") && !hides_as_xml(b"{\"json\":1}") && !hides_as_xml(b"<?xml version=\"1.0\" encoding=\"ibm819\"?>"));
+            assert_eq!(decode_base64(b"YWRtaW46eA==").as_deref(), Some(&b"admin:x"[..]));
+            assert_eq!(decode_base64(b"not base64!"), None);
             let tuned = leak(&format!(r#"{{"exceptions":[{exception}]}}"#));
             tuned.check(m).unwrap();
             assert_eq!(inspect(m, tuned, attack, &[], None), None, "{exception}");

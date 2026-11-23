@@ -29,6 +29,24 @@ pub enum Sensitivity {
     High,
 }
 
+/// What happens to the part of a body that lies past `max_body_bytes`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeyondLimit {
+    /// It is scanned as plain text, piece by piece as it arrives. Costs time on
+    /// large uploads, and does not see into nested formats.
+    #[default]
+    Scan,
+    /// It passes unread.
+    Pass,
+    /// Bodies that large are refused with 413.
+    Block,
+}
+
+/// How much of the previous piece is looked at again together with the next, so
+/// an attack cut in two by a piece boundary is still seen whole.
+pub const TAIL_OVERLAP: usize = 2048;
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct WaapConfig {
@@ -38,9 +56,11 @@ pub struct WaapConfig {
     pub mode: Mode,
     #[serde(default)]
     pub sensitivity: Sensitivity,
-    /// Request bodies are inspected up to this size; the rest passes unread.
+    /// Request bodies are held back and fully taken apart up to this size.
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
+    #[serde(default)]
+    pub beyond_limit: BeyondLimit,
     /// Kinds of attack to leave alone, by the model's names, e.g. "SQL Injection".
     #[serde(default)]
     pub disabled_attack_types: Vec<String>,
@@ -87,6 +107,7 @@ pub struct Waap {
     pub mode: Mode,
     sensitivity: Sensitivity,
     pub max_body_bytes: usize,
+    pub beyond_limit: BeyondLimit,
 }
 
 impl Waap {
@@ -98,7 +119,7 @@ impl Waap {
             exceptions: cfg.exceptions.clone(),
         };
         tuning.check(&model).map_err(|e| format!("waap: {e}"))?;
-        Ok(Self { model, tuning, mode: cfg.mode, sensitivity: cfg.sensitivity, max_body_bytes: cfg.max_body_bytes })
+        Ok(Self { model, tuning, mode: cfg.mode, sensitivity: cfg.sensitivity, max_body_bytes: cfg.max_body_bytes, beyond_limit: cfg.beyond_limit })
     }
 
     pub fn model_version(&self) -> &str {

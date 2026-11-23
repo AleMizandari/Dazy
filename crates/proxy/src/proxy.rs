@@ -3,7 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
-use crate::waap::{Mode as WaapMode, Verdict as WaapVerdict, Waap};
+use crate::waap::{BeyondLimit, Mode as WaapMode, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -79,6 +79,10 @@ pub struct Ctx {
     /// The request body, held back until it has been inspected. `None` once it
     /// was let through, or when bodies are not inspected.
     waf_body: Option<Vec<u8>>,
+    /// Past the size limit: the end of what was last forwarded, to be scanned
+    /// again together with the next piece.
+    waf_tail: Option<Vec<u8>>,
+    is_api: bool,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -276,6 +280,121 @@ impl WafProxy {
     }
 }
 
+impl WafProxy {
+    /// Acts on what was found in a piece of the request body: the rules get a
+    /// second look, now that `waf.*` describes the body, and then the inspection
+    /// itself decides.
+    fn judge_body(&self, session: &Session, ctx: &mut Ctx, waap: &Waap, found: Option<WaapVerdict>) -> Result<()> {
+        let Some(found) = found else {
+            return Ok(());
+        };
+        let refuse = ctx.waf_prevent && waap.refuses(found.threat);
+        if ctx.waf.as_ref().is_none_or(|known| found.score > known.score) {
+            ctx.waf = Some(found);
+        }
+        match self.rules_after_body(session, ctx) {
+            Some(Flow::Stop) => {
+                ctx.action = Some("blocked");
+                return Error::e_explain(ErrorType::HTTPStatus(403), "request body refused by a rule");
+            }
+            // an allow rule
+            Some(Flow::Continue) => {
+                ctx.action = Some("allowed");
+                ctx.waf_prevent = false;
+                ctx.waf_tail = None;
+                return Ok(());
+            }
+            None => {}
+        }
+        if refuse {
+            ctx.action = Some("waf-blocked");
+            return Error::e_explain(ErrorType::HTTPStatus(403), "request body refused by content inspection");
+        }
+        Ok(())
+    }
+
+    /// Runs the rules again for a request whose body turned out suspicious. By
+    /// now the request is on its way to the backend, so only `block`, `allow`
+    /// and `log` can still act: `Stop` for a block, `Continue` for an allow.
+    /// A block answers with 403 whatever status the rule names.
+    fn rules_after_body(&self, session: &Session, ctx: &mut Ctx) -> Option<Flow> {
+        let policy = self.policy.as_ref()?.load();
+        let req = session.req_header();
+        let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let cookies = cookies(req);
+        let tls = client_info(session);
+        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
+        let waf = ctx.waf.clone();
+        let waf_attack_types: Vec<&str> = waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
+        let facts = Facts {
+            host: strip_port(request_host(req).unwrap_or("")),
+            method: req.method.as_str(),
+            uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
+            path: req.uri.path(),
+            query: req.uri.query().unwrap_or(""),
+            version: match req.version {
+                http::Version::HTTP_2 => "HTTP/2",
+                http::Version::HTTP_10 => "HTTP/1.0",
+                http::Version::HTTP_3 => "HTTP/3",
+                _ => "HTTP/1.1",
+            },
+            user_agent: header(http::header::USER_AGENT),
+            referer: header(http::header::REFERER),
+            cookie: &cookies,
+            headers: &req.headers,
+            ssl: is_tls(session),
+            is_api: ctx.is_api,
+            ip: client_ip.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical()),
+            ip_info: ctx.ip.as_ref().map(ip_facts),
+            bot_score: ctx.bot.map_or(0, |b| b.score),
+            bot_class: ctx.bot.map_or("", |b| b.class),
+            ja3: tls.map_or("", |t| &t.ja3),
+            ja4: tls.map_or("", |t| &t.ja4),
+            h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
+            sensor_status: match (&ctx.sensor, &ctx.sid) {
+                (Some(assessment), _) => assessment.outcome.name(),
+                (None, Some(_)) => "pending",
+                (None, None) => "none",
+            },
+            sensor_findings: &sensor_findings,
+            waf_score: waf.as_ref().map_or(0, |w| w.score),
+            waf_threat: waf.as_ref().map_or("none", |w| w.threat.name()),
+            waf_attack_types: &waf_attack_types,
+            waf_location: waf.as_ref().map_or("", |w| w.location.as_str()),
+        };
+        let matched = &mut ctx.matched_rules;
+        let mut decision = None;
+        policy.rules.evaluate(&facts, |index, rule| {
+            let action = &policy.actions[index];
+            // a rule that already matched on the headers alone has had its say
+            let again = matched.split(',').any(|id| id == rule.id);
+            if !again && matches!(action, Action::Block(_) | Action::Allow | Action::Log) {
+                if !matched.is_empty() {
+                    matched.push(',');
+                }
+                matched.push_str(&rule.id);
+            }
+            match action {
+                Action::Block(_) if !again => {
+                    decision = Some(Flow::Stop);
+                    Flow::Stop
+                }
+                Action::Allow => {
+                    decision = Some(Flow::Continue);
+                    Flow::Stop
+                }
+                Action::Log if !again => {
+                    info!("rule {} matched on the body: {} \"{} {}{}\" waf={}/{}", rule.id, facts.ip, facts.method, facts.host, facts.uri, facts.waf_score, facts.waf_threat);
+                    Flow::Continue
+                }
+                _ => Flow::Continue,
+            }
+        });
+        decision
+    }
+}
+
 fn request_host(req: &RequestHeader) -> Option<&str> {
     // HTTP/2 carries the host in :authority (the URI), HTTP/1 in the Host header
     req.uri
@@ -352,6 +471,7 @@ impl ProxyHttp for WafProxy {
             .cloned();
         let is_api = site.as_ref().is_some_and(|s| s.api.covers(req.uri.path()));
 
+        ctx.is_api = is_api;
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
         let mut verdict = if is_api {
             bot::classify_api(user_agent, client_info(session))
@@ -518,6 +638,7 @@ impl ProxyHttp for WafProxy {
                     // an allow rule also lets the content through unjudged
                     ctx.waf_prevent = false;
                     ctx.waf_body = None;
+                    ctx.waf_tail = None;
                 }
                 None => {}
             }
@@ -657,7 +778,10 @@ impl ProxyHttp for WafProxy {
 
         // The body is held back until it has been inspected: a backend that has
         // already read an attack cannot be protected from it any more.
-        if let (Some(waap), Some(mut held)) = (&self.waap, ctx.waf_body.take()) {
+        let Some(waap) = &self.waap else {
+            return Ok(());
+        };
+        if let Some(mut held) = ctx.waf_body.take() {
             if let Some(chunk) = body.take() {
                 held.extend_from_slice(&chunk);
             }
@@ -668,21 +792,32 @@ impl ProxyHttp for WafProxy {
                 *body = Some(Bytes::new());
                 return Ok(());
             }
-            if !held.is_empty() {
-                let req = session.req_header();
-                let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-                // Past the size limit only the beginning is judged; the rest follows unread
-                let inspected = &held[..held.len().min(waap.max_body_bytes)];
-                let found = waap.inspect_body(req.uri.path(), content_type, inspected);
-                let refuse = ctx.waf_prevent && found.as_ref().is_some_and(|f| waap.refuses(f.threat));
-                if found.as_ref().is_some_and(|f| ctx.waf.as_ref().is_none_or(|known| f.score > known.score)) {
-                    ctx.waf = found;
-                }
-                if refuse {
-                    ctx.action = Some("waf-blocked");
-                    return Error::e_explain(ErrorType::HTTPStatus(403), "request body refused by content inspection");
-                }
-                *body = Some(Bytes::from(held));
+            if held.is_empty() {
+                return Ok(());
+            }
+            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Block {
+                ctx.action = Some("waf-too-large");
+                return Error::e_explain(ErrorType::HTTPStatus(413), "request body larger than content inspection allows");
+            }
+            let req = session.req_header();
+            let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
+            let found = waap.inspect_body(req.uri.path(), content_type, &held);
+            self.judge_body(session, ctx, waap, found)?;
+            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
+                ctx.waf_tail = Some(held[held.len().saturating_sub(TAIL_OVERLAP)..].to_vec());
+            }
+            *body = Some(Bytes::from(held));
+        } else if let Some(mut window) = ctx.waf_tail.take() {
+            // Past the limit nothing is held back any more: each piece is scanned
+            // as it comes, together with the end of the one before it.
+            if let Some(chunk) = body.as_ref().filter(|chunk| !chunk.is_empty()) {
+                window.extend_from_slice(chunk);
+                let found = waap.inspect_body(session.req_header().uri.path(), None, &window);
+                self.judge_body(session, ctx, waap, found)?;
+                window.drain(..window.len().saturating_sub(TAIL_OVERLAP));
+            }
+            if !end_of_stream {
+                ctx.waf_tail = Some(window);
             }
         }
         Ok(())
