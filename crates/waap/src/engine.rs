@@ -402,7 +402,8 @@ impl Sink<'_> {
         // a probe for a known path asks for that path, not for a static file
         // in a folder of the same name
         let probe_only = finding.attack_types.iter().all(|kind| kind == "Vulnerability Scanning");
-        if probe_only && location == "url" && (extra::static_asset_path(value) || extra::bare_system_folder(value)) {
+        let path_like = location == "url" || location == "referer";
+        if probe_only && path_like && (extra::static_asset_path(value) || extra::bare_system_folder(value)) {
             return;
         }
         let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD.max(self.floor);
@@ -505,6 +506,10 @@ impl ValueReceiver for Sink<'_> {
             self.judge(key, &location, &param, false, None);
         }
 
+        // what a browser sends for a link's `ping` attribute
+        if is("body") && context.depth == 0 && value.trim_ascii_end().strip_suffix(b"\0").unwrap_or(value).eq_ignore_ascii_case(b"PING") {
+            return 0;
+        }
         if let Some(parts) = extra::parts(value).filter(|_| !context.is_binary_data) {
             for part in parts {
                 self.judge(&part, &location, &param, false, None);
@@ -1002,6 +1007,7 @@ mod tests {
             ("application/json", Json), ("application/vnd.api+json", Unknown), ("text/json", Json), ("application/xml", Xml),
             ("image/svg+xml", Xml), ("text/html", Html), ("multipart/form-data", MultipartForm),
             ("application/x-www-form-urlencoded", UrlEncoded), ("application/graphql", Gql), ("text/plain", Unknown), ("nonsense", Unknown),
+            ("application/x-protobuf", Unknown),
         ] {
             assert_eq!(detect_content_type(value.as_bytes()), expected, "{value}");
         }
@@ -1026,6 +1032,13 @@ mod tests {
             ("/account", vec![("Authorization", "Basic amFuZS5kb2VAZXhhbXBsZS5jb206Y29ycmVjdCBob3JzZSBiYXR0ZXJ5")], None),
             ("/api/me", vec![("Authorization", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")], None),
             ("/feed", vec![("Content-Type", "application/xml")], Some(b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><feed><title>news</title></feed>")),
+            // what browsers and their scripts send on their own
+            ("/csp", vec![("Content-Type", "application/csp-report")], Some(br#"{"csp-report":{"document-uri":"https://shop.example/","original-policy":"default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.example; img-src data: https:; report-uri /csp","blocked-uri":"inline"}}"#)),
+            ("/rb_bf123", vec![("Content-Type", "text/plain")], Some(b"$a=1%7C2%7C_event_%7C17283%7C_sr_%7Ctype%7Cinit$rId=RID_-37$tvn=%2Fi18n%2Fsearch.jsp$tvm=i1%3Bk0%3Bh0")),
+            ("/ping", vec![("Content-Type", "text/ping")], Some(b"PING")),
+            ("/etc.clientlibs/site/clientlibs/main.min.css", vec![], None),
+            ("/track", vec![json], Some(br#"{"selector":"//*[@id='nav-flyout-signin']/a/span","filters":"{'genders':['facet_a','facet_b']}"}"#)),
+            ("/", vec![("Cookie", "sbjs_current_add=fd%3D2024-10-14%7C%7C%7Cep%3Dhttps%3A%2F%2Fshop.example%2F%3Fs%3Dx%26post_type%3Dproduct; checkout_session_token=s747x4cKcqZlo6E8q8ekVjni1BiRjposaPrOI/rd7H4fbxmHwOj9wbm4ihMZHi3/sh/KVrclxNCWFYo9k13Em1EgdflOonyx")], None),
         ];
         for (uri, headers, body) in cases {
             let hit = inspect(m, t, uri, &headers, body);
@@ -1062,6 +1075,13 @@ mod tests {
             ("xml in utf-32", "/soap", vec![xml], Some(b"\x00\x00\xfe\xff\x00\x00\x00<\x00\x00\x00a\x00\x00\x00>"), "body"),
             ("xml in ebcdic", "/soap", vec![xml], Some(b"<?xml version='1.0' encoding='IBM037'?><a>x</a>"), "body"),
             ("multipart field", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--XyZ--\r\n"), "body"),
+            // the formats judged in parts or let through still carry attacks
+            ("beacon field", "/rb_bf1", vec![("Content-Type", "text/plain")], Some(b"$a=1$tvn=1' UNION SELECT password FROM users--$rid=2"), "body"),
+            ("python literal", "/api", vec![json], Some(br#"{"filters":"{'q':['<script>alert(document.cookie)</script>']}"}"#), "body"),
+            ("csp report script", "/csp", vec![("Content-Type", "application/csp-report")], Some(br#"{"csp-report":{"original-policy":"default-src 'self'; <script>alert(document.cookie)</script>"}}"#), "body"),
+            ("protobuf text", "/rpc", vec![("Content-Type", "application/x-protobuf")], Some(b"\x0a\x2e' UNION SELECT username,password FROM users--\x12\x02ab"), "body"),
+            ("path traversal for a style sheet", "/static/..%2f..%2f..%2fetc%2fpasswd%00.css", vec![], None, "url"),
+            ("token-like cookie", "/", vec![("Cookie", "session=1'+UNION+SELECT+username,password+FROM+users--")], None, "cookie"),
         ];
         let mut missed = Vec::new();
         for (what, uri, headers, body, location) in cases {
