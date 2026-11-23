@@ -3,7 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
-use crate::waap::{BeyondLimit, Mode as WaapMode, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
+use crate::waap::{BeyondLimit, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap, TAIL_OVERLAP};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
+use waf_shield::{Decision as ShieldDecision, Request as ShieldRequest, Shield};
 
 pub struct Site {
     /// Its first host name.
@@ -46,6 +47,8 @@ pub struct WafProxy {
     /// Swapped as a whole when the rules file changes.
     pub policy: Option<Arc<ArcSwap<Policy>>>,
     pub sensor: Option<Arc<Sensor>>,
+    /// The first line: floods are turned away here, before anything costly runs.
+    pub shield: Option<Arc<Shield>>,
     pub waap: Option<Arc<Waap>>,
     pub limiter: Arc<RateLimiter>,
 }
@@ -85,6 +88,10 @@ pub struct Ctx {
     /// again together with the next piece.
     waf_tail: Option<Vec<u8>>,
     is_api: bool,
+    /// Why the shield stopped or challenged the request, for the log.
+    shield: Option<&'static str>,
+    /// Whether content inspection looked at this request, and if not, why.
+    waf_selection: Option<Selection>,
     /// Site name and client address, as content inspection's learning knows them.
     waf_site: String,
     waf_source: String,
@@ -300,19 +307,18 @@ impl WafProxy {
         if ctx.waf.as_ref().is_none_or(|known| found.score > known.score) {
             ctx.waf = Some(found);
         }
-        match self.rules_after_body(session, ctx) {
-            Some(Flow::Stop) => {
+        match self.run_rules(session, ctx, Phase::Body) {
+            Some(Outcome::Refuse(..)) => {
                 ctx.action = Some("blocked");
                 return Error::e_explain(ErrorType::HTTPStatus(403), "request body refused by a rule");
             }
-            // an allow rule
-            Some(Flow::Continue) => {
+            Some(Outcome::Allow) => {
                 ctx.action = Some("allowed");
                 ctx.waf_prevent = false;
                 ctx.waf_tail = None;
                 return Ok(());
             }
-            None => {}
+            _ => {}
         }
         if refuse {
             ctx.action = Some("waf-blocked");
@@ -321,12 +327,14 @@ impl WafProxy {
         Ok(())
     }
 
-    /// Runs the rules again for a request whose body turned out suspicious. By
-    /// now the request is on its way to the backend, so only `block`, `allow`
-    /// and `log` can still act: `Stop` for a block, `Continue` for an allow.
-    /// A block answers with 403 whatever status the rule names.
-    fn rules_after_body(&self, session: &Session, ctx: &mut Ctx) -> Option<Flow> {
+    /// Runs the rules of one phase and returns what the first deciding rule
+    /// decided. Rules that only count or log let the next rule run.
+    fn run_rules(&self, session: &Session, ctx: &mut Ctx, phase: Phase) -> Option<Outcome> {
         let policy = self.policy.as_ref()?.load();
+        let wanted = |uses_waf: bool| if phase == Phase::Before { !uses_waf } else { uses_waf };
+        if !policy.rules.rules().iter().any(|rule| wanted(rule.uses_waf)) {
+            return None;
+        }
         let req = session.req_header();
         let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
         let cookies = cookies(req);
@@ -372,35 +380,144 @@ impl WafProxy {
             waf_location: waf.as_ref().map_or("", |w| w.location.as_str()),
         };
         let matched = &mut ctx.matched_rules;
-        let mut decision = None;
+        let mut outcome = None;
         policy.rules.evaluate(&facts, |index, rule| {
-            let action = &policy.actions[index];
-            // a rule that already matched on the headers alone has had its say
-            let again = matched.split(',').any(|id| id == rule.id);
-            if !again && matches!(action, Action::Block(_) | Action::Allow | Action::Log) {
-                if !matched.is_empty() {
-                    matched.push(',');
-                }
-                matched.push_str(&rule.id);
+            if !wanted(rule.uses_waf) {
+                return Flow::Continue;
             }
+            let action = &policy.actions[index];
+            // past the head, only what can still act on a request in flight
+            if phase == Phase::Body && !matches!(action, Action::Block(_) | Action::Allow | Action::Log) {
+                return Flow::Continue;
+            }
+            if !matched.is_empty() {
+                matched.push(',');
+            }
+            matched.push_str(&rule.id);
             match action {
-                Action::Block(_) if !again => {
-                    decision = Some(Flow::Stop);
+                Action::Block(block) => {
+                    outcome = Some(Outcome::Refuse("blocked", block.status, block.body.clone(), None));
                     Flow::Stop
                 }
                 Action::Allow => {
-                    decision = Some(Flow::Continue);
+                    outcome = Some(Outcome::Allow);
                     Flow::Stop
                 }
-                Action::Log if !again => {
-                    info!("rule {} matched on the body: {} \"{} {}{}\" waf={}/{}", rule.id, facts.ip, facts.method, facts.host, facts.uri, facts.waf_score, facts.waf_threat);
+                Action::Log => {
+                    info!(
+                        "rule {} matched: {} \"{} {}{}\" bot={}/{} waf={}/{}",
+                        rule.id, facts.ip, facts.method, facts.host, facts.uri, facts.bot_score, facts.bot_class, facts.waf_score, facts.waf_threat
+                    );
                     Flow::Continue
                 }
-                _ => Flow::Continue,
+                Action::Challenge(mode) => {
+                    let passed = self
+                        .sensor
+                        .as_ref()
+                        .is_some_and(|s| s.challenge().has_pass(facts.cookie, facts.host, facts.ja4, facts.user_agent));
+                    if passed {
+                        Flow::Continue
+                    } else {
+                        outcome = Some(Outcome::Challenge(*mode));
+                        Flow::Stop
+                    }
+                }
+                Action::RateLimit(rl) => {
+                    let key = rl.key(&self.limiter, &rule.id, &facts);
+                    match self.limiter.check(key, &rl.limit) {
+                        Decision::Allow => Flow::Continue,
+                        Decision::Limited { retry_after } => {
+                            outcome = Some(Outcome::Refuse("rate-limited", rl.status, String::new(), Some(retry_after)));
+                            Flow::Stop
+                        }
+                    }
+                }
             }
         });
-        decision
+        outcome
     }
+
+    /// Answers a request the rules decided on. True if a response was sent.
+    async fn act_on(&self, session: &mut Session, ctx: &mut Ctx, outcome: Option<Outcome>) -> Result<bool> {
+        match outcome {
+            Some(Outcome::Refuse(label, status, body, retry_after)) => {
+                ctx.action = Some(label);
+                let mut headers = vec![(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
+                if let Some(retry_after) = retry_after {
+                    headers.push((http::header::RETRY_AFTER, retry_seconds(retry_after)));
+                }
+                respond(session, status, &headers, Bytes::from(body)).await?;
+                Ok(true)
+            }
+            Some(Outcome::Challenge(mode)) => {
+                let (is_api, score) = (ctx.is_api, ctx.bot.map_or(0, |b| b.score));
+                self.challenge(session, ctx, mode, is_api, score).await?;
+                Ok(true)
+            }
+            Some(Outcome::Allow) => {
+                ctx.action = Some("allowed");
+                // an allow rule also lets the content through unjudged
+                ctx.waf_prevent = false;
+                ctx.waf_body = None;
+                ctx.waf_tail = None;
+                ctx.waf_selection = Some(Selection::Skip("allowed"));
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The shield's verdict on a request. True if a response was sent.
+    async fn shield(&self, session: &mut Session, ctx: &mut Ctx, shield: &Shield, site: &str) -> Result<bool> {
+        let req = session.req_header();
+        let path = req.uri.path();
+        let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
+        let ja4 = client_info(session).map(|info| info.ja4.as_str());
+        // a client that passed the challenge has proven itself
+        let verified = self.sensor.as_ref().is_some_and(|sensor| {
+            sensor.challenge().has_pass(&cookies(req), strip_port(request_host(req).unwrap_or("")), ja4.unwrap_or(""), user_agent.unwrap_or(""))
+        });
+        let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
+            return Ok(false);
+        };
+        let decision = shield.check(
+            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified },
+            std::time::Instant::now(),
+        );
+        ctx.shield = (!decision.is_allow()).then(|| decision.reason().map_or("", |r| r.as_str()));
+        match decision {
+            ShieldDecision::Allow => Ok(false),
+            ShieldDecision::Challenge { .. } => {
+                // the challenge's own script and reports must get through, or nobody passes
+                let own = path == inject::SCRIPT_PATH || path == inject::REPORT_PATH;
+                if own || self.sensor.is_none() {
+                    return Ok(false);
+                }
+                let score = ctx.bot.map_or(0, |b| b.score);
+                let is_api = ctx.is_api;
+                self.challenge(session, ctx, Mode::Managed, is_api, score).await?;
+                Ok(true)
+            }
+            ShieldDecision::Throttle { retry_after, .. } => {
+                ctx.action = Some("shield-throttled");
+                let headers = [(http::header::RETRY_AFTER, retry_seconds(retry_after))];
+                respond(session, 429, &headers, Bytes::from_static(b"Too many requests\n")).await?;
+                Ok(true)
+            }
+            ShieldDecision::Drop { .. } => {
+                ctx.action = Some("shield-dropped");
+                // as little as possible, and the connection is not kept
+                session.set_keepalive(None);
+                respond(session, 403, &[(http::header::CONNECTION, "close".to_string())], Bytes::new()).await?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Whole seconds, rounded up so the client does not retry a moment too early.
+fn retry_seconds(after: Duration) -> String {
+    after.as_millis().div_ceil(1000).max(1).to_string()
 }
 
 /// Where a request comes from, for content inspection's learning.
@@ -449,11 +566,25 @@ fn is_tls(session: &Session) -> bool {
 }
 
 /// How rule evaluation ended, when a rule decided the request's fate.
-enum Outcome<'a> {
+enum Outcome {
     Allow,
     /// Label for the log, status, body, and when to retry.
-    Refuse(&'static str, u16, &'a str, Option<Duration>),
+    Refuse(&'static str, u16, String, Option<Duration>),
     Challenge(Mode),
+}
+
+/// When the rules are run. Rules that ask about content inspection (`waf.*`)
+/// wait until the request has been inspected; all others run before, so a
+/// request they refuse is never inspected at all.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// Rules that do not need inspection.
+    Before,
+    /// Rules that do, once the URL, headers and cookies were inspected.
+    Head,
+    /// The same rules once more, if the body turned out suspicious. The request
+    /// is on its way to the backend by then: only block, allow and log act.
+    Body,
 }
 
 fn ip_facts(ip: &IpInfo) -> IpFacts<'_> {
@@ -491,9 +622,10 @@ impl ProxyHttp for WafProxy {
         session.set_keepalive(Some(limits.keepalive_timeout_secs));
 
         let req = session.req_header();
-        let host = request_host(req);
+        let host = request_host(req).map(str::to_string);
         // Unknown hosts are refused further down, after the rules have seen them
         let site = host
+            .as_deref()
             .and_then(|h| self.sites.get(h))
             .or(self.default_site.as_ref())
             .cloned();
@@ -510,6 +642,17 @@ impl ProxyHttp for WafProxy {
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
 
+        // 1. The shield: floods and abusive clients are turned away before
+        //    anything else is spent on them.
+        if let Some(shield) = &self.shield {
+            let site_name = site.as_ref().map_or("", |s| s.name.as_str());
+            if self.shield(session, ctx, shield, site_name).await? {
+                return Ok(true);
+            }
+        }
+        let req = session.req_header();
+
+        // 2. Who the client is: its stack, its address, what its browser reported.
         let cookies = cookies(req);
         if let Some(sensor) = &self.sensor {
             // The visitor id is only believed if we signed it
@@ -526,23 +669,6 @@ impl ProxyHttp for WafProxy {
                 self.sensor_endpoint(session, ctx, sensor, view, is_report).await?;
                 return Ok(true);
             }
-        }
-
-        // What the request carries, before the rules ask about it
-        let waap = self.waap.as_ref().map(|w| (w, site.as_ref().and_then(|s| s.waap).unwrap_or(w.mode))).filter(|(_, mode)| *mode != WaapMode::Off);
-        if let Some((waap, mode)) = &waap {
-            let headers: Vec<(&[u8], &[u8])> = req.headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-            ctx.waf_site = site.as_ref().map(|s| s.name.clone()).unwrap_or_default();
-            ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
-            ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
-            ctx.waf_proxy_ip = req
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(waf_waap::source_id::proxy_address);
-            ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
-            ctx.waf_prevent = *mode == WaapMode::Prevent;
-            ctx.waf_body = Some(Vec::new());
         }
 
         ctx.signals.push_str(verdict.class);
@@ -562,140 +688,22 @@ impl ProxyHttp for WafProxy {
         }
         ctx.bot = Some(verdict);
 
-        if let Some(policy) = &self.policy {
-            let policy = policy.load();
-            let header = |name| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
-            let tls = client_info(session);
-            let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
-            let waf_attack_types: Vec<&str> = ctx.waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
-            let facts = Facts {
-                host: strip_port(host.unwrap_or("")),
-                method: req.method.as_str(),
-                uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
-                path: req.uri.path(),
-                query: req.uri.query().unwrap_or(""),
-                version: match req.version {
-                    http::Version::HTTP_2 => "HTTP/2",
-                    http::Version::HTTP_10 => "HTTP/1.0",
-                    http::Version::HTTP_3 => "HTTP/3",
-                    _ => "HTTP/1.1",
-                },
-                user_agent: user_agent.unwrap_or(""),
-                referer: header(http::header::REFERER),
-                cookie: &cookies,
-                headers: &req.headers,
-                ssl: is_tls(session),
-                is_api,
-                ip: client_ip.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |ip| ip.to_canonical()),
-                ip_info: ctx.ip.as_ref().map(ip_facts),
-                bot_score: verdict.score,
-                bot_class: verdict.class,
-                ja3: tls.map_or("", |t| &t.ja3),
-                ja4: tls.map_or("", |t| &t.ja4),
-                h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
-                sensor_status: match (&ctx.sensor, &ctx.sid) {
-                    (Some(assessment), _) => assessment.outcome.name(),
-                    (None, Some(_)) => "pending",
-                    (None, None) => "none",
-                },
-                sensor_findings: &sensor_findings,
-                waf_score: ctx.waf.as_ref().map_or(0, |w| w.score),
-                waf_threat: ctx.waf.as_ref().map_or("none", |w| w.threat.name()),
-                waf_attack_types: &waf_attack_types,
-                waf_location: ctx.waf.as_ref().map_or("", |w| w.location.as_str()),
-            };
-            let matched = &mut ctx.matched_rules;
-            let mut outcome = None;
-            policy.rules.evaluate(&facts, |index, rule| {
-                if !matched.is_empty() {
-                    matched.push(',');
-                }
-                matched.push_str(&rule.id);
-                match &policy.actions[index] {
-                    Action::Block(block) => {
-                        outcome = Some(Outcome::Refuse("blocked", block.status, &block.body, None));
-                        Flow::Stop
-                    }
-                    Action::Allow => {
-                        outcome = Some(Outcome::Allow);
-                        Flow::Stop
-                    }
-                    Action::Log => {
-                        info!(
-                            "rule {} matched: {} \"{} {}{}\" bot={}/{}",
-                            rule.id, facts.ip, facts.method, facts.host, facts.uri, facts.bot_score, facts.bot_class
-                        );
-                        Flow::Continue
-                    }
-                    Action::Challenge(mode) => {
-                        let passed = self
-                            .sensor
-                            .as_ref()
-                            .is_some_and(|s| s.challenge().has_pass(facts.cookie, facts.host, facts.ja4, facts.user_agent));
-                        if passed {
-                            Flow::Continue
-                        } else {
-                            outcome = Some(Outcome::Challenge(*mode));
-                            Flow::Stop
-                        }
-                    }
-                    Action::RateLimit(rl) => {
-                        let key = rl.key(&self.limiter, &rule.id, &facts);
-                        match self.limiter.check(key, &rl.limit) {
-                            Decision::Allow => Flow::Continue,
-                            Decision::Limited { retry_after } => {
-                                outcome = Some(Outcome::Refuse("rate-limited", rl.status, "", Some(retry_after)));
-                                Flow::Stop
-                            }
-                        }
-                    }
-                }
-            });
-
-            match outcome {
-                Some(Outcome::Refuse(label, status, body, retry_after)) => {
-                    ctx.action = Some(label);
-                    let mut headers = vec![(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
-                    if let Some(retry_after) = retry_after {
-                        // whole seconds, rounded up so the client does not retry a moment too early
-                        let secs = retry_after.as_millis().div_ceil(1000).max(1);
-                        headers.push((http::header::RETRY_AFTER, secs.to_string()));
-                    }
-                    respond(session, status, &headers, Bytes::copy_from_slice(body.as_bytes())).await?;
-                    return Ok(true);
-                }
-                Some(Outcome::Challenge(mode)) => {
-                    self.challenge(session, ctx, mode, is_api, verdict.score).await?;
-                    return Ok(true);
-                }
-                Some(Outcome::Allow) => {
-                    ctx.action = Some("allowed");
-                    // an allow rule also lets the content through unjudged
-                    ctx.waf_prevent = false;
-                    ctx.waf_body = None;
-                    ctx.waf_tail = None;
-                }
-                None => {}
-            }
+        // 3. The rules that do not need content inspection: rate limits,
+        //    bot and verification rules, blocks and allows.
+        let outcome = self.run_rules(session, ctx, Phase::Before);
+        if self.act_on(session, ctx, outcome).await? {
+            return Ok(true);
         }
+        let req = session.req_header();
 
-        if let (Some((waap, _)), Some(found), true) = (&waap, &ctx.waf, ctx.waf_prevent) {
-            if waap.refuses(found.threat) {
-                ctx.action = Some("waf-blocked");
-                let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
-                respond(session, 403, &headers, Bytes::from_static(b"Request blocked\n")).await?;
-                return Ok(true);
-            }
-        }
-
+        // 4. Cheap checks on the request itself.
         let Some(site) = site else {
             session.respond_error(421).await?;
             return Ok(true);
         };
-
         if site.force_https && !is_tls(session) {
             // force_https sites are matched by name, so `host` is present unless this is the default site
-            let Some(host) = host else {
+            let Some(host) = host.as_deref() else {
                 session.respond_error(400).await?;
                 return Ok(true);
             };
@@ -708,7 +716,6 @@ impl ProxyHttp for WafProxy {
             session.write_response_header(Box::new(resp), true).await?;
             return Ok(true);
         }
-
         if limits.max_request_body_bytes > 0 {
             let declared = req
                 .headers
@@ -719,6 +726,54 @@ impl ProxyHttp for WafProxy {
                 return Ok(true);
             }
         }
+
+        // 5. Content inspection, for what got this far and is worth it.
+        let mode = self.waap.as_ref().map(|w| site.waap.unwrap_or(w.mode)).unwrap_or(WaapMode::Off);
+        if let (Some(waap), true, None) = (&self.waap, mode != WaapMode::Off, ctx.waf_selection) {
+            let under_attack = self.shield.as_ref().is_some_and(|s| s.under_attack(Some(&site.name)));
+            let selection = waap.select(req, verdict.score, ctx.sensor.as_ref().is_some_and(|a| a.human_input), under_attack);
+            ctx.waf_selection = Some(selection);
+            match selection {
+                Selection::Inspect => {
+                    let headers: Vec<(&[u8], &[u8])> = req.headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+                    ctx.waf_site = site.name.clone();
+                    ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+                    ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
+                    ctx.waf_proxy_ip = req
+                        .headers
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(waf_waap::source_id::proxy_address);
+                    ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
+                    ctx.waf_prevent = mode == WaapMode::Prevent;
+                    ctx.waf_body = Some(Vec::new());
+                }
+                Selection::Refuse => {
+                    ctx.action = Some("waf-busy");
+                    let headers = [(http::header::RETRY_AFTER, "5".to_string())];
+                    respond(session, 503, &headers, Bytes::from_static(b"Service busy\n")).await?;
+                    return Ok(true);
+                }
+                Selection::Skip(_) => {}
+            }
+
+            // 6. The rules that ask what inspection found, then inspection's own verdict.
+            if selection == Selection::Inspect {
+                let outcome = self.run_rules(session, ctx, Phase::Head);
+                if self.act_on(session, ctx, outcome).await? {
+                    return Ok(true);
+                }
+                if let (Some(found), true) = (&ctx.waf, ctx.waf_prevent) {
+                    if waap.refuses(found.threat) {
+                        ctx.action = Some("waf-blocked");
+                        let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
+                        respond(session, 403, &headers, Bytes::from_static(b"Request blocked\n")).await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let req = session.req_header();
 
         if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api) {
             let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -965,7 +1020,7 @@ impl ProxyHttp for WafProxy {
         }
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} waf={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} shield={} waf={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
@@ -977,9 +1032,11 @@ impl ProxyHttp for WafProxy {
                 Some(_) => "none".to_string(),
                 None => "-".to_string(),
             },
-            match &ctx.waf {
-                Some(w) => format!("{}/{}/{}:{}/{}", w.score, w.threat.name(), w.location, w.param, w.attack_types.join("+").replace(' ', "_")),
-                None => "-".to_string(),
+            ctx.shield.unwrap_or("-"),
+            match (&ctx.waf, ctx.waf_selection) {
+                (Some(w), _) => format!("{}/{}/{}:{}/{}", w.score, w.threat.name(), w.location, w.param, w.attack_types.join("+").replace(' ', "_")),
+                (None, Some(selection)) => selection.name().to_string(),
+                (None, None) => "-".to_string(),
             },
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
             ctx.action.unwrap_or("-"),

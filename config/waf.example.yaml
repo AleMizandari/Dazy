@@ -105,6 +105,12 @@ waap:
     #   sources:
     #     - { kind: source_ip, value: "192.0.2.0/24" }   # also: x_forwarded_for (network),
     #                                                    # oauth2_proxy_cookie, sm_user_header (regex)
+  # Inspection costs CPU. Under a load larger than the machine can inspect, the
+  # requests that carry input (a query, a body) or look automated go first.
+  # budget:
+  #   per_second: 20000              # 0 = no limit
+  #   reserve_per_second: 10000      # extra, for requests with input or low bot scores
+  #   when_exhausted: pass           # pass (uninspected) or refuse (503) such requests
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:
@@ -116,6 +122,30 @@ waap:
   #   - { path: "/cms/editor", location: body, param: html }    # one field of one page
   #   - { location: cookie, param: tracking, indicators: ["="] }
   # A site can differ:  `waap: detect` or `waap: "off"` in its entry under `sites`.
+
+# DDoS shield: the first check every connection and request meets, before TLS,
+# rules, bot checks or content inspection cost anything. On with these defaults
+# even when the section is left out; `shield: null` turns it off. Every field is
+# documented in crates/shield/src/config.rs.
+shield:
+  allow: ["10.0.0.0/8"]               # never limited: monitoring, own services
+  connections:
+    per_ip: { per_sec: 20, burst: 60 }   # new connections per second, refused before TLS
+    per_network: { per_sec: 200, burst: 600 }   # per /24 (IPv4) or /48 (IPv6)
+    max_open_per_ip: 256
+  requests:
+    per_ip: { per_sec: 50, burst: 250 }  # over this: 429, and repeated offences ban
+    per_network: { per_sec: 500, burst: 2500 }
+  bans: { strikes: 5, strike_window_secs: 60, base_secs: 60, max_secs: 21600 }
+  attack:                             # "under attack": the rate jumps past
+    multiple: 4                       #   4x its usual level and past `floor`
+    floor: 100                        #   requests per second, per site
+    ceiling: 5000                     #   or past this, whatever the usual level
+    tighten_factor: 4                 # limits divided by this during an attack, and
+                                      # visitors without a challenge pass are challenged
+  heavy_hitters:                      # during an attack, a TLS fingerprint, User-Agent,
+    enabled: true                     # path or network carrying most of the surge is
+                                      # throttled by itself: botnets on many addresses
 
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:

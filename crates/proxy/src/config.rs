@@ -27,6 +27,10 @@ pub struct Config {
     /// requests contain. Omit the section to turn it off.
     #[serde(default)]
     pub waap: Option<crate::waap::WaapConfig>,
+    /// DDoS shield: connection and request rates, bans, attack detection. On
+    /// with its defaults when the section is left out; `shield: null` turns it off.
+    #[serde(default = "default_shield")]
+    pub shield: Option<waf_shield::ShieldConfig>,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -337,4 +341,8 @@ mod tests {
         assert!(paths.covers("/api/v1/users") && paths.covers("/graphql"));
         assert!(!paths.covers("/") && !paths.covers("/apiary") && !paths.covers("/docs/api/"));
     }
+}
+
+fn default_shield() -> Option<waf_shield::ShieldConfig> {
+    Some(waf_shield::ShieldConfig::default())
 }

@@ -167,11 +167,21 @@ impl Peek for H2Capture {
 }
 
 /// Wraps the HTTP app so HTTP/2 connections get fingerprinted on their way in.
-pub struct FingerprintApp<A>(pub Arc<A>);
+pub struct FingerprintApp<A> {
+    pub app: Arc<A>,
+    /// Counts each connection as open for as long as it lasts, so one address
+    /// cannot hold more than the shield allows.
+    pub shield: Option<Arc<waf_shield::Shield>>,
+}
 
 #[async_trait]
 impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
     async fn process_new(self: &Arc<Self>, stream: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
+        let peer = stream.get_socket_digest().and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).map(|a| a.ip()));
+        let _open = match (&self.shield, peer) {
+            (Some(shield), Some(ip)) => Some(shield.open_connection(ip)?),
+            _ => None,
+        };
         let digest = stream
             .get_ssl_digest()
             .filter(|_| matches!(stream.selected_alpn_proto(), Some(ALPN::H2)));
@@ -183,10 +193,10 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
             }),
             None => stream,
         };
-        self.0.process_new(stream, shutdown).await
+        self.app.process_new(stream, shutdown).await
     }
 
     async fn cleanup(&self) {
-        self.0.cleanup().await
+        self.app.cleanup().await
     }
 }

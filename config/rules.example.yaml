@@ -45,11 +45,12 @@
 #   waf.score (0 = nothing, 100 = certain attack)  waf.threat (none info low medium high)
 #   waf.location (url url_param header cookie referer referer_param)
 #   any(waf.attack_types[*] eq "SQL Injection")
-#       what content inspection found. When the rules first run, that is the URL,
-#       headers and cookies. If the body then turns out suspicious, the rules run
-#       once more with waf.location eq "body"; in that second run only block,
-#       allow and log act (a block answers 403), since the request is already
-#       on its way.
+#       what content inspection found. Rules that use waf.* run after all other
+#       rules, once the URL, headers and cookies were inspected; the rest run
+#       before inspection, so what they refuse is never inspected at all. If the
+#       body then turns out suspicious, the waf.* rules run once more with
+#       waf.location eq "body"; in that run only block, allow and log act (a
+#       block answers 403), since the request is already on its way.
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
 rules:

@@ -50,6 +50,9 @@ pub struct Rule {
     pub action: String,
     /// Action settings, passed through as written in the rule file.
     pub params: serde_yaml::Value,
+    /// The expression asks about content inspection (`waf.*`), so the rule can
+    /// only be decided once the request has been inspected.
+    pub uses_waf: bool,
     filter: Filter,
 }
 
@@ -96,14 +99,18 @@ impl RuleSet {
             if !src.enabled {
                 continue;
             }
+            let mut uses_waf = false;
             for (i, def) in FIELDS.iter().enumerate() {
-                used[i] |= ast.uses(def.name).unwrap_or(false);
+                let uses = ast.uses(def.name).unwrap_or(false);
+                used[i] |= uses;
+                uses_waf |= uses && def.name.starts_with("waf.");
             }
             rules.push(Rule {
                 id: src.id,
                 description: src.description,
                 action: src.action,
                 params: src.params,
+                uses_waf,
                 filter: ast.compile(),
             });
         }
@@ -326,4 +333,15 @@ rules:
         assert!(RuleSet::from_yaml(dup).err().unwrap().contains("more than once"));
         assert!(RuleSet::from_yaml("rules: []").unwrap().is_empty());
     }
+
+    #[test]
+    fn rules_know_whether_they_need_inspection() {
+        let set = RuleSet::from_yaml(
+            "rules:\n  - { id: a, action: block, expression: 'bot.score lt 10' }\n  - { id: b, action: block, expression: 'bot.score lt 10 and waf.score ge 50' }\n",
+        )
+        .unwrap();
+        let flags: Vec<bool> = set.rules().iter().map(|r| r.uses_waf).collect();
+        assert_eq!(flags, [false, true]);
+    }
 }
+

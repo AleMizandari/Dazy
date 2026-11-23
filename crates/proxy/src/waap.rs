@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use waf_waap::engine::{self, Exception, Hit, Learning, Origin, Part, Tuning};
 use waf_waap::model::{Model, ThreatLevel};
@@ -74,6 +75,72 @@ pub struct WaapConfig {
     pub exceptions: Vec<Exception>,
     #[serde(default)]
     pub learning: LearningConfig,
+    /// How many requests inspection may take on, and which ones first.
+    #[serde(default)]
+    pub budget: BudgetConfig,
+}
+
+/// Inspection costs real CPU; under a load larger than the machine can inspect,
+/// the requests most likely to carry an attack are inspected first.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    /// Requests per second inspection takes on in full. 0: no limit.
+    pub per_second: u64,
+    /// Past the budget, requests that carry input (a query, a body) or come
+    /// from a client that looks automated may still use this many more per
+    /// second. 0: as many as `per_second`.
+    pub reserve_per_second: u64,
+    /// What happens to a request that carries input when even the reserve is
+    /// spent: `pass` it uninspected, or `refuse` it with 503.
+    pub when_exhausted: Exhausted,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Exhausted {
+    #[default]
+    Pass,
+    Refuse,
+}
+
+/// Whether a request is inspected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Selection {
+    Inspect,
+    /// Not inspected, and why: `allowed` by a rule, `budget` spent, a
+    /// `verified` visitor during an attack with nothing to inspect.
+    Skip(&'static str),
+    /// Turned away: inspection is out of capacity and the request carries input.
+    Refuse,
+}
+
+impl Selection {
+    pub fn name(self) -> &'static str {
+        match self {
+            Selection::Inspect => "inspected",
+            Selection::Skip(why) => why,
+            Selection::Refuse => "refused",
+        }
+    }
+}
+
+/// Counts requests per second, without locks.
+#[derive(Debug, Default)]
+struct PerSecond {
+    second: AtomicU64,
+    count: AtomicU64,
+}
+
+impl PerSecond {
+    /// Takes one from this second's allowance, if any is left.
+    fn take(&self, limit: u64, now: u64) -> bool {
+        if self.second.swap(now, Ordering::Relaxed) != now {
+            // a new second; two threads may both reset it, which only errs on the generous side
+            self.count.store(0, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed) < limit
+    }
 }
 
 /// Learning from each site's own traffic: which keywords are ordinary in which
@@ -190,6 +257,10 @@ pub struct Waap {
     /// What each site has learned, by site name. Empty when learning is off.
     learning: HashMap<String, Learning>,
     state_file: Option<String>,
+    budget: BudgetConfig,
+    spent: PerSecond,
+    reserve: PerSecond,
+    started: std::time::Instant,
     pub source_identifiers: waf_waap::source_id::SourceIdentifiers,
 }
 
@@ -241,9 +312,48 @@ impl Waap {
             beyond_limit: cfg.beyond_limit,
             learning,
             state_file: cfg.learning.state_file.clone(),
+            budget: cfg.budget.clone(),
+            spent: PerSecond::default(),
+            reserve: PerSecond::default(),
+            started: std::time::Instant::now(),
             source_identifiers: waf_waap::source_id::SourceIdentifiers::new(&cfg.learning.source_identifiers)
                 .map_err(|e| format!("waap.learning.source_identifiers: {e}"))?,
         })
+    }
+
+    /// Decides whether a request is inspected. `bot_score` is the request's bot
+    /// score, `human` whether a person was seen using the visitor's pages,
+    /// `under_attack` whether the shield says the site is being flooded.
+    pub fn select(&self, req: &pingora::http::RequestHeader, bot_score: u8, human: bool, under_attack: bool) -> Selection {
+        let bodyless = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let has_body = !bodyless
+            || req.headers.contains_key(http::header::TRANSFER_ENCODING)
+            || req.headers.get(http::header::CONTENT_LENGTH).is_some_and(|len| len.as_bytes() != b"0");
+        let has_input = has_body || req.uri.query().is_some_and(|q| !q.is_empty());
+        let suspicious = bot_score < 30;
+
+        // During a flood a visitor a person was seen using, asking for a page with
+        // nothing to inspect but its headers, is not worth the time
+        if under_attack && human && !has_input && !suspicious {
+            return Selection::Skip("verified");
+        }
+        if self.budget.per_second == 0 {
+            return Selection::Inspect;
+        }
+        let now = self.started.elapsed().as_secs();
+        if self.spent.take(self.budget.per_second, now) {
+            return Selection::Inspect;
+        }
+        if has_input || suspicious {
+            let reserve = if self.budget.reserve_per_second == 0 { self.budget.per_second } else { self.budget.reserve_per_second };
+            if self.reserve.take(reserve, now) {
+                return Selection::Inspect;
+            }
+            if has_input && self.budget.when_exhausted == Exhausted::Refuse {
+                return Selection::Refuse;
+            }
+        }
+        Selection::Skip("budget")
     }
 
     pub fn learns(&self) -> bool {

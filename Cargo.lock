@@ -2964,6 +2964,7 @@ dependencies = [
  "waf-ratelimit",
  "waf-rules",
  "waf-security",
+ "waf-shield",
  "waf-waap",
 ]
 

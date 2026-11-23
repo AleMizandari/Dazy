@@ -141,6 +141,20 @@ fn check_ips(cfg: &Config, ips: &[std::net::IpAddr]) -> Result<(), String> {
     Ok(())
 }
 
+/// HTTP/2 limits against the attacks of the protocol itself: rapid reset
+/// (CVE-2023-44487) and made-you-reset (CVE-2025-8671) floods, oversized
+/// header lists, and clients that read responses too slowly.
+fn h2_limits() -> pingora::protocols::http::v2::server::H2Options {
+    let mut options = pingora::protocols::http::v2::server::default_h2_options();
+    options
+        .max_concurrent_streams(100)
+        .max_pending_accept_reset_streams(20)
+        .max_local_error_reset_streams(Some(100))
+        .max_header_list_size(64 * 1024)
+        .max_send_buffer_size(128 * 1024);
+    options
+}
+
 /// What a site is called in logs and in the learned state: its first host name.
 fn site_name(site: &config::SiteConfig) -> String {
     site.hosts.first().cloned().unwrap_or_else(|| "default".into())
@@ -155,6 +169,16 @@ fn run(cli: Cli) -> Result<(), String> {
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
     let site_names: Vec<String> = cfg.sites.iter().map(site_name).collect();
     let waap = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(Arc::new);
+    let shield = cfg
+        .shield
+        .clone()
+        .map(|c| waf_shield::Shield::new(c, std::time::Instant::now()))
+        .transpose()
+        .map_err(|e| format!("shield: {e}"))?
+        .map(Arc::new);
+    if shield.is_some() {
+        info!("shield: on");
+    }
     if let Some(waap) = &waap {
         let learning = if waap.learns() { "on" } else { "off" };
         info!("content inspection: {:?} mode, learning {learning}, model \"{}\"", waap.mode, waap.model_version());
@@ -244,6 +268,9 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 
+    if let Some(shield) = &shield {
+        server.add_service(background_service("shield", services::ShieldTicker(shield.clone())));
+    }
     if let Some(waap) = waap.as_ref().filter(|w| w.learns()) {
         server.add_service(background_service("waap-learning", services::WaapLearning(waap.clone())));
     }
@@ -277,6 +304,7 @@ fn run(cli: Cli) -> Result<(), String> {
         ip_intel,
         policy,
         sensor,
+        shield: shield.clone(),
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
     };
@@ -287,7 +315,8 @@ fn run(cli: Cli) -> Result<(), String> {
     server_options.h2_idle_timeout = Some(Duration::from_secs(limits.h2_idle_timeout_secs));
     let mut http = pingora::proxy::http_proxy(&server.configuration, waf);
     http.server_options = Some(server_options);
-    let app = h2_capture::FingerprintApp(Arc::new(http));
+    http.h2_options = Some(h2_limits());
+    let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone() };
     let mut service = Service::new("waf-proxy".to_string(), app);
 
     let mut sock_opt = TcpSocketOptions::default();
@@ -308,9 +337,9 @@ fn run(cli: Cli) -> Result<(), String> {
         });
         service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
     }
-    if !cfg.blocked_ips.is_empty() {
+    if !cfg.blocked_ips.is_empty() || shield.is_some() {
         let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
-        service.set_connection_filter(Arc::new(filter::IpBlocklist(blocked)));
+        service.set_connection_filter(Arc::new(filter::Admission { blocked, shield: shield.clone() }));
     }
 
     info!(

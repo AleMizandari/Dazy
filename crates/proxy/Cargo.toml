@@ -11,6 +11,7 @@ path = "src/main.rs"
 waf-ratelimit = { path = "../ratelimit" }
 waf-rules = { path = "../rules" }
 waf-security = { path = "../security" }
+waf-shield = { path = "../shield" }
 waf-waap = { path = "../waap" }
 arc-swap = "1"
 pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }

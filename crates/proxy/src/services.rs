@@ -86,6 +86,22 @@ impl BackgroundService for WaapLearning {
     }
 }
 
+/// Keeps the shield's clock: windows, baselines, attack state, expiring bans.
+pub struct ShieldTicker(pub Arc<waf_shield::Shield>);
+
+#[async_trait]
+impl BackgroundService for ShieldTicker {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => return,
+            }
+            self.0.tick(std::time::Instant::now());
+        }
+    }
+}
+
 /// Drains the IP lookup queue.
 pub struct IpIntelService(pub waf_security::ipintel::Worker);
 
