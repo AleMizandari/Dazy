@@ -3,7 +3,8 @@
 //!     cargo run --release -p waf-waap --example evaluate -- <model> <dir-or-file>... [--show N]
 //!
 //! Each input file is a JSON list of requests in the format of open-appsec's WAF
-//! comparison project: `{"method", "url", "headers": {..}, "data"}`. For every
+//! comparison project: `{"method", "url", "headers": {..}, "data"}`; a binary
+//! body can be given as `"data_hex"` in place of `"data"`. For every
 //! file it prints how many requests would be refused at each sensitivity, so a
 //! folder of attacks gives the detection rate and a folder of ordinary traffic
 //! the false-alarm rate. `--show N` also prints up to N requests per file that
@@ -43,7 +44,8 @@ fn evaluate(model: &Model, tuning: &Tuning, file: &PathBuf, attacks: bool, show:
     let mut tally = Tally::default();
     for request in &requests {
         let url = request["url"].as_str().unwrap_or("/");
-        let body = request["data"].as_str().unwrap_or("");
+        let hex = request["data_hex"].as_str().map(from_hex);
+        let body = hex.as_deref().unwrap_or(request["data"].as_str().unwrap_or("").as_bytes());
         let headers: Vec<(&[u8], &[u8])> = request["headers"]
             .as_object()
             .into_iter()
@@ -56,7 +58,7 @@ fn evaluate(model: &Model, tuning: &Tuning, file: &PathBuf, attacks: bool, show:
         let mut inspector = Inspector::new(model, tuning, path);
         inspector.head(url.as_bytes(), headers.iter().copied());
         if !body.is_empty() {
-            inspector.body(body.as_bytes());
+            inspector.body(body);
             inspector.end_body();
         }
         let worst = inspector.into_worst();
@@ -74,7 +76,7 @@ fn evaluate(model: &Model, tuning: &Tuning, file: &PathBuf, attacks: bool, show:
                 Some(hit) => format!("{:.1} {}:{} {:?} {:?}", hit.finding.score, hit.location, hit.param, hit.finding.attack_types, hit.finding.keywords),
                 None => "nothing found".to_string(),
             };
-            let shown: String = format!("{} {url} {body}", request["method"].as_str().unwrap_or("")).chars().take(300).collect();
+            let shown: String = format!("{} {url} {}", request["method"].as_str().unwrap_or(""), String::from_utf8_lossy(body)).chars().take(300).collect();
             tally.examples.push(format!("      {what}\n        {shown}"));
         }
     }
@@ -158,4 +160,9 @@ fn print_line(name: &str, tally: &Tally) {
         share(tally.refused[1]),
         share(tally.refused[2])
     );
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    text.as_bytes().as_chunks::<2>().0.iter().map(|[high, low]| digit(*high) << 4 | digit(*low)).collect()
 }

@@ -17,6 +17,7 @@ pub mod pairs;
 pub mod pdf;
 pub mod percent_encode;
 pub mod php_serialized;
+pub mod protobuf;
 pub mod raw;
 pub mod screened_json;
 pub mod url_encode;

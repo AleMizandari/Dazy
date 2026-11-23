@@ -92,11 +92,14 @@ fn has_key_containing(found: &BTreeMap<String, Vec<String>>, part: &str) -> bool
 }
 
 /// Mostly unprintable bytes: not text, so short matches in it mean nothing.
+/// Overlong UTF-8 forms of ASCII (`\xc0\xae` for `.`) count as the character
+/// they spell: an attack written in them is text, not binary data.
 fn looks_binary(line: &[u8], already: bool) -> bool {
     if already || line.len() <= 25 {
         return already;
     }
-    let unprintable = line.iter().filter(|c| !matches!(c, 0x20..=0x7e | b'\r' | b'\t' | b'\n')).count();
+    let overlong = line.windows(2).filter(|w| matches!(w[0], 0xc0 | 0xc1) && w[1] & 0xc0 == 0x80).count() * 2;
+    let unprintable = line.iter().filter(|c| !matches!(c, 0x20..=0x7e | b'\r' | b'\t' | b'\n')).count() - overlong;
     unprintable * 32 >= line.len() * 10
 }
 
@@ -610,6 +613,7 @@ mod tests {
         assert!(!looks_binary(b"short\x00\x01\x02", false));
         assert!(looks_binary(&[0u8; 40], false));
         assert!(!looks_binary(b"a perfectly ordinary line of text, nothing else", false));
+        assert!(!looks_binary(b"\xc0\xae\xc0\xae/\xc0\xae\xc0\xae/\xc0\xae\xc0\xae/etc/passwd", false));
         let mut text = b"a2fb2f".to_vec();
         replace_all(&mut text, b"2f", b"/");
         assert_eq!(text, b"a/b/");

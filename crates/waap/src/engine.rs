@@ -462,6 +462,17 @@ impl Sink<'_> {
 }
 
 impl ValueReceiver for Sink<'_> {
+    fn on_markup(&mut self, markup: &[u8], context: &ValueContext) {
+        let location = String::from_utf8_lossy(context.location);
+        let param = String::from_utf8_lossy(context.param_name);
+        if extra::xml_declarations(markup) {
+            self.report_certain(&location, &param, "xml_entity", "XML External Entity", 10.0);
+        }
+        if extra::markup_with_script(markup) {
+            self.judge(markup, &location, &param, false, None);
+        }
+    }
+
     fn on_value(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize, context: &ValueContext) -> i32 {
         let location = String::from_utf8_lossy(context.location);
         let param = String::from_utf8_lossy(context.param_name);

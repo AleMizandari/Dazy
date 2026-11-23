@@ -41,6 +41,7 @@ use crate::parsers::html::ParserHtml;
 use crate::parsers::json::ParserJson;
 use crate::parsers::known_benign_skipper::ParserKnownBenignSkipper;
 use crate::parsers::multipart_form::ParserMultipartForm;
+use crate::parsers::protobuf::ParserProtobuf;
 use crate::parsers::pairs::ParserPairs;
 use crate::parsers::pdf::ParserPdf;
 use crate::parsers::percent_encode::ParserPercentEncode;
@@ -135,6 +136,11 @@ pub trait ValueReceiver {
     /// name when it comes out of a content parser, the plain key otherwise. A
     /// non-zero return is passed back to whoever gave the value.
     fn on_value(&mut self, key: &[u8], value: &[u8], flags: u32, parser_depth: usize, context: &ValueContext) -> i32;
+
+    /// A value about to be read as XML, as it is before the XML parser takes
+    /// it apart: what the document declares, and markup the parse splits up,
+    /// show only here. Not in the original.
+    fn on_markup(&mut self, _markup: &[u8], _context: &ValueContext) {}
 }
 
 /// One entry of the report of what a request is made of.
@@ -462,7 +468,18 @@ impl<'a> DeepParser<'a> {
 
     /// Hands a value to the receiver of leaf values.
     fn emit(&self, key: &[u8], value: &[u8], flags: u32, parser_depth: usize, out: &mut dyn ValueReceiver) -> i32 {
-        let context = ValueContext {
+        out.on_value(key, value, flags, parser_depth, &self.context())
+    }
+
+    /// Shows the receiver a value the XML parser was just put on the stack for.
+    fn show_markup(&self, value: &[u8], flags: u32, out: &mut dyn ValueReceiver) {
+        if flags & F_FIRST != 0 && self.slots.last().is_some_and(|slot| slot.name == XML_PARSER_NAME) {
+            out.on_markup(value, &self.context());
+        }
+    }
+
+    fn context(&self) -> ValueContext<'_> {
+        ValueContext {
             location: self.key.first(),
             param_name: self.key.str(),
             key_depth: self.key.depth(),
@@ -471,8 +488,7 @@ impl<'a> DeepParser<'a> {
             split_type: self.split_type(),
             is_wbxml_data: self.is_wbxml,
             actual_parser: self.actual_parser(0),
-        };
-        out.on_value(key, value, flags, parser_depth, &context)
+        }
     }
 
     /// Hands a value on under its full name, read as a C string.
@@ -648,6 +664,9 @@ impl<'a> DeepParser<'a> {
             cur_val = with_key;
         }
 
+        if offset.is_some() {
+            self.show_markup(&orig_val, flags, out);
+        }
         if let Some(offset) = offset {
             if self.slots.get(parser_depth).is_some_and(|slot| !slot.recursion) {
                 rc = self.push_value_to_top_parser(&cur_val, flags, base64_param_found, offset, parser_depth, out);
@@ -851,6 +870,9 @@ impl<'a> DeepParser<'a> {
         } else {
             Some(0)
         };
+        if offset.is_some() {
+            self.show_markup(cur_val, flags, out);
+        }
         if let Some(offset) = offset {
             if self.slots.get(parser_depth).is_some_and(|slot| !slot.recursion) {
                 rc = self.push_value_to_top_parser(cur_val, flags, base64_param_found, offset, parser_depth, out);
@@ -1011,7 +1033,9 @@ impl<'a> DeepParser<'a> {
                 self.add_parser(Box::new(ParserMultipartForm::new(child, &self.multipart_boundary)));
                 offset = Some(0);
             } else if is_top_data && (is_binary_type || is_binary_sample_type(signatures, cur_val)) {
-                if is_pdf_detected(cur_val) {
+                if ParserProtobuf::plausible(cur_val) && !is_pdf_detected(cur_val) {
+                    self.add_parser(Box::new(ParserProtobuf::new(child)));
+                } else if is_pdf_detected(cur_val) {
                     self.add_parser(Box::new(ParserPdf::new(child)));
                 } else {
                     match ParserBinaryFile::detect_binary_file_header(cur_val) {
