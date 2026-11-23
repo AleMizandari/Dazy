@@ -116,8 +116,8 @@ impl ValueStats {
             equals = equals.saturating_add(u8::from(ch == b'='));
         }
         // the runs of NULs that betray UTF-16 need a second look only if there are any
-        let nuls = value.contains(&0);
-        for (i, &ch) in value.iter().enumerate().filter(|_| nuls) {
+        let nuls = if seen & NUL != 0 { value } else { &[] };
+        for (i, &ch) in nuls.iter().enumerate() {
             let index = i % 2;
             if ch == 0 {
                 if last_nul {
@@ -175,6 +175,8 @@ const SPACE: u16 = 1 << 8;
 const NOT_SEMICOLON_ITEM: u16 = 1 << 9;
 /// Not a character a `|`-separated list item may hold.
 const NOT_PIPE_ITEM: u16 = 1 << 10;
+/// A zero byte: only then are the runs of zeros that betray UTF-16 counted.
+const NUL: u16 = 1 << 11;
 
 /// What each byte value is, as far as the statistics care.
 static CLASS: [u16; 256] = {
@@ -195,6 +197,9 @@ static CLASS: [u16; 256] = {
         };
         if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
             class |= SPACE;
+        }
+        if c == 0 {
+            class |= NUL;
         }
         let alnum = c.is_ascii_alphanumeric();
         if !alnum && !matches!(c, b'.' | b'-' | b'_' | b'=' | b',' | b'(' | b')' | b';') {
