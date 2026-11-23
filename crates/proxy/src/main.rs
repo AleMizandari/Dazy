@@ -141,6 +141,11 @@ fn check_ips(cfg: &Config, ips: &[std::net::IpAddr]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a site is called in logs and in the learned state: its first host name.
+fn site_name(site: &config::SiteConfig) -> String {
+    site.hosts.first().cloned().unwrap_or_else(|| "default".into())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let cfg = Config::load(&cli.config)?;
     if !cli.check_ip.is_empty() {
@@ -148,9 +153,11 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
-    let waap = cfg.waap.as_ref().map(waap::Waap::load).transpose()?.map(Arc::new);
+    let site_names: Vec<String> = cfg.sites.iter().map(site_name).collect();
+    let waap = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(Arc::new);
     if let Some(waap) = &waap {
-        info!("content inspection: {:?} mode, model \"{}\"", waap.mode, waap.model_version());
+        let learning = if waap.learns() { "on" } else { "off" };
+        info!("content inspection: {:?} mode, learning {learning}, model \"{}\"", waap.mode, waap.model_version());
     }
     if waap.is_none() && cfg.sites.iter().any(|s| s.waap.is_some()) {
         return Err("a site sets `waap`, but there is no `waap` section with a model".into());
@@ -218,6 +225,7 @@ fn run(cli: Cli) -> Result<(), String> {
             .map_err(|e| format!("sites[{i}]: {e}"))?;
 
         let site = Arc::new(proxy::Site {
+            name: site_name(sc),
             lb,
             upstream_tls: sc.upstream_tls,
             upstream_sni: sni,
@@ -234,6 +242,10 @@ fn run(cli: Cli) -> Result<(), String> {
         if sc.default {
             default_site = Some(site);
         }
+    }
+
+    if let Some(waap) = waap.as_ref().filter(|w| w.learns()) {
+        server.add_service(background_service("waap-learning", services::WaapLearning(waap.clone())));
     }
 
     let ip_intel = ip_intel.map(|(intel, worker)| {

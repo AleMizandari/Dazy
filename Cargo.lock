@@ -2957,6 +2957,7 @@ dependencies = [
  "log",
  "pingora",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tikv-jemallocator",
  "tokio",

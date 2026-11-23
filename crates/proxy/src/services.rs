@@ -53,6 +53,39 @@ impl BackgroundService for RulesReloader {
     }
 }
 
+/// Keeps content inspection's learning going: closes its time windows and
+/// writes what was learned to disk.
+pub struct WaapLearning(pub Arc<crate::waap::Waap>);
+
+#[async_trait]
+impl BackgroundService for WaapLearning {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        const CHECK: Duration = Duration::from_secs(60);
+        const SAVE_EVERY: Duration = Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        let mut saved = started;
+        let waap = &self.0;
+        let save = |waap: &crate::waap::Waap| {
+            if let Err(e) = waap.save() {
+                warn!("content inspection: learned state not saved: {e}");
+            }
+        };
+        waap.tick(Duration::ZERO);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(CHECK) => {}
+                _ = shutdown.changed() => break,
+            }
+            let closed = waap.tick(started.elapsed());
+            if closed || saved.elapsed() >= SAVE_EVERY {
+                save(waap);
+                saved = std::time::Instant::now();
+            }
+        }
+        save(waap);
+    }
+}
+
 /// Drains the IP lookup queue.
 pub struct IpIntelService(pub waf_security::ipintel::Worker);
 

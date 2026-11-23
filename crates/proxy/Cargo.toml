@@ -17,6 +17,8 @@ pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+# the learned state of content inspection is kept as JSON
+serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
 # only for the ex_data index type, which pingora does not re-export

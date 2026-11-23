@@ -6,6 +6,7 @@
 //! per-parameter indicator filters and the reputation of the sender. Scores are
 //! therefore the model's raw scores.
 
+use crate::indicators::KeywordTypes;
 use crate::scan::ScanResult;
 use crate::scores::{self, Scores};
 use crate::signatures::Signatures;
@@ -69,6 +70,9 @@ pub struct Model {
     pub version: String,
     pub signatures: Signatures,
     pub scores: Scores,
+    /// Which keywords are a normal part of which kind of content
+    /// (`waap_kw_type_map`), for the learned type filter.
+    pub keyword_types: KeywordTypes,
 }
 
 impl Model {
@@ -84,6 +88,7 @@ impl Model {
             version: model["model_version"].as_str().unwrap_or("unknown").to_string(),
             signatures: Signatures::new(&model["waap_signatures"])?,
             scores: Scores::from_model(model)?,
+            keyword_types: KeywordTypes::from_model(model)?,
         })
     }
 
@@ -98,6 +103,12 @@ impl Model {
 
     /// Scores what a scan found.
     pub fn score(&self, scan: ScanResult, location: &str, param: &str) -> Finding {
+        self.score_with(scan, location, param, |_| {})
+    }
+
+    /// Scores what a scan found, after `learned` has had the chance to take out
+    /// the keywords that are known to be ordinary in this place.
+    pub fn score_with(&self, mut scan: ScanResult, location: &str, param: &str, learned: impl FnOnce(&mut BTreeSet<String>)) -> Finding {
         // A pattern's name counts as a keyword only when none of the texts it
         // matched is one already: otherwise the same thing would be counted twice.
         let mut set: BTreeSet<String> = scan.keyword_matches.iter().cloned().collect();
@@ -106,12 +117,16 @@ impl Model {
                 set.insert(group.clone());
             }
         }
+        learned(&mut set);
         for keyword in self.signatures.filter_parameters.get(param).into_iter().flatten() {
             set.remove(keyword);
         }
         for keyword in &self.signatures.remove_keywords_always {
             set.remove(keyword);
         }
+
+        // from here on the keywords are the ones that count
+        scan.keyword_matches = set.iter().cloned().collect();
 
         // A keyword contained in another one ("passwd" in "/etc/passwd") says
         // nothing more than the longer one does.

@@ -25,6 +25,8 @@ use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPO
 use waf_security::tls_fingerprint::ClientInfo;
 
 pub struct Site {
+    /// Its first host name.
+    pub name: String,
     pub lb: Balancer,
     pub upstream_tls: bool,
     pub upstream_sni: String,
@@ -83,6 +85,9 @@ pub struct Ctx {
     /// again together with the next piece.
     waf_tail: Option<Vec<u8>>,
     is_api: bool,
+    /// Site name and client address, as content inspection's learning knows them.
+    waf_site: String,
+    waf_source: String,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -395,6 +400,23 @@ impl WafProxy {
     }
 }
 
+/// Where a request comes from, for content inspection's learning.
+fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf_waap::engine::Origin<'a> {
+    let header = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    waf_waap::engine::Origin {
+        site: &ctx.waf_site,
+        source: &ctx.waf_source,
+        user_agent: header("user-agent"),
+        uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
+        host: strip_port(request_host(req).unwrap_or("")),
+        referer: header("referer"),
+        // what the client claims, not what the proxy sets: learning may use it
+        // to tell users behind one address apart
+        x_forwarded_for: header("x-forwarded-for"),
+        cookie: cookies,
+    }
+}
+
 fn request_host(req: &RequestHeader) -> Option<&str> {
     // HTTP/2 carries the host in :authority (the URI), HTTP/1 in the Host header
     req.uri
@@ -503,9 +525,10 @@ impl ProxyHttp for WafProxy {
         // What the request carries, before the rules ask about it
         let waap = self.waap.as_ref().map(|w| (w, site.as_ref().and_then(|s| s.waap).unwrap_or(w.mode))).filter(|(_, mode)| *mode != WaapMode::Off);
         if let Some((waap, mode)) = &waap {
-            let uri = req.uri.path_and_query().map_or("/", |p| p.as_str());
             let headers: Vec<(&[u8], &[u8])> = req.headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-            ctx.waf = waap.inspect_head(req.uri.path(), uri.as_bytes(), headers.iter().copied());
+            ctx.waf_site = site.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+            ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+            ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
             ctx.waf_prevent = *mode == WaapMode::Prevent;
             ctx.waf_body = Some(Vec::new());
         }
@@ -801,7 +824,7 @@ impl ProxyHttp for WafProxy {
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-            let found = waap.inspect_body(req.uri.path(), content_type, &held);
+            let found = waap.inspect_body(&waf_origin(req, ctx, &cookies(req)), content_type, &held);
             self.judge_body(session, ctx, waap, found)?;
             if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
                 ctx.waf_tail = Some(held[held.len().saturating_sub(TAIL_OVERLAP)..].to_vec());
@@ -812,7 +835,8 @@ impl ProxyHttp for WafProxy {
             // as it comes, together with the end of the one before it.
             if let Some(chunk) = body.as_ref().filter(|chunk| !chunk.is_empty()) {
                 window.extend_from_slice(chunk);
-                let found = waap.inspect_body(session.req_header().uri.path(), None, &window);
+                let req = session.req_header();
+                let found = waap.inspect_body(&waf_origin(req, ctx, &cookies(req)), None, &window);
                 self.judge_body(session, ctx, waap, found)?;
                 window.drain(..window.len().saturating_sub(TAIL_OVERLAP));
             }

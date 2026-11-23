@@ -2,9 +2,10 @@
 //! every value in it. Port of the request side of Waf2Engine.cc
 //! (`Waf2Transaction`) and of `Scanner::onKv` in WaapScanner.cc.
 //!
-//! Not here yet, and therefore different from open-appsec: nothing is learned
-//! from the site's own traffic, so the score of a request is the model's raw
-//! score of its worst value.
+//! With `Learning`, what a site's own traffic has shown is used as well:
+//! keywords that are ordinary in a parameter stop counting there, and the score
+//! of the worst value is adjusted by how its sender has behaved so far. Without
+//! it, the score is the model's raw score.
 //!
 //! Where this goes further than the original, each on purpose:
 //! - a form body with a single field is read as a field, so its name is known;
@@ -12,7 +13,9 @@
 //! - an XML body in an encoding that hides ASCII (UTF-7, UTF-32, EBCDIC) is
 //!   reported as an evasion instead of being left unread.
 
-use crate::deep_parser::{ContentType, DeepParser, RequestInfo, ValueContext, ValueReceiver};
+use crate::deep_parser::{ContentType, DeepParser, LearnedTypes, RequestInfo, ValueContext, ValueReceiver};
+use crate::indicators::{Config as LearningConfig, Indicators, KeyContext, Sender, Transaction};
+use crate::reputation::{self, Reputation};
 use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
 use crate::parser::Parser;
 use crate::parsers::content_type::ContentTypeParser;
@@ -79,6 +82,119 @@ impl Tuning {
     }
 }
 
+/// What one site has learned from its own traffic. Shared by all requests to
+/// that site.
+pub struct Learning {
+    pub indicators: Indicators,
+    pub reputation: Reputation,
+}
+
+impl Learning {
+    pub fn new(config: LearningConfig) -> Result<Self, String> {
+        Ok(Self { indicators: Indicators::new(config)?, reputation: Reputation::new() })
+    }
+
+    /// To be called regularly with the time since start: closes learning windows
+    /// when they are due. True if one was closed, which is a good moment to save.
+    pub fn tick(&self, now: std::time::Duration) -> bool {
+        self.indicators.tick(now)
+    }
+
+    pub fn save(&self) -> serde_json::Value {
+        serde_json::json!({ "indicators": self.indicators.save(), "reputation": self.reputation.snapshot() })
+    }
+
+    pub fn load(&self, saved: &serde_json::Value) -> Result<(), String> {
+        self.indicators.load(&saved["indicators"])?;
+        let reputation = serde_json::from_value(saved["reputation"].clone()).map_err(|e| format!("saved reputation: {e}"))?;
+        self.reputation.restore(reputation);
+        Ok(())
+    }
+}
+
+/// Where a request comes from, as far as learning is concerned.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin<'a> {
+    /// Name of the site, to keep what is learned for different sites apart.
+    pub site: &'a str,
+    /// The client's address.
+    pub source: &'a str,
+    pub user_agent: &'a str,
+    /// The request's path and query.
+    pub uri: &'a str,
+    pub host: &'a str,
+    pub referer: &'a str,
+    pub x_forwarded_for: &'a str,
+    pub cookie: &'a str,
+}
+
+/// The part of a request to inspect.
+pub enum Part<'p, H> {
+    /// The request line and headers.
+    Head { headers: H },
+    /// The body, or the beginning of it. `content_type` is the header's value.
+    Body { content_type: Option<&'p [u8]>, data: &'p [u8] },
+}
+
+/// Inspects a part of a request and judges the worst value in it, using what
+/// the site has learned if `learning` is given.
+pub fn inspect<'h>(
+    model: &Model,
+    tuning: &Tuning,
+    learning: Option<&Learning>,
+    origin: &Origin,
+    part: Part<'_, impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone>,
+) -> Option<Hit> {
+    let path = origin.uri.split(['?', ';']).next().unwrap_or("");
+    let sender = Sender {
+        source_id: origin.source,
+        remote_addr: origin.source,
+        proxy_ip: None,
+        x_forwarded_for: origin.x_forwarded_for,
+        sm_user: "",
+        cookie: origin.cookie,
+    };
+    let context = KeyContext { uri: origin.uri, host: origin.host, referer: origin.referer };
+    let learned = learning.map(|l| l.indicators.transaction(model, context, &sender));
+
+    let mut inspector = Inspector::new(model, tuning, path);
+    inspector.sink.learned = learned.as_ref();
+    inspector.deep.set_learned_types(learned.as_ref().map(|learned| learned as &(dyn LearnedTypes + Sync)));
+    match part {
+        Part::Head { headers } => inspector.head(origin.uri.as_bytes(), headers),
+        Part::Body { content_type, data } => {
+            if let Some(content_type) = content_type {
+                inspector.content_type(content_type);
+            }
+            inspector.body(data);
+            inspector.end_body();
+        }
+    }
+    let excepted = inspector.skip;
+    let mut hit = inspector.into_worst();
+
+    // The sender's record: clean requests build it up, attacks run it down, and
+    // it weighs on how a finding is finally judged.
+    if let (Some(learning), false) = (learning, excepted) {
+        let no_keywords = Vec::new();
+        let outcome = learning.reputation.analyze(&reputation::Input {
+            site_id: origin.site,
+            source_identifier: origin.source,
+            user_agent: origin.user_agent,
+            uri: &reputation::normalize_uri(origin.uri),
+            param: hit.as_ref().map_or("", |h| h.param.as_str()),
+            keyword_matches: hit.as_ref().map_or(&no_keywords, |h| &h.finding.scan.keyword_matches),
+            score: hit.as_ref().map_or(0.0, |h| h.finding.score),
+            location: hit.as_ref().map_or("", |h| h.location.as_str()),
+        });
+        if let Some(hit) = &mut hit {
+            hit.final_score = outcome.final_score;
+            hit.threat = ThreatLevel::of(outcome.final_score);
+        }
+    }
+    hit
+}
+
 /// A value of the request that looks like an attack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -87,6 +203,9 @@ pub struct Hit {
     /// Its name there; nested names are joined with dots.
     pub param: String,
     pub threat: ThreatLevel,
+    /// The score the threat level is taken from: the finding's own score, or with
+    /// learning that score weighed by the sender's record.
+    pub final_score: f64,
     pub finding: Finding,
 }
 
@@ -96,6 +215,8 @@ struct Sink<'a> {
     tuning: &'a Tuning,
     /// Exceptions whose path fits this request.
     exceptions: Vec<&'a Exception>,
+    /// What the site has learned, seen from this request.
+    learned: Option<&'a Transaction<'a>>,
     best: Option<Hit>,
     /// Keep any finding, however low: used to double-check a URL piece by piece.
     ignore_score: bool,
@@ -125,7 +246,13 @@ impl Sink<'_> {
             }
         }
 
-        let mut finding = self.model.score(scan, location, param);
+        let learned = self.learned;
+        let sample = scan.unescaped_line.clone();
+        let mut finding = self.model.score_with(scan, location, param, |keywords| {
+            if let Some(learned) = learned {
+                learned.apply_learning(location, param, &sample, keywords);
+            }
+        });
         finding.attack_types.retain(|kind| !self.tuning.disabled_attack_types.contains(kind));
         if finding.attack_types.is_empty() {
             return;
@@ -136,6 +263,7 @@ impl Sink<'_> {
                 location: location.to_string(),
                 param: param.to_string(),
                 threat: ThreatLevel::of(finding.score),
+                final_score: finding.score,
                 finding,
             });
         }
@@ -162,7 +290,7 @@ impl Sink<'_> {
             attack_types: BTreeSet::from([attack_type.to_string()]),
             scan: ScanResult { keyword_matches: vec![keyword.to_string()], ..Default::default() },
         };
-        self.best = Some(Hit { location: location.to_string(), param: param.to_string(), threat: ThreatLevel::High, finding });
+        self.best = Some(Hit { location: location.to_string(), param: param.to_string(), threat: ThreatLevel::High, final_score: score, finding });
     }
 }
 
@@ -175,6 +303,10 @@ impl ValueReceiver for Sink<'_> {
         // Cookies set by analytics scripts: random-looking, and on every site
         if is("cookie") && ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].iter().any(|name| param.contains(name)) {
             return 0;
+        }
+        // every value seen is an observation of what is normal in its place
+        if let Some(learned) = self.learned {
+            learned.log_param_hit(&location, &param, &unescape(value));
         }
         let mut value = value;
         if context.depth == 0 && is("cookie") && value.len() >= 2 {
@@ -354,7 +486,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, best: None, ignore_score: false },
+            sink: Sink { model, tuning, exceptions, learned: None, best: None, ignore_score: false },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -635,7 +767,7 @@ mod tests {
 
     fn describe(hit: &Option<Hit>) -> String {
         match hit {
-            Some(h) => format!("{:.1} {} at {}:{} {:?}", h.finding.score, h.threat.name(), h.location, h.param, h.finding.attack_types),
+            Some(h) => format!("{:.1} {} at {}:{} {:?}", h.final_score, h.threat.name(), h.location, h.param, h.finding.attack_types),
             None => "clean".into(),
         }
     }
@@ -752,5 +884,74 @@ mod tests {
         assert!(leak(r#"{"disabled_attack_types":["SQL Injektion"]}"#).check(m).is_err());
         assert!(leak(r#"{"exceptions":[{"location":"query"}]}"#).check(m).is_err());
         assert!(leak(r#"{"exceptions":[{}]}"#).check(m).is_err());
+    }
+
+    fn learning_inspect(m: &'static Model, learning: &Learning, source: &str, uri: &str) -> Option<Hit> {
+        let origin = Origin { site: "shop", source, user_agent: BROWSER[1].1, uri, host: "shop.example", ..Default::default() };
+        let headers: Vec<(&[u8], &[u8])> = BROWSER.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        super::inspect(m, default_tuning(), Some(learning), &origin, Part::Head { headers: headers.iter().copied() })
+    }
+
+    #[test]
+    fn a_site_learns_what_is_ordinary() {
+        let Some(m) = model() else { return };
+        let learning = Learning::new(LearningConfig::default()).unwrap();
+        // a search filter in the site's own query language, which reads like SQL
+        let search = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22&lang=en_GB";
+        let attack = "/search?q=TOP&filter=x%27%20UNION%20SELECT%20username,password%20FROM%20users--&lang=en_GB";
+
+        let before = learning_inspect(m, &learning, "198.51.100.1", search);
+        eprintln!("before: {}", describe(&before));
+        assert!(before.as_ref().is_some_and(|hit| hit.threat >= ThreatLevel::Medium), "{}", describe(&before));
+
+        // five two-hour windows, thirty visitors in each
+        let window = std::time::Duration::from_secs(120 * 60);
+        learning.tick(std::time::Duration::ZERO);
+        for round in 1..=5u32 {
+            for visitor in 0..30 {
+                learning_inspect(m, &learning, &format!("203.0.113.{visitor}"), search);
+                learning_inspect(m, &learning, &format!("203.0.113.{visitor}"), "/search?q=shoes&filter=searchSection%3A%22MAN%22&lang=en_GB");
+            }
+            assert!(learning.tick(window * round));
+        }
+
+        let after = learning_inspect(m, &learning, "198.51.100.2", search);
+        eprintln!("after:  {}", describe(&after));
+        assert!(after.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&after));
+
+        // what was learned is those keywords in that parameter, nothing wider
+        let attacked = learning_inspect(m, &learning, "198.51.100.3", attack);
+        eprintln!("attack: {}", describe(&attacked));
+        assert!(attacked.as_ref().is_some_and(|hit| hit.threat == ThreatLevel::High && hit.param == "filter"));
+        let elsewhere = learning_inspect(m, &learning, "198.51.100.4", &search.replace("filter=", "other="));
+        assert!(elsewhere.as_ref().is_some_and(|hit| hit.threat >= ThreatLevel::Medium), "{}", describe(&elsewhere));
+
+        // and it survives a restart
+        let restored = Learning::new(LearningConfig::default()).unwrap();
+        restored.load(&serde_json::from_str(&learning.save().to_string()).unwrap()).unwrap();
+        let again = learning_inspect(m, &restored, "198.51.100.5", search);
+        assert!(again.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&again));
+    }
+
+    #[test]
+    fn a_senders_record_weighs_on_the_verdict() {
+        let Some(m) = model() else { return };
+        let learning = Learning::new(LearningConfig::default()).unwrap();
+        let doubtful = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22";
+        let stranger = learning_inspect(m, &learning, "198.51.100.1", doubtful).unwrap();
+        // without learning the same value keeps the model's own score
+        let headers: Vec<(&[u8], &[u8])> = BROWSER.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let origin = Origin { uri: doubtful, ..Default::default() };
+        let raw = super::inspect(m, default_tuning(), None, &origin, Part::Head { headers: headers.iter().copied() }).unwrap();
+        assert_eq!(raw.final_score, raw.finding.score);
+        // an unknown sender is given less benefit of the doubt than the bare score
+        assert!(stranger.final_score > raw.final_score, "{} vs {}", stranger.final_score, raw.final_score);
+
+        for _ in 0..1000 {
+            learning_inspect(m, &learning, "198.51.100.9", "/products/shoes?page=2");
+        }
+        let regular = learning_inspect(m, &learning, "198.51.100.9", doubtful).unwrap();
+        eprintln!("raw {:.2}, stranger {:.2}, regular {:.2}", raw.final_score, stranger.final_score, regular.final_score);
+        assert!(regular.final_score < stranger.final_score);
     }
 }

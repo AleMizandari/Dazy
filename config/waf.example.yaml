@@ -78,6 +78,17 @@ waap:
   beyond_limit: scan                  # what happens to the rest of a larger body:
                                       # scan  = read as plain text while it passes through
                                       # pass  = not read    block = refuse such bodies (413)
+  # Learning from each site's own traffic. Two things are learned: which keywords
+  # are ordinary in which parameter (they stop counting there once enough
+  # different visitors have sent them in enough time windows), and how each sender
+  # has behaved (a long clean record earns some benefit of the doubt). With the
+  # defaults a parameter needs at least 3 different client addresses per window
+  # and about 8 hours before anything is learned for it.
+  learning:
+    enabled: true
+    state_file: /var/lib/waf/waap-learning.json   # kept across restarts; omit to start
+                                                  # from nothing every time
+    window_minutes: 120
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:
