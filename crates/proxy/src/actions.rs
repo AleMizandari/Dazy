@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use waf_ratelimit::{Limit, RateLimiter};
 use waf_rules::{Facts, RuleSet};
@@ -21,7 +22,7 @@ pub enum Action {
     Challenge(Mode),
     /// Say how the response is cached, then carry on. The first such rule that
     /// matches decides.
-    Cache(waf_cache::Override),
+    Cache(Arc<waf_cache::Override>),
 }
 
 impl Action {
@@ -32,7 +33,7 @@ impl Action {
             "log" => no_params(name, params).map(|_| Action::Log),
             "rate_limit" => RateLimit::from_params(params).map(Action::RateLimit),
             "challenge" => challenge_mode(params).map(Action::Challenge),
-            "cache" => cache_override(params).map(Action::Cache),
+            "cache" => cache_override(params).map(|o| Action::Cache(Arc::new(o))),
             // A typo here would otherwise leave a rule silently doing nothing
             other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit, challenge, cache)")),
         }
@@ -63,25 +64,72 @@ fn challenge_mode(params: &serde_yaml::Value) -> Result<Mode, String> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 struct CacheParams {
     /// Seconds to keep the response, whatever the origin says about freshness.
-    #[serde(default)]
     ttl: Option<u64>,
+    /// Seconds by status (`"404"`, `"4xx"`, `"200-299"`); 0 never keeps it.
+    ttl_by_status: std::collections::BTreeMap<String, u64>,
+    /// Seconds browsers are told to keep it.
+    browser_ttl: Option<u64>,
     /// Neither look the request up nor keep its response.
-    #[serde(default)]
     bypass: bool,
+    /// Bypass when the request carries one of these cookies (`name*` for a prefix).
+    bypass_cookies: Vec<String>,
+    key: KeyParams,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct KeyParams {
+    /// `{ only: [...] }` or `{ except: [...] }`; all parameters when left out.
+    query: Option<QueryParams>,
+    headers: Vec<String>,
+    cookies: Vec<String>,
+    device: bool,
+}
+
+/// One of the two.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryParams {
+    only: Option<Vec<String>>,
+    except: Option<Vec<String>>,
 }
 
 fn cache_override(params: &serde_yaml::Value) -> Result<waf_cache::Override, String> {
-    let p: CacheParams = serde_yaml::from_value(params.clone()).map_err(|e| format!("cache params: {e}"))?;
-    match (p.ttl, p.bypass) {
-        (None, false) => Err("cache: give `ttl` (seconds) or `bypass: true`".into()),
-        (Some(_), true) => Err("cache: `ttl` and `bypass` together make no sense".into()),
-        (Some(0), _) => Err("cache: `ttl` must be at least 1".into()),
-        (ttl, bypass) => Ok(waf_cache::Override { ttl: ttl.map(Duration::from_secs), bypass }),
+    let p: CacheParams = if params.is_null() { CacheParams::default() } else { serde_yaml::from_value(params.clone()).map_err(|e| format!("cache params: {e}"))? };
+    let shapes = p.ttl.is_some() || !p.ttl_by_status.is_empty() || p.browser_ttl.is_some() || !p.bypass_cookies.is_empty();
+    let keyed = p.key.query.is_some() || !p.key.headers.is_empty() || !p.key.cookies.is_empty() || p.key.device;
+    if p.bypass && (shapes || keyed) {
+        return Err("cache: `bypass: true` stands alone".into());
     }
+    if !p.bypass && !shapes && !keyed {
+        return Err("cache: give `ttl`, `ttl_by_status`, `browser_ttl`, `bypass_cookies`, `key` or `bypass: true`".into());
+    }
+    if p.ttl == Some(0) {
+        return Err("cache: `ttl` must be at least 1 (use `bypass: true` to not cache)".into());
+    }
+    let ttl_by_status = p
+        .ttl_by_status
+        .iter()
+        .map(|(range, secs)| waf_cache::StatusTtl::parse(range, Duration::from_secs(*secs)).map_err(|e| format!("cache: ttl_by_status: {e}")))
+        .collect::<Result<_, _>>()?;
+    let query = match p.key.query {
+        None => waf_cache::QueryFilter::All,
+        Some(QueryParams { only: Some(names), except: None }) => waf_cache::QueryFilter::Only(names),
+        Some(QueryParams { only: None, except: Some(names) }) => waf_cache::QueryFilter::Except(names),
+        Some(_) => return Err("cache: key.query takes one of `only` and `except`".into()),
+    };
+    Ok(waf_cache::Override {
+        ttl: p.ttl.map(Duration::from_secs),
+        ttl_by_status,
+        browser_ttl: p.browser_ttl.map(Duration::from_secs),
+        bypass: p.bypass,
+        bypass_cookies: p.bypass_cookies,
+        key: waf_cache::KeyOptions { query, headers: p.key.headers, cookies: p.key.cookies, device: p.key.device },
+    })
 }
 
 fn error_status(action: &str, status: u16) -> Result<u16, String> {
@@ -310,7 +358,28 @@ mod tests {
         assert!(action("challenge", "{ level: 1 }").is_err());
         assert!(matches!(action("cache", "{ ttl: 600 }"), Ok(Action::Cache(o)) if o.ttl == Some(Duration::from_secs(600)) && !o.bypass));
         assert!(matches!(action("cache", "{ bypass: true }"), Ok(Action::Cache(o)) if o.bypass));
-        for bad in ["~", "{}", "{ ttl: 0 }", "{ ttl: 5, bypass: true }", "{ tll: 5 }"] {
+        let full = action(
+            "cache",
+            r#"{ ttl: 300, ttl_by_status: { "2xx": 3600, "404": 60, "5xx": 0 }, browser_ttl: 60, bypass_cookies: ["session"],
+                 key: { query: { only: [page] }, headers: [X-Region], cookies: [currency], device: true } }"#,
+        );
+        let o = match full { Ok(Action::Cache(o)) => o, Err(e) => panic!("{e}"), Ok(_) => panic!("not a cache action") };
+        assert_eq!((o.ttl_by_status.len(), o.browser_ttl, o.bypass_cookies.len()), (3, Some(Duration::from_secs(60)), 1));
+        assert_eq!(o.key.query, waf_cache::QueryFilter::Only(vec!["page".into()]));
+        assert!(o.key.device && o.key.headers == ["X-Region"] && o.key.cookies == ["currency"]);
+        assert!(matches!(action("cache", "{ key: { query: { except: [v] } } }"), Ok(Action::Cache(o)) if o.key.query == waf_cache::QueryFilter::Except(vec!["v".into()])));
+        for bad in [
+            "~",
+            "{}",
+            "{ ttl: 0 }",
+            "{ ttl: 5, bypass: true }",
+            "{ tll: 5 }",
+            "{ ttl_by_status: { \"9xx\": 5 } }",
+            "{ key: { query: { some: [a] } } }",
+            "{ key: { query: { only: [a], except: [b] } } }",
+            "{ key: { query: {} } }",
+            "{ bypass: true, key: { device: true } }",
+        ] {
             assert!(action("cache", bad).is_err(), "{bad}");
         }
     }

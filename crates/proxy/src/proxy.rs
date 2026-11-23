@@ -71,9 +71,11 @@ pub struct Cache {
 pub struct Ctx {
     site: Option<Arc<Site>>,
     /// What a `cache` rule said about this request.
-    cache_rule: Option<waf_cache::Override>,
+    cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
     cache_bypass: Option<&'static str>,
+    /// The client carries a challenge pass (as the shield was told).
+    verified: bool,
     bot: Option<Verdict>,
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
     signals: String,
@@ -467,7 +469,7 @@ impl WafProxy {
                     }
                 }
                 Action::Cache(rule) => {
-                    cache_rule.get_or_insert(*rule);
+                    cache_rule.get_or_insert_with(|| rule.clone());
                     Flow::Continue
                 }
                 Action::RateLimit(rl) => {
@@ -528,6 +530,7 @@ impl WafProxy {
         let verified = self.sensor.as_ref().is_some_and(|sensor| {
             sensor.challenge().has_pass(&cookies(req), strip_port(request_host(req).unwrap_or("")), ja4.unwrap_or(""), user_agent.unwrap_or(""))
         });
+        ctx.verified = verified;
         let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
             return Ok(false);
         };
@@ -535,6 +538,12 @@ impl WafProxy {
             &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified },
             std::time::Instant::now(),
         );
+        let path = path.to_string();
+        self.act_on_shield(session, ctx, decision, &path).await
+    }
+
+    /// Answers a request as the shield decided. True if a response was sent.
+    async fn act_on_shield(&self, session: &mut Session, ctx: &mut Ctx, decision: ShieldDecision, path: &str) -> Result<bool> {
         ctx.shield = (!decision.is_allow()).then(|| decision.reason().map_or("", |r| r.as_str()));
         match decision {
             ShieldDecision::Allow => Ok(false),
@@ -601,6 +610,11 @@ fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf
         cookie: cookies,
         deadline: None,
     }
+}
+
+/// What a `cache` rule said about the request, or nothing.
+fn cache_rule(ctx: &Ctx) -> &waf_cache::Override {
+    ctx.cache_rule.as_deref().unwrap_or(&waf_cache::policy::NO_RULE)
 }
 
 /// How the cache served a request, for the response header and the log.
@@ -883,7 +897,7 @@ impl ProxyHttp for WafProxy {
         let (Some(cache), Some(site)) = (&self.cache, &ctx.site) else {
             return Ok(());
         };
-        let settings = waf_cache::CacheSettings { site: &site.cache, rule: ctx.cache_rule.unwrap_or_default() };
+        let settings = waf_cache::CacheSettings { site: &site.cache, rule: cache_rule(ctx) };
         if let Some(reason) = waf_cache::policy::request_bypass(session.req_header(), &settings) {
             ctx.cache_bypass = Some(reason);
             return Ok(());
@@ -895,10 +909,12 @@ impl ProxyHttp for WafProxy {
 
     fn cache_key_callback(&self, session: &Session, ctx: &mut Ctx) -> Result<CacheKey> {
         let req = session.req_header();
-        let mode = ctx.site.as_ref().map_or_else(Default::default, |site| site.cache.query);
+        let default_site = waf_cache::SiteCache::default();
+        let site = ctx.site.as_ref().map_or(&default_site, |site| &site.cache);
+        let settings = waf_cache::CacheSettings { site, rule: cache_rule(ctx) };
         let scheme = if is_tls(session) { "https" } else { "http" };
         let host = strip_port(request_host(req).unwrap_or(""));
-        let url = waf_cache::policy::key_url(scheme, host, req.uri.path(), req.uri.query(), mode);
+        let url = waf_cache::policy::key_url(scheme, host, req.uri.path(), req.uri.query(), &settings);
         Ok(CacheKey::new(url, ""))
     }
 
@@ -906,8 +922,38 @@ impl ProxyHttp for WafProxy {
         let Some(site) = &ctx.site else {
             return Ok(RespCacheable::Uncacheable(pingora_cache::NoCacheReason::NeverEnabled));
         };
-        let settings = waf_cache::CacheSettings { site: &site.cache, rule: ctx.cache_rule.unwrap_or_default() };
+        let settings = waf_cache::CacheSettings { site: &site.cache, rule: cache_rule(ctx) };
         Ok(waf_cache::policy::response_cacheable(resp, session.req_header().uri.path(), false, &settings))
+    }
+
+    /// After a cache miss, before the origin: a miss on something the cache
+    /// should have answered counts towards the client's miss limit and the
+    /// path's busting guard. Pingora calls this only once the cache has missed.
+    async fn proxy_upstream_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        let (Some(shield), Some(site)) = (&self.shield, &ctx.site) else {
+            return Ok(true);
+        };
+        if !session.cache.enabled() || !matches!(session.cache.phase(), CachePhase::Miss | CachePhase::Expired) {
+            return Ok(true);
+        }
+        let req = session.req_header();
+        let path = req.uri.path().to_string();
+        // what was meant to be answered from the cache: a static file, or what a rule caches
+        let expected = waf_cache::policy::is_static_path(&path) || cache_rule(ctx).ttl.is_some() || !cache_rule(ctx).ttl_by_status.is_empty();
+        let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
+            return Ok(true);
+        };
+        if !expected {
+            return Ok(true);
+        }
+        let miss = waf_shield::Miss { ip, site: &site.name, path: &path, has_query: req.uri.query().is_some_and(|q| !q.is_empty()), verified: ctx.verified };
+        let decision = shield.check_miss(&miss, Instant::now());
+        if decision.is_allow() {
+            return Ok(true);
+        }
+        // nothing will be fetched for the cache now
+        session.cache.disable(pingora_cache::NoCacheReason::DeclinedToUpstream);
+        Ok(!self.act_on_shield(session, ctx, decision, &path).await?)
     }
 
     /// Within the time the site allows (Pingora checks it before asking):
@@ -919,12 +965,18 @@ impl ProxyHttp for WafProxy {
 
     fn cache_vary_filter(&self, meta: &CacheMeta, ctx: &mut Ctx, req: &RequestHeader) -> Option<HashBinary> {
         // pages the sensor goes into are asked for uncompressed
-        waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""))
+        waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""), &cache_rule(ctx).key)
     }
 
     async fn response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
         if self.cache.is_some() {
             resp.insert_header("X-Cache-Status", cache_status(session, ctx))?;
+            // never for a request kept out of the cache (signed in, credentials):
+            // its page is that visitor's alone
+            let browser = waf_cache::policy::browser_cache_control(resp, cache_rule(ctx)).filter(|_| ctx.cache_bypass.is_none());
+            if let Some(browser) = browser {
+                resp.insert_header(http::header::CACHE_CONTROL, browser)?;
+            }
         }
         if !ctx.may_inject {
             return Ok(());

@@ -134,10 +134,19 @@ rules:
     params: { requests: 1200, period: 60 }
 
   - id: cache-product-pages
-    description: Pages the origin sends without cache headers, kept for 5 minutes
+    description: Pages the origin sends without cache headers, for anonymous visitors
     expression: starts_with(http.request.uri.path, "/products/")
     action: cache
-    params: { ttl: 300 }
+    params:
+      ttl: 300                         # kept 5 minutes, whatever the origin says
+      ttl_by_status: { "404": 60, "5xx": 0 }   # by status; 0 = never kept
+      browser_ttl: 60                  # Cache-Control: max-age sent to browsers
+      bypass_cookies: ["session", "cart_*"]    # signed-in visitors go to the origin
+      key:
+        query: { only: [page, sort, color] }   # or { except: [...] }
+        cookies: [currency]            # each currency its own copy
+        device: false                  # true: phones, tablets, desktops apart
+        # headers: [X-Region]
 
   - id: never-cache-checkout
     expression: starts_with(http.request.uri.path, "/checkout")

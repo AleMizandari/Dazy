@@ -49,7 +49,33 @@ pub struct ShieldConfig {
     pub bans: BanConfig,
     pub attack: AttackConfig,
     pub heavy_hitters: HeavyHitterConfig,
+    pub cache_misses: CacheMissConfig,
     pub capacity: CapacityConfig,
+}
+
+/// Cache busting: making requests the cache cannot answer (`?x=<random>` on a
+/// cached file) so that every one goes to the origin. Only requests that should
+/// have been answered from the cache and were not are counted here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheMissConfig {
+    /// Such misses per address. A first visit to a site misses on every file
+    /// once (the burst); a person never keeps missing at this rate.
+    pub per_ip: Rate,
+    /// Misses with a query string on one path, within `window_secs`, from all
+    /// addresses together, that put the path under guard: many addresses each
+    /// staying under their own limit.
+    pub path_misses: u32,
+    pub window_secs: u32,
+    /// How long a path stays under guard, during which a miss on it from a
+    /// client that has not proven itself gets the challenge.
+    pub guard_secs: u32,
+}
+
+impl Default for CacheMissConfig {
+    fn default() -> Self {
+        Self { per_ip: Rate::new(10.0, 100.0), path_misses: 300, window_secs: 10, guard_secs: 120 }
+    }
 }
 
 impl Default for ShieldConfig {
@@ -63,6 +89,7 @@ impl Default for ShieldConfig {
             bans: BanConfig::default(),
             attack: AttackConfig::default(),
             heavy_hitters: HeavyHitterConfig::default(),
+            cache_misses: CacheMissConfig::default(),
             capacity: CapacityConfig::default(),
         }
     }
@@ -275,6 +302,8 @@ pub struct CapacityConfig {
     /// Sites tracked for attack detection; requests for further site names only count
     /// globally. Pass the configured site name, not the raw Host header.
     pub sites: usize,
+    /// Paths tracked for cache busting.
+    pub paths: usize,
 }
 
 impl Default for CapacityConfig {
@@ -284,12 +313,17 @@ impl Default for CapacityConfig {
             networks: 100_000,
             bans: 100_000,
             sites: 256,
+            paths: 100_000,
         }
     }
 }
 
 impl ShieldConfig {
     pub fn validate(&self) -> Result<(), String> {
+        self.cache_misses.per_ip.validate("cache_misses.per_ip")?;
+        if self.cache_misses.path_misses == 0 || self.cache_misses.window_secs == 0 {
+            return Err("cache_misses.path_misses and window_secs must be at least 1".into());
+        }
         AllowList::parse(&self.allow)?;
         if !(8..=32).contains(&self.ipv4_prefix) {
             return Err("ipv4_prefix must be within 8..=32".into());

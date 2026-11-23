@@ -32,6 +32,14 @@ pub enum QueryMode {
 #[serde(default, deny_unknown_fields)]
 pub struct SiteCache {
     pub enabled: bool,
+    /// Requests carrying one of these cookies are neither looked up nor
+    /// stored: those of signed-in users, whose pages are their own. A name
+    /// ending in `*` stands for every name it starts.
+    pub bypass_cookies: Vec<String>,
+    /// Query parameters left out of the key (still sent to the origin):
+    /// tracking parameters that change nothing in the page, and would
+    /// otherwise make every shared link its own object.
+    pub ignore_query_params: Vec<String>,
     /// How long a static file is kept when its origin says nothing, seconds.
     pub static_ttl_secs: u64,
     pub query: QueryMode,
@@ -45,25 +53,126 @@ pub struct SiteCache {
 
 impl Default for SiteCache {
     fn default() -> Self {
-        Self { enabled: true, static_ttl_secs: 2 * 3600, query: QueryMode::Full, stale_while_revalidate_secs: 60, stale_if_error_secs: 24 * 3600 }
+        Self {
+            enabled: true,
+            bypass_cookies: Vec::new(),
+            ignore_query_params: TRACKING_PARAMS.iter().map(|p| p.to_string()).collect(),
+            static_ttl_secs: 2 * 3600,
+            query: QueryMode::Full,
+            stale_while_revalidate_secs: 60,
+            stale_if_error_secs: 24 * 3600,
+        }
     }
 }
 
+/// Parameters advertising and analytics add to links.
+const TRACKING_PARAMS: &[&str] = &["utm_*", "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "dclid", "yclid", "mc_cid", "mc_eid", "_ga", "_gl", "igshid", "ttclid", "twclid", "li_fat_id"];
+
 /// What a rule decided about caching one request.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Override {
     /// Keep the response this long, whatever the origin says about freshness
     /// (but not about cookies, `private` or `no-store`).
     pub ttl: Option<Duration>,
+    /// Times by status, which win over `ttl`; a time of zero means never
+    /// keep a response of that status.
+    pub ttl_by_status: Vec<StatusTtl>,
+    /// What browsers are told: `Cache-Control: max-age` of this many seconds.
+    pub browser_ttl: Option<Duration>,
     /// Neither look up nor store.
     pub bypass: bool,
+    /// As `SiteCache::bypass_cookies`, for the requests the rule matches.
+    pub bypass_cookies: Vec<String>,
+    pub key: KeyOptions,
+}
+
+/// A time for a range of statuses: `404`, `4xx` or `200-299`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusTtl {
+    pub from: u16,
+    pub to: u16,
+    pub ttl: Duration,
+}
+
+impl StatusTtl {
+    pub fn parse(range: &str, ttl: Duration) -> Result<Self, String> {
+        let range = range.trim();
+        let code = |text: &str| text.trim().parse::<u16>().ok().filter(|c| (100..=599).contains(c));
+        let (from, to) = if let Some(class) = range.strip_suffix("xx").and_then(|d| d.parse::<u16>().ok()).filter(|d| (1..=5).contains(d)) {
+            (class * 100, class * 100 + 99)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (code(a).ok_or(format!("status range {range}"))?, code(b).ok_or(format!("status range {range}"))?)
+        } else {
+            let c = code(range).ok_or(format!("status {range}"))?;
+            (c, c)
+        };
+        if from > to {
+            return Err(format!("status range {range} runs backwards"));
+        }
+        Ok(Self { from, to, ttl })
+    }
+}
+
+/// What besides the address goes into the key.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyOptions {
+    pub query: QueryFilter,
+    /// Request headers whose values each get their own object.
+    pub headers: Vec<String>,
+    /// Cookies whose values each get their own object.
+    pub cookies: Vec<String>,
+    /// Phones, tablets and the rest each get their own object.
+    pub device: bool,
+}
+
+/// Which query parameters go into the key. Names ending in `*` match every
+/// name they start.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum QueryFilter {
+    #[default]
+    All,
+    Only(Vec<String>),
+    Except(Vec<String>),
 }
 
 /// Everything that decides about one request.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheSettings<'a> {
     pub site: &'a SiteCache,
-    pub rule: Override,
+    pub rule: &'a Override,
+}
+
+/// No rule.
+pub static NO_RULE: std::sync::LazyLock<Override> = std::sync::LazyLock::new(Override::default);
+
+/// Whether `name` matches one of `patterns` (exact, or by prefix for `x*`).
+pub fn name_matches(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == p,
+    })
+}
+
+/// The cookies of a request, as names and values.
+fn cookies(req: &RequestHeader) -> impl Iterator<Item = (&str, &str)> {
+    req.headers
+        .get_all(header::COOKIE)
+        .into_iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+}
+
+/// `mobile`, `tablet` or `desktop`, from the User-Agent.
+pub fn device(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua.contains("ipad") || ua.contains("tablet") || (ua.contains("android") && !ua.contains("mobile")) {
+        "tablet"
+    } else if ua.contains("mobi") || ua.contains("iphone") || ua.contains("android") {
+        "mobile"
+    } else {
+        "desktop"
+    }
 }
 
 /// File types kept when the origin says nothing, with the content types such a
@@ -113,23 +222,42 @@ pub fn request_bypass(req: &RequestHeader, settings: &CacheSettings) -> Option<&
     if req.headers.contains_key(header::AUTHORIZATION) {
         return Some("credentials");
     }
+    let signed_in = |name: &str| name_matches(&settings.site.bypass_cookies, name) || name_matches(&settings.rule.bypass_cookies, name);
+    if cookies(req).any(|(name, _)| signed_in(name)) {
+        return Some("cookie");
+    }
     None
 }
 
 /// The address an object is kept under: scheme, host and path, and the query
-/// as the site wants it. Unambiguous, since a host holds no `/`.
-pub fn key_url(scheme: &str, host: &str, path: &str, query: Option<&str>, mode: QueryMode) -> String {
+/// as the site and the rule want it. Unambiguous, since a host holds no `/`.
+pub fn key_url(scheme: &str, host: &str, path: &str, query: Option<&str>, settings: &CacheSettings) -> String {
     let host = host.to_ascii_lowercase();
-    let query = match (query.filter(|q| !q.is_empty()), mode) {
-        (None, _) | (_, QueryMode::Ignore) => String::new(),
-        (Some(q), QueryMode::Full) => format!("?{q}"),
-        (Some(q), QueryMode::Sorted) => {
-            let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
+    let kept = |pair: &&str| {
+        let name = pair.split('=').next().unwrap_or("");
+        let wanted = match &settings.rule.key.query {
+            QueryFilter::All => true,
+            QueryFilter::Only(names) => name_matches(names, name),
+            QueryFilter::Except(names) => !name_matches(names, name),
+        };
+        !pair.is_empty() && wanted && !name_matches(&settings.site.ignore_query_params, name)
+    };
+    let mut pairs: Vec<&str> = query.unwrap_or("").split('&').filter(kept).collect();
+    let query = match settings.site.query {
+        _ if pairs.is_empty() => String::new(),
+        QueryMode::Ignore => String::new(),
+        QueryMode::Full => format!("?{}", pairs.join("&")),
+        QueryMode::Sorted => {
             pairs.sort_unstable();
             format!("?{}", pairs.join("&"))
         }
     };
     format!("{scheme}://{host}{path}{query}")
+}
+
+/// Whether a path names a file type that is cached by default.
+pub fn is_static_path(path: &str) -> bool {
+    static_types(path).is_some()
 }
 
 /// The file type a path names, if it is one kept by default.
@@ -145,11 +273,22 @@ fn keepable(status: StatusCode) -> bool {
     matches!(status.as_u16(), 200 | 203 | 204 | 300 | 301 | 308 | 404 | 410)
 }
 
+/// The time a rule gives a status, the narrowest range that covers it.
+fn status_ttl(rule: &Override, status: StatusCode) -> Option<Duration> {
+    let code = status.as_u16();
+    rule.ttl_by_status.iter().filter(|s| (s.from..=s.to).contains(&code)).min_by_key(|s| s.to - s.from).map(|s| s.ttl)
+}
+
 /// Whether, and for how long, a response may be kept. `path` is the request's.
 pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bool, settings: &CacheSettings) -> RespCacheable {
     let no = |reason: &'static str| RespCacheable::Uncacheable(NoCacheReason::Custom(reason));
-    if !keepable(resp.status) {
+    let by_status = status_ttl(settings.rule, resp.status);
+    // partial and conditional answers are never objects
+    if matches!(resp.status.as_u16(), 100..=199 | 206 | 304) || (by_status.is_none() && !keepable(resp.status)) {
         return no("status");
+    }
+    if by_status.is_some_and(|ttl| ttl.is_zero()) {
+        return no("status-rule");
     }
     if resp.headers.contains_key(header::SET_COOKIE) {
         return no("set-cookie");
@@ -170,7 +309,7 @@ pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bo
         }
         RespCacheable::Cacheable(CacheMeta::new(now + ttl, now, site.stale_while_revalidate_secs, site.stale_if_error_secs, header))
     };
-    if let Some(ttl) = settings.rule.ttl {
+    if let Some(ttl) = by_status.or(settings.rule.ttl) {
         return keep(ttl);
     }
     // what the origin says, without defaults of our own
@@ -196,7 +335,10 @@ pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bo
 ///
 /// `asked_encoding` is the `Accept-Encoding` the proxy sent the origin, when it
 /// changed the client's (it asks for plain pages it adds a script to).
-pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&str>) -> Option<pingora_cache::key::HashBinary> {
+///
+/// What a rule adds to the key (headers, cookies, device) goes in here too,
+/// so that purging an address removes every version kept for it.
+pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&str>, key: &KeyOptions) -> Option<pingora_cache::key::HashBinary> {
     let mut names: Vec<String> = meta
         .headers()
         .get_all(header::VARY)
@@ -217,7 +359,28 @@ pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&s
         };
         builder.add_owned_name_value(name, value);
     }
+    for name in &key.headers {
+        let value = req.headers.get(name.as_str()).map(|v| v.as_bytes().to_vec()).unwrap_or_default();
+        builder.add_owned_name_value(format!("header:{}", name.to_ascii_lowercase()), value);
+    }
+    for name in &key.cookies {
+        let value = cookies(req).find(|(n, _)| n == name).map(|(_, v)| v.as_bytes().to_vec()).unwrap_or_default();
+        builder.add_owned_name_value(format!("cookie:{name}"), value);
+    }
+    if key.device {
+        let ua = req.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        builder.add_owned_name_value("device".into(), device(ua).as_bytes().to_vec());
+    }
     builder.finalize()
+}
+
+/// The `Cache-Control` browsers are given, when a rule sets their time: for
+/// what may be kept at all, and only then.
+pub fn browser_cache_control(resp: &ResponseHeader, rule: &Override) -> Option<String> {
+    let ttl = rule.browser_ttl?;
+    let refused = CacheControl::from_resp_headers(resp).is_some_and(|cc| cc.is_cacheable() == Cacheable::No);
+    let keepable = resp.status.is_success() || resp.status.is_redirection() || resp.status == StatusCode::NOT_FOUND;
+    (keepable && !refused && !resp.headers.contains_key(header::SET_COOKIE)).then(|| format!("max-age={}", ttl.as_secs()))
 }
 
 /// The one encoding an `Accept-Encoding` header would get: `br`, `gzip` or none.
@@ -241,7 +404,7 @@ mod tests {
     use super::*;
 
     fn settings(site: &SiteCache) -> CacheSettings<'_> {
-        CacheSettings { site, rule: Override::default() }
+        CacheSettings { site, rule: &NO_RULE }
     }
 
     fn response(status: u16, headers: &[(&str, &str)]) -> ResponseHeader {
@@ -254,17 +417,48 @@ mod tests {
 
     fn kept_for(result: RespCacheable) -> Option<u64> {
         match result {
-            RespCacheable::Cacheable(meta) => Some(meta.fresh_until().duration_since(SystemTime::now()).unwrap_or_default().as_secs() + 1),
+            // to the nearest second: the time is kept in whole seconds
+            RespCacheable::Cacheable(meta) => Some(meta.fresh_until().duration_since(SystemTime::now()).unwrap_or_default().as_secs_f64().round() as u64),
             RespCacheable::Uncacheable(_) => None,
         }
     }
 
     #[test]
     fn keys() {
-        assert_eq!(key_url("https", "Shop.Example", "/a", Some("b=2&a=1"), QueryMode::Full), "https://shop.example/a?b=2&a=1");
-        assert_eq!(key_url("https", "shop.example", "/a", Some("b=2&a=1"), QueryMode::Sorted), "https://shop.example/a?a=1&b=2");
-        assert_eq!(key_url("http", "shop.example", "/a", Some("b=2"), QueryMode::Ignore), "http://shop.example/a");
-        assert_eq!(key_url("http", "shop.example", "/a", Some(""), QueryMode::Full), "http://shop.example/a");
+        let site = |query| SiteCache { query, ..Default::default() };
+        let key = |site: &SiteCache, rule: &Override, q: &str| key_url("https", "Shop.Example", "/a", Some(q), &CacheSettings { site, rule });
+        let (full, sorted, ignore) = (site(QueryMode::Full), site(QueryMode::Sorted), site(QueryMode::Ignore));
+        assert_eq!(key(&full, &NO_RULE, "b=2&a=1"), "https://shop.example/a?b=2&a=1");
+        assert_eq!(key(&sorted, &NO_RULE, "b=2&a=1"), "https://shop.example/a?a=1&b=2");
+        assert_eq!(key(&ignore, &NO_RULE, "b=2"), "https://shop.example/a");
+        assert_eq!(key(&full, &NO_RULE, ""), "https://shop.example/a");
+        // tracking parameters are left out by default
+        assert_eq!(key(&full, &NO_RULE, "id=7&utm_source=news&fbclid=xyz"), "https://shop.example/a?id=7");
+        assert_eq!(key(&full, &NO_RULE, "utm_campaign=x"), "https://shop.example/a");
+        // a rule keeps only some, or all but some
+        let only = Override { key: KeyOptions { query: QueryFilter::Only(vec!["page".into()]), ..Default::default() }, ..Default::default() };
+        assert_eq!(key(&full, &only, "page=2&sort=asc&x=1"), "https://shop.example/a?page=2");
+        let except = Override { key: KeyOptions { query: QueryFilter::Except(vec!["v".into(), "cb*".into()]), ..Default::default() }, ..Default::default() };
+        assert_eq!(key(&full, &except, "v=9&cb_1=x&page=2"), "https://shop.example/a?page=2");
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(StatusTtl::parse("404", Duration::ZERO).map(|s| (s.from, s.to)), Ok((404, 404)));
+        assert_eq!(StatusTtl::parse("4xx", Duration::ZERO).map(|s| (s.from, s.to)), Ok((400, 499)));
+        assert_eq!(StatusTtl::parse("200-299", Duration::ZERO).map(|s| (s.from, s.to)), Ok((200, 299)));
+        for bad in ["9xx", "abc", "300-200", "1000", ""] {
+            assert!(StatusTtl::parse(bad, Duration::ZERO).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn devices() {
+        assert_eq!(device("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148"), "mobile");
+        assert_eq!(device("Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile Safari/537.36"), "mobile");
+        assert_eq!(device("Mozilla/5.0 (Linux; Android 13; SM-X700) Safari/537.36"), "tablet");
+        assert_eq!(device("Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)"), "tablet");
+        assert_eq!(device("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0"), "desktop");
     }
 
     #[test]
@@ -279,8 +473,20 @@ mod tests {
         assert_eq!(request_bypass(&authorized, &settings(&site)), Some("credentials"));
         let off = SiteCache { enabled: false, ..Default::default() };
         assert_eq!(request_bypass(&get, &settings(&off)), Some("off"));
-        let rule = CacheSettings { site: &site, rule: Override { bypass: true, ..Default::default() } };
-        assert_eq!(request_bypass(&get, &rule), Some("rule"));
+        let bypass = Override { bypass: true, ..Default::default() };
+        assert_eq!(request_bypass(&get, &CacheSettings { site: &site, rule: &bypass }), Some("rule"));
+        // signed-in visitors, by their cookies
+        let wordpress = SiteCache { bypass_cookies: vec!["wordpress_logged_in_*".into()], ..Default::default() };
+        let mut signed_in = get.clone();
+        signed_in.insert_header("Cookie", "theme=dark; wordpress_logged_in_ab12=admin%7C1").unwrap();
+        assert_eq!(request_bypass(&signed_in, &settings(&wordpress)), Some("cookie"));
+        let mut anonymous = get.clone();
+        anonymous.insert_header("Cookie", "theme=dark; wordpress_test_cookie=1").unwrap();
+        assert_eq!(request_bypass(&anonymous, &settings(&wordpress)), None);
+        let session = Override { bypass_cookies: vec!["session".into()], ..Default::default() };
+        let mut with_session = get.clone();
+        with_session.insert_header("Cookie", "session=abc").unwrap();
+        assert_eq!(request_bypass(&with_session, &CacheSettings { site: &site, rule: &session }), Some("cookie"));
     }
 
     #[test]
@@ -313,10 +519,35 @@ mod tests {
         // errors are not kept
         assert_eq!(kept_for(response_cacheable(&response(500, &[("Content-Type", "text/css")]), "/a.css", false, &s)), None);
         // a rule's time wins over the origin's freshness, not over its refusals
-        let rule = CacheSettings { site: &site, rule: Override { ttl: Some(Duration::from_secs(900)), bypass: false } };
+        let ttl = Override { ttl: Some(Duration::from_secs(900)), ..Default::default() };
+        let rule = CacheSettings { site: &site, rule: &ttl };
         assert_eq!(kept_for(response_cacheable(&page, "/about", false, &rule)), Some(900));
         let private = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "private")]);
         assert_eq!(kept_for(response_cacheable(&private, "/about", false, &rule)), None);
+        // times by status: the narrowest range wins, zero means never
+        let by_status = Override {
+            ttl: Some(Duration::from_secs(900)),
+            ttl_by_status: vec![
+                StatusTtl::parse("2xx", Duration::from_secs(3600)).unwrap(),
+                StatusTtl::parse("404", Duration::from_secs(60)).unwrap(),
+                StatusTtl::parse("4xx", Duration::ZERO).unwrap(),
+                StatusTtl::parse("302", Duration::from_secs(30)).unwrap(),
+            ],
+            ..Default::default()
+        };
+        let rule = CacheSettings { site: &site, rule: &by_status };
+        assert_eq!(kept_for(response_cacheable(&page, "/about", false, &rule)), Some(3600));
+        assert_eq!(kept_for(response_cacheable(&response(404, &[]), "/gone", false, &rule)), Some(60));
+        assert_eq!(kept_for(response_cacheable(&response(403, &[]), "/x", false, &rule)), None);
+        assert_eq!(kept_for(response_cacheable(&response(302, &[("Location", "/b")]), "/a", false, &rule)), Some(30));
+        assert_eq!(kept_for(response_cacheable(&response(500, &[]), "/x", false, &rule)), None);
+        assert_eq!(kept_for(response_cacheable(&response(206, &[]), "/x", false, &rule)), None);
+        // what browsers are told
+        let browser = Override { browser_ttl: Some(Duration::from_secs(120)), ..Default::default() };
+        assert_eq!(browser_cache_control(&page, &browser).as_deref(), Some("max-age=120"));
+        assert_eq!(browser_cache_control(&private, &browser), None);
+        assert_eq!(browser_cache_control(&response(500, &[]), &browser), None);
+        assert_eq!(browser_cache_control(&page, &NO_RULE), None);
     }
 
     #[test]
@@ -330,17 +561,34 @@ mod tests {
         let mut gzip_too = RequestHeader::build("GET", b"/", None).unwrap();
         gzip_too.insert_header("Accept-Encoding", "deflate, gzip;q=0.8").unwrap();
         let plain = RequestHeader::build("GET", b"/", None).unwrap();
+        let none = KeyOptions::default();
         // a response that does not vary needs nothing more in its key
-        assert_eq!(variance(&meta(&[]), &gzip, None), None);
+        assert_eq!(variance(&meta(&[]), &gzip, None, &none), None);
         // one that varies by encoding: by the encoding that would be used
         let varies = meta(&[("Vary", "Accept-Encoding")]);
-        assert_eq!(variance(&varies, &gzip, None), variance(&varies, &gzip_too, None));
-        assert_ne!(variance(&varies, &gzip, None), variance(&varies, &plain, None));
+        assert_eq!(variance(&varies, &gzip, None, &none), variance(&varies, &gzip_too, None, &none));
+        assert_ne!(variance(&varies, &gzip, None, &none), variance(&varies, &plain, None, &none));
         // a compressed one without Vary all the same
         let compressed = meta(&[("Content-Encoding", "gzip")]);
-        assert_ne!(variance(&compressed, &gzip, None), variance(&compressed, &plain, None));
+        assert_ne!(variance(&compressed, &gzip, None, &none), variance(&compressed, &plain, None, &none));
         // what the proxy asked for counts, not what the client sent
-        assert_eq!(variance(&varies, &gzip, Some("")), variance(&varies, &plain, None));
+        assert_eq!(variance(&varies, &gzip, Some(""), &none), variance(&varies, &plain, None, &none));
+        // what a rule adds to the key
+        let by_device = KeyOptions { device: true, cookies: vec!["currency".into()], headers: vec!["X-Region".into()], ..Default::default() };
+        let request = |ua: &str, cookie: &str| {
+            let mut r = RequestHeader::build("GET", b"/", None).unwrap();
+            r.insert_header("User-Agent", ua).unwrap();
+            r.insert_header("Cookie", cookie).unwrap();
+            r
+        };
+        let phone = request("Mozilla/5.0 (iPhone) Mobile", "currency=EUR; other=1");
+        let phone_too = request("Mozilla/5.0 (Linux; Android 14) Mobile", "other=2; currency=EUR");
+        let desktop = request("Mozilla/5.0 (Windows NT 10.0)", "currency=EUR");
+        let dollars = request("Mozilla/5.0 (iPhone) Mobile", "currency=USD");
+        let page = meta(&[]);
+        assert_eq!(variance(&page, &phone, None, &by_device), variance(&page, &phone_too, None, &by_device));
+        assert_ne!(variance(&page, &phone, None, &by_device), variance(&page, &desktop, None, &by_device));
+        assert_ne!(variance(&page, &phone, None, &by_device), variance(&page, &dollars, None, &by_device));
     }
 
     #[test]

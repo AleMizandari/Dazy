@@ -6,5 +6,5 @@
 pub mod policy;
 pub mod store;
 
-pub use policy::{CacheSettings, Override, QueryMode, SiteCache};
+pub use policy::{CacheSettings, KeyOptions, Override, QueryFilter, QueryMode, SiteCache, StatusTtl};
 pub use store::{Store, StoreConfig};

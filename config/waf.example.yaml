@@ -154,6 +154,11 @@ shield:
   heavy_hitters:                      # during an attack, a TLS fingerprint, User-Agent,
     enabled: true                     # path or network carrying most of the surge is
                                       # throttled by itself: botnets on many addresses
+  cache_misses:                       # cache busting: `?x=<random>` so nothing is a hit
+    per_ip: { per_sec: 10, burst: 100 }   # misses on what should be cached, per address
+    path_misses: 300                  # misses with a query on one path, all addresses
+    window_secs: 10                   # together, that put the path under guard: then
+    guard_secs: 120                   # unproven clients get the challenge there
 
 # Response cache: memory in front of disk. Static files (css, js, images,
 # fonts, media) are kept even without cache headers; everything else only when
@@ -207,6 +212,10 @@ sites:
     default: true                  # also serves unknown Host / SNI
     cache:                         # all optional; these are the defaults
       enabled: true
+      bypass_cookies: []           # e.g. ["wordpress_logged_in_*", "session"]: signed-in
+                                   # visitors are neither served nor stored
+      # ignore_query_params: [utm_*, fbclid, gclid, ...]  # left out of the key; the
+                                   # default list holds the usual tracking parameters
       static_ttl_secs: 7200        # static files without cache headers
       query: full                  # full, sorted (order ignored), ignore
       stale_while_revalidate_secs: 60    # served while refreshed in the background

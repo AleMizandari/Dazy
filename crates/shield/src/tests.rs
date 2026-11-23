@@ -679,3 +679,59 @@ fn concurrent_decisions_are_exact_and_fast() {
     assert_eq!(st.strikes, 1);
     assert!(st.banned_for.is_none());
 }
+
+fn miss(ip: IpAddr, has_query: bool, verified: bool) -> Miss<'static> {
+    Miss { ip, site: "shop", path: "/assets/site.css", has_query, verified }
+}
+
+#[test]
+fn one_address_missing_the_cache_is_throttled_then_banned() {
+    let c = Sim::new();
+    let s = c.shield(ShieldConfig::default());
+    let a = v4(1);
+    // the first visit's burst of misses is fine
+    for _ in 0..100 {
+        assert_eq!(s.check_miss(&miss(a, false, false), c.at(0)), Decision::Allow);
+    }
+    assert_eq!(reason(s.check_miss(&miss(a, false, false), c.at(0))), "cache-miss-rate");
+    // kept up, it strikes out like any other rate
+    let mut banned = false;
+    for sec in 1..20u64 {
+        for _ in 0..50 {
+            banned |= reason(s.check_miss(&miss(a, false, false), c.at(sec * 1000))) == "banned";
+        }
+    }
+    assert!(banned);
+    // and the ban holds where every request is checked first
+    assert_eq!(reason(s.check(&get(a), c.at(20_000))), "banned");
+    // other addresses are not affected
+    assert_eq!(s.check_miss(&miss(v4(2), false, false), c.at(20_000)), Decision::Allow);
+}
+
+#[test]
+fn a_path_busted_from_many_addresses_is_guarded() {
+    let c = Sim::new();
+    let s = c.shield(ShieldConfig::default());
+    // each address stays far under its own limit
+    for n in 0..299 {
+        assert_eq!(s.check_miss(&miss(v4(100 + n), true, false), c.at(1000)), Decision::Allow);
+    }
+    // together they cross the path's limit: unproven clients are challenged there
+    assert_eq!(reason(s.check_miss(&miss(v4(999), true, false), c.at(1000))), "cache-busting");
+    assert_eq!(reason(s.check_miss(&miss(v4(1000), false, false), c.at(2000))), "cache-busting");
+    // proven ones are not, nor other paths
+    assert_eq!(s.check_miss(&miss(v4(1001), true, true), c.at(2000)), Decision::Allow);
+    let other = Miss { path: "/other.css", ..miss(v4(1002), true, false) };
+    assert_eq!(s.check_miss(&other, c.at(2000)), Decision::Allow);
+    // the guard lifts after its time
+    assert_eq!(s.check_miss(&miss(v4(1003), false, false), c.at(200_000)), Decision::Allow);
+}
+
+#[test]
+fn misses_without_a_query_do_not_put_a_path_under_guard() {
+    let c = Sim::new();
+    let s = c.shield(ShieldConfig::default());
+    for n in 0..1000 {
+        assert_eq!(s.check_miss(&miss(v4(5000 + n), false, false), c.at(1000)), Decision::Allow);
+    }
+}

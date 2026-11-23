@@ -74,6 +74,10 @@ pub enum Reason {
     AttackJa4,
     AttackUserAgent,
     AttackPath,
+    /// Too many requests from the address that the cache could not answer.
+    CacheMissRate,
+    /// The path is being cache-busted and the client has not proven itself.
+    CacheBusting,
 }
 
 impl Reason {
@@ -94,6 +98,8 @@ impl Reason {
             Self::AttackJa4 => "attack-ja4",
             Self::AttackUserAgent => "attack-ua",
             Self::AttackPath => "attack-path",
+            Self::CacheMissRate => "cache-miss-rate",
+            Self::CacheBusting => "cache-busting",
         }
     }
 
@@ -161,6 +167,38 @@ pub struct Request<'a> {
     pub verified: bool,
 }
 
+/// A request that missed the cache, for `Shield::check_miss`.
+#[derive(Debug, Clone, Copy)]
+pub struct Miss<'a> {
+    pub ip: IpAddr,
+    pub site: &'a str,
+    /// Without the query string.
+    pub path: &'a str,
+    pub has_query: bool,
+    /// As in `Request::verified`.
+    pub verified: bool,
+}
+
+/// Misses with a query string on one path, counted in windows of seconds.
+#[derive(Default)]
+struct PathMisses {
+    /// The second the window started, plus one (0: never).
+    window_start: AtomicU32,
+    count: AtomicU32,
+    guarded_until: AtomicU32,
+}
+
+impl PathMisses {
+    /// Counts one more and says how many the window holds now.
+    fn count(&self, now_s: u32, window_s: u32) -> u32 {
+        let start = self.window_start.load(Relaxed);
+        if now_s.wrapping_sub(start) >= window_s && self.window_start.compare_exchange(start, now_s, Relaxed, Relaxed).is_ok() {
+            self.count.store(0, Relaxed);
+        }
+        self.count.fetch_add(1, Relaxed) + 1
+    }
+}
+
 /// Attack state and rates of one site, or of all of them.
 #[derive(Debug, Clone)]
 pub struct ScopeStatus {
@@ -223,6 +261,8 @@ impl Drop for ConnectionGuard {
 struct Entry {
     conn: Bucket,
     req: Bucket,
+    /// Requests the cache should have answered and did not.
+    miss: Bucket,
     strikes: Strikes,
     open: AtomicU32,
 }
@@ -395,6 +435,8 @@ pub struct Shield {
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
     adding_site: Mutex<()>,
     any_attack: AtomicBool,
+    /// Misses with a query string per site and path, for cache busting.
+    paths: Cache<u64, Arc<PathMisses>>,
     /// Randomly seeded, so clients cannot make their values collide on purpose.
     hasher: RandomState,
     clock: Mutex<Clock>,
@@ -435,6 +477,7 @@ impl Shield {
             sites: ArcSwap::from_pointee(HashMap::new()),
             adding_site: Mutex::new(()),
             any_attack: AtomicBool::new(false),
+            paths: Cache::new(cap.paths),
             hasher: RandomState::new(),
             clock: Mutex::new(Clock {
                 last_ms: 0,
@@ -571,6 +614,37 @@ impl Shield {
         Decision::Challenge {
             reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
         }
+    }
+
+    /// A request the cache should have answered (a cached file, or something
+    /// a rule caches) went to the origin instead. Allowed, throttled (one
+    /// address missing too often, with strikes towards a ban), or challenged
+    /// (the path is being busted from many addresses).
+    pub fn check_miss(&self, miss: &Miss, now: Instant) -> Decision {
+        let now_ms = self.ms(now);
+        let addr = net::canonical(miss.ip);
+        if self.allow.contains(addr) {
+            return Decision::Allow;
+        }
+        let m = &self.cfg.cache_misses;
+        let client = self.client(addr);
+        if let Err(wait) = client.miss.take(now_ms, m.per_ip.per_sec, m.per_ip.burst, 1.0) {
+            return self.refuse(&client, (addr, false), now_ms, wait, Reason::CacheMissRate);
+        }
+        let key = self.hasher.hash_one((miss.site, miss.path));
+        let fresh = || Ok::<_, std::convert::Infallible>(Arc::<PathMisses>::default());
+        let path = match self.paths.get_or_insert_with(&key, fresh) {
+            Ok(p) => p,
+            Err(never) => match never {},
+        };
+        let now_s = (now_ms / 1000) as u32 + 1;
+        if miss.has_query && path.count(now_s, m.window_secs) >= m.path_misses {
+            path.guarded_until.store(now_s + m.guard_secs, Relaxed);
+        }
+        if !miss.verified && now_s < path.guarded_until.load(Relaxed) {
+            return Decision::Challenge { reason: Reason::CacheBusting };
+        }
+        Decision::Allow
     }
 
     fn client(&self, addr: u128) -> Arc<Entry> {
