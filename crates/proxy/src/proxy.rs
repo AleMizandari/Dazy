@@ -14,6 +14,9 @@ use pingora::protocols::ALPN;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
+use pingora_cache::key::HashBinary;
+use pingora_cache::lock::CacheKeyLockImpl;
+use pingora_cache::{CacheKey, CacheMeta, CachePhase, RespCacheable};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
@@ -35,6 +38,7 @@ pub struct Site {
     pub api: ApiScope,
     /// Content inspection mode for this site, if it differs from the global one.
     pub waap: Option<WaapMode>,
+    pub cache: waf_cache::SiteCache,
 }
 
 pub struct WafProxy {
@@ -51,11 +55,25 @@ pub struct WafProxy {
     pub shield: Option<Arc<Shield>>,
     pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
+    pub cache: Option<Cache>,
+}
+
+/// The response cache, as the proxy uses it.
+pub struct Cache {
+    pub store: &'static waf_cache::Store,
+    /// Lets one request fetch a missing object while others for it wait.
+    pub lock: &'static CacheKeyLockImpl,
+    /// Larger responses are not kept.
+    pub max_object: usize,
 }
 
 #[derive(Default)]
 pub struct Ctx {
     site: Option<Arc<Site>>,
+    /// What a `cache` rule said about this request.
+    cache_rule: Option<waf_cache::Override>,
+    /// Why the cache was not used for this request, when it was not.
+    cache_bypass: Option<&'static str>,
     bot: Option<Verdict>,
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
     signals: String,
@@ -406,6 +424,7 @@ impl WafProxy {
         };
         let matched = &mut ctx.matched_rules;
         let mut outcome = None;
+        let mut cache_rule = None;
         policy.rules.evaluate(&facts, |index, rule| {
             if !wanted(rule.uses_waf) {
                 return Flow::Continue;
@@ -447,6 +466,10 @@ impl WafProxy {
                         Flow::Stop
                     }
                 }
+                Action::Cache(rule) => {
+                    cache_rule.get_or_insert(*rule);
+                    Flow::Continue
+                }
                 Action::RateLimit(rl) => {
                     let key = rl.key(&self.limiter, &rule.id, &facts);
                     match self.limiter.check(key, &rl.limit) {
@@ -459,6 +482,9 @@ impl WafProxy {
                 }
             }
         });
+        if ctx.cache_rule.is_none() {
+            ctx.cache_rule = cache_rule;
+        }
         outcome
     }
 
@@ -574,6 +600,22 @@ fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf
         x_forwarded_for: header("x-forwarded-for"),
         cookie: cookies,
         deadline: None,
+    }
+}
+
+/// How the cache served a request, for the response header and the log.
+fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
+    match session.cache.phase() {
+        CachePhase::Hit => "hit",
+        CachePhase::Miss => "miss",
+        CachePhase::Stale | CachePhase::StaleUpdating => "stale",
+        CachePhase::Expired => "expired",
+        CachePhase::Revalidated | CachePhase::RevalidatedNoCache(_) => "revalidated",
+        CachePhase::Bypass => "bypass",
+        CachePhase::Disabled(_) | CachePhase::Uninit | CachePhase::CacheKey => match ctx.cache_bypass {
+            Some(_) => "bypass",
+            None => "dynamic",
+        },
     }
 }
 
@@ -837,7 +879,53 @@ impl ProxyHttp for WafProxy {
         Ok(false)
     }
 
+    fn request_cache_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<()> {
+        let (Some(cache), Some(site)) = (&self.cache, &ctx.site) else {
+            return Ok(());
+        };
+        let settings = waf_cache::CacheSettings { site: &site.cache, rule: ctx.cache_rule.unwrap_or_default() };
+        if let Some(reason) = waf_cache::policy::request_bypass(session.req_header(), &settings) {
+            ctx.cache_bypass = Some(reason);
+            return Ok(());
+        }
+        session.cache.enable(cache.store, None, None, Some(cache.lock), None);
+        session.cache.set_max_file_size_bytes(cache.max_object);
+        Ok(())
+    }
+
+    fn cache_key_callback(&self, session: &Session, ctx: &mut Ctx) -> Result<CacheKey> {
+        let req = session.req_header();
+        let mode = ctx.site.as_ref().map_or_else(Default::default, |site| site.cache.query);
+        let scheme = if is_tls(session) { "https" } else { "http" };
+        let host = strip_port(request_host(req).unwrap_or(""));
+        let url = waf_cache::policy::key_url(scheme, host, req.uri.path(), req.uri.query(), mode);
+        Ok(CacheKey::new(url, ""))
+    }
+
+    fn response_cache_filter(&self, session: &Session, resp: &ResponseHeader, ctx: &mut Ctx) -> Result<RespCacheable> {
+        let Some(site) = &ctx.site else {
+            return Ok(RespCacheable::Uncacheable(pingora_cache::NoCacheReason::NeverEnabled));
+        };
+        let settings = waf_cache::CacheSettings { site: &site.cache, rule: ctx.cache_rule.unwrap_or_default() };
+        Ok(waf_cache::policy::response_cacheable(resp, session.req_header().uri.path(), false, &settings))
+    }
+
+    /// Within the time the site allows (Pingora checks it before asking):
+    /// while a fresh copy is fetched in the background, and when the origin
+    /// cannot answer properly, which includes every backend being down.
+    fn should_serve_stale(&self, _session: &mut Session, _ctx: &mut Ctx, error: Option<&Error>) -> bool {
+        error.is_none_or(|e| matches!(e.etype(), ErrorType::HTTPStatus(code) if *code >= 500) || e.esource() == &pingora::ErrorSource::Upstream)
+    }
+
+    fn cache_vary_filter(&self, meta: &CacheMeta, ctx: &mut Ctx, req: &RequestHeader) -> Option<HashBinary> {
+        // pages the sensor goes into are asked for uncompressed
+        waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""))
+    }
+
     async fn response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        if self.cache.is_some() {
+            resp.insert_header("X-Cache-Status", cache_status(session, ctx))?;
+        }
         if !ctx.may_inject {
             return Ok(());
         }
@@ -1028,6 +1116,12 @@ impl ProxyHttp for WafProxy {
         if ctx.may_inject {
             upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
         }
+        // what would change the answer without being part of its key
+        if session.cache.enabled() {
+            for name in waf_cache::policy::UNKEYED_HEADERS {
+                upstream_request.remove_header(*name);
+            }
+        }
         // We are the edge: client-supplied forwarding headers are untrusted and get overwritten.
         if let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()) {
             let ip = ip.to_string();
@@ -1085,7 +1179,7 @@ impl ProxyHttp for WafProxy {
         }
         let info = client_info(session);
         info!(
-            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} shield={} waf={} rules={} action={}{} ip={} ja3={} ja4={} h2={} {}",
+            "{client} \"{} {} {}\" {status} bot={}/{} signals={} sensor={} shield={} waf={} rules={} action={}{} cache={} ip={} ja3={} ja4={} h2={} {}",
             req.method,
             request_host(req).unwrap_or("-"),
             req.uri.path(),
@@ -1106,6 +1200,7 @@ impl ProxyHttp for WafProxy {
             if ctx.matched_rules.is_empty() { "-" } else { &ctx.matched_rules },
             ctx.action.unwrap_or("-"),
             ctx.challenge_id.as_ref().map(|id| format!(":{id}")).unwrap_or_default(),
+            if self.cache.is_some() { cache_status(session, ctx) } else { "-" },
             ctx.ip.map_or("-".to_string(), |i| format!("{}/AS{}/{}", i.country().unwrap_or("-"), i.asn, i.threat)),
             info.map_or("-", |i| &i.ja3),
             info.map_or("-", |i| &i.ja4),

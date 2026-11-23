@@ -2942,6 +2942,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "waf-cache"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "log",
+ "pingora-cache",
+ "pingora-error",
+ "pingora-http",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "waf-proxy"
 version = "0.1.0"
 dependencies = [
@@ -2956,11 +2971,13 @@ dependencies = [
  "libc",
  "log",
  "pingora",
+ "pingora-cache",
  "serde",
  "serde_json",
  "serde_yaml",
  "tikv-jemallocator",
  "tokio",
+ "waf-cache",
  "waf-ratelimit",
  "waf-rules",
  "waf-security",

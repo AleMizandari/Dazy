@@ -1,0 +1,18 @@
+[package]
+name = "waf-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+log = "0.4"
+pingora-cache = "0.9"
+pingora-error = "0.9"
+pingora-http = "0.9"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "rt", "macros"] }

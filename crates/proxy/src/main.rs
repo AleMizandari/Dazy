@@ -1,4 +1,5 @@
 mod actions;
+mod admin;
 mod balancer;
 mod config;
 mod filter;
@@ -187,6 +188,26 @@ fn run(cli: Cli) -> Result<(), String> {
     if waap.is_none() && cfg.sites.iter().any(|s| s.waap.is_some()) {
         return Err("a site sets `waap`, but there is no `waap` section with a model".into());
     }
+    // Opened once and kept for the life of the process, as Pingora's cache wants
+    let cache = match &cfg.cache {
+        Some(cc) => {
+            let store_config = cc.store();
+            let store: &'static waf_cache::Store = Box::leak(Box::new(waf_cache::Store::open(&store_config)?));
+            let lock: &'static pingora_cache::lock::CacheKeyLockImpl =
+                Box::leak(Box::new(pingora_cache::lock::CacheLock::new(Duration::from_secs(cc.lock_timeout_secs))));
+            let ((_, _), (disk_objects, disk_bytes)) = store.usage();
+            info!(
+                "cache: {} MB memory, disk {}",
+                cc.memory_mb,
+                match &cc.disk {
+                    Some(d) => format!("{} GB at {} ({disk_objects} objects, {} MB, found again)", d.size_gb, d.path, disk_bytes >> 20),
+                    None => "off".into(),
+                }
+            );
+            Some(proxy::Cache { store, lock, max_object: store_config.max_object() })
+        }
+        None => None,
+    };
     // Loaded before the server starts so a bad rule fails -t instead of going live
     let rules = match &cfg.rules {
         Some(rc) => {
@@ -257,6 +278,7 @@ fn run(cli: Cli) -> Result<(), String> {
             force_https: sc.force_https,
             api: sc.api.clone(),
             waap: sc.waap,
+            cache: sc.cache.clone(),
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
@@ -308,6 +330,7 @@ fn run(cli: Cli) -> Result<(), String> {
         shield: shield.clone(),
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
+        cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object }),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
@@ -351,11 +374,22 @@ fn run(cli: Cli) -> Result<(), String> {
         cfg.sites.len()
     );
     server.add_service(service);
+    if let Some(ac) = &cfg.admin {
+        let token = std::env::var(&ac.token_env).unwrap_or_default();
+        if token.len() < 16 {
+            return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
+        }
+        let app = admin::Admin { token, cache: cache.as_ref().map(|c| c.store) };
+        let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
+        admin.add_tcp(&ac.listen);
+        info!("admin: listening on {}", ac.listen);
+        server.add_service(admin);
+    }
     server.run_forever();
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,pingora_cache::meta=error")).init();
     let cli = Cli::parse();
     raise_fd_limit();
     if let Err(e) = run(cli) {

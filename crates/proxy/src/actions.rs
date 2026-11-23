@@ -19,6 +19,9 @@ pub enum Action {
     RateLimit(RateLimit),
     /// Make the browser pass a check first. Once it has, later rules carry on.
     Challenge(Mode),
+    /// Say how the response is cached, then carry on. The first such rule that
+    /// matches decides.
+    Cache(waf_cache::Override),
 }
 
 impl Action {
@@ -29,8 +32,9 @@ impl Action {
             "log" => no_params(name, params).map(|_| Action::Log),
             "rate_limit" => RateLimit::from_params(params).map(Action::RateLimit),
             "challenge" => challenge_mode(params).map(Action::Challenge),
+            "cache" => cache_override(params).map(Action::Cache),
             // A typo here would otherwise leave a rule silently doing nothing
-            other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit, challenge)")),
+            other => Err(format!("unknown action '{other}' (use block, allow, log, rate_limit, challenge, cache)")),
         }
     }
 }
@@ -56,6 +60,27 @@ fn challenge_mode(params: &serde_yaml::Value) -> Result<Mode, String> {
         None | Some("managed") => Ok(Mode::Managed),
         Some("interactive") => Ok(Mode::Interactive),
         Some(other) => Err(format!("challenge: unknown mode '{other}' (use managed, interactive)")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheParams {
+    /// Seconds to keep the response, whatever the origin says about freshness.
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Neither look the request up nor keep its response.
+    #[serde(default)]
+    bypass: bool,
+}
+
+fn cache_override(params: &serde_yaml::Value) -> Result<waf_cache::Override, String> {
+    let p: CacheParams = serde_yaml::from_value(params.clone()).map_err(|e| format!("cache params: {e}"))?;
+    match (p.ttl, p.bypass) {
+        (None, false) => Err("cache: give `ttl` (seconds) or `bypass: true`".into()),
+        (Some(_), true) => Err("cache: `ttl` and `bypass` together make no sense".into()),
+        (Some(0), _) => Err("cache: `ttl` must be at least 1".into()),
+        (ttl, bypass) => Ok(waf_cache::Override { ttl: ttl.map(Duration::from_secs), bypass }),
     }
 }
 
@@ -283,6 +308,18 @@ mod tests {
         assert!(matches!(action("challenge", "{ mode: interactive }"), Ok(Action::Challenge(Mode::Interactive))));
         assert!(action("challenge", "{ mode: hard }").is_err());
         assert!(action("challenge", "{ level: 1 }").is_err());
+        assert!(matches!(action("cache", "{ ttl: 600 }"), Ok(Action::Cache(o)) if o.ttl == Some(Duration::from_secs(600)) && !o.bypass));
+        assert!(matches!(action("cache", "{ bypass: true }"), Ok(Action::Cache(o)) if o.bypass));
+        for bad in ["~", "{}", "{ ttl: 0 }", "{ ttl: 5, bypass: true }", "{ tll: 5 }"] {
+            assert!(action("cache", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_example_rules_load() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/rules.example.yaml");
+        let policy = Policy::load(path).unwrap();
+        assert!(policy.actions.iter().any(|a| matches!(a, Action::Cache(o) if o.bypass)));
     }
 
     #[test]

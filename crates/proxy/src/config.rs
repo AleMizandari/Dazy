@@ -36,7 +36,80 @@ pub struct Config {
     /// Rule engine. Omit the section to run without rules.
     #[serde(default)]
     pub rules: Option<RulesConfig>,
+    /// Response cache, memory in front of disk. On with its defaults when the
+    /// section is left out; `cache: null` turns it off.
+    #[serde(default = "default_cache")]
+    pub cache: Option<CacheConfig>,
+    /// A listener for operating the proxy (purging the cache). Off unless set.
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
     pub sites: Vec<SiteConfig>,
+}
+
+/// Sizes and the disk folder of the response cache.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    pub memory_mb: u64,
+    /// Larger objects stay on disk only.
+    pub max_memory_object_mb: u64,
+    /// The disk tier: a folder and its size. `disk: null` keeps the cache in
+    /// memory only.
+    pub disk: Option<DiskCacheConfig>,
+    /// While one request fetches a missing object, others for it wait this
+    /// long for it before going to the origin themselves, seconds.
+    pub lock_timeout_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self { memory_mb: 512, max_memory_object_mb: 8, disk: Some(DiskCacheConfig::default()), lock_timeout_secs: 10 }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiskCacheConfig {
+    pub path: String,
+    pub size_gb: u64,
+    /// Larger objects are not cached at all.
+    pub max_object_mb: u64,
+}
+
+impl Default for DiskCacheConfig {
+    fn default() -> Self {
+        Self { path: "cache".into(), size_gb: 10, max_object_mb: 512 }
+    }
+}
+
+impl CacheConfig {
+    pub fn store(&self) -> waf_cache::StoreConfig {
+        const MB: u64 = 1 << 20;
+        waf_cache::StoreConfig {
+            memory_bytes: usize::try_from(self.memory_mb * MB).unwrap_or(usize::MAX),
+            max_memory_object: usize::try_from(self.max_memory_object_mb * MB).unwrap_or(usize::MAX),
+            disk: self.disk.as_ref().map(|d| d.path.clone().into()),
+            disk_bytes: self.disk.as_ref().map_or(0, |d| d.size_gb << 30),
+            max_disk_object: self.disk.as_ref().map_or(0, |d| d.max_object_mb * MB),
+        }
+    }
+}
+
+/// The admin listener. Every request must carry the token, in
+/// `Authorization: Bearer <token>`; the token is read from the environment,
+/// never from this file.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Where it listens: keep it on a private address.
+    pub listen: String,
+    /// The environment variable holding the token.
+    #[serde(default = "default_admin_token_env")]
+    pub token_env: String,
+}
+
+fn default_admin_token_env() -> String {
+    "WAF_ADMIN_TOKEN".into()
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -204,6 +277,9 @@ pub struct SiteConfig {
     /// Serve requests whose Host matches no site.
     #[serde(default)]
     pub default: bool,
+    /// How this site's responses are cached (when the `cache` section is on).
+    #[serde(default)]
+    pub cache: waf_cache::SiteCache,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 }
@@ -327,9 +403,29 @@ impl Config {
     }
 }
 
+fn default_shield() -> Option<waf_shield::ShieldConfig> {
+    Some(waf_shield::ShieldConfig::default())
+}
+
+fn default_cache() -> Option<CacheConfig> {
+    Some(CacheConfig::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_example_config_parses() {
+        let text = include_str!("../../../config/waf.example.yaml");
+        let cfg: Config = serde_yaml::from_str(text).unwrap();
+        let cache = cfg.cache.unwrap();
+        assert_eq!((cache.memory_mb, cache.disk.unwrap().size_gb), (512, 10));
+        // left out, the cache is on with its defaults; `null` turns it off
+        let minimal = "listeners: { http: [\"127.0.0.1:80\"] }\nsites: []\n";
+        assert!(serde_yaml::from_str::<Config>(minimal).unwrap().cache.is_some());
+        assert!(serde_yaml::from_str::<Config>(&format!("{minimal}cache: null\n")).unwrap().cache.is_none());
+    }
 
     #[test]
     fn api_scope() {
@@ -341,8 +437,4 @@ mod tests {
         assert!(paths.covers("/api/v1/users") && paths.covers("/graphql"));
         assert!(!paths.covers("/") && !paths.covers("/apiary") && !paths.covers("/docs/api/"));
     }
-}
-
-fn default_shield() -> Option<waf_shield::ShieldConfig> {
-    Some(waf_shield::ShieldConfig::default())
 }

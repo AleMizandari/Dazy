@@ -132,3 +132,14 @@ rules:
     expression: not ip.src.is_verified_bot
     action: rate_limit
     params: { requests: 1200, period: 60 }
+
+  - id: cache-product-pages
+    description: Pages the origin sends without cache headers, kept for 5 minutes
+    expression: starts_with(http.request.uri.path, "/products/")
+    action: cache
+    params: { ttl: 300 }
+
+  - id: never-cache-checkout
+    expression: starts_with(http.request.uri.path, "/checkout")
+    action: cache
+    params: { bypass: true }
