@@ -156,14 +156,14 @@ impl TrustedSources {
 
 /// A network, IPv4 or IPv6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cidr {
+pub(crate) enum Cidr {
     V4(u32, u8),
     V6(u128, u8),
 }
 
 impl Cidr {
     /// `address/bits`, or an address alone for a single host.
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let (address, bits) = match text.rsplit_once('/') {
             Some((address, bits)) => (address, bits.parse::<u8>().ok().filter(|bits| *bits <= 128)?),
             None => (text, if text.contains(':') { 128 } else { 32 }),
@@ -174,7 +174,7 @@ impl Cidr {
         address.parse::<Ipv6Addr>().ok().map(|v6| Cidr::V6(u128::from(v6), bits))
     }
 
-    fn contains(&self, source: &str) -> bool {
+    pub(crate) fn contains(&self, source: &str) -> bool {
         match *self {
             Cidr::V4(network, bits) => source.parse::<Ipv4Addr>().is_ok_and(|address| {
                 let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };

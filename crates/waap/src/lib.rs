@@ -18,6 +18,7 @@ pub mod reputation;
 pub mod scan;
 pub mod scores;
 pub mod signatures;
+pub mod source_id;
 pub mod unescape;
 pub mod util;
 pub mod value_stats;

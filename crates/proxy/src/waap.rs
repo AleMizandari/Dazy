@@ -88,16 +88,71 @@ pub struct LearningConfig {
     /// Length of one learning window. Something is learned for a parameter once
     /// enough different senders have shown it in enough windows.
     pub window_minutes: u64,
+    /// How a sender is told apart, in order of preference. Empty: by client
+    /// address. Needed behind a CDN or a proxy, where many users share one.
+    pub source_identifiers: Vec<waf_waap::source_id::IdentifierConfig>,
+    /// Senders whose traffic is taken as ordinary on sight.
+    pub trusted_sources: Option<TrustedSourcesConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedSourcesConfig {
+    /// How many different trusted senders must show something before it is
+    /// learned.
+    #[serde(default = "one")]
+    pub min_sources: usize,
+    pub sources: Vec<TrustedSource>,
+}
+
+fn one() -> usize {
+    1
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedSource {
+    /// `source_ip` or `x_forwarded_for` (a network), `oauth2_proxy_cookie` or
+    /// `sm_user_header` (a regular expression).
+    pub kind: String,
+    pub value: String,
 }
 
 impl Default for LearningConfig {
     fn default() -> Self {
-        Self { enabled: true, state_file: None, window_minutes: 120 }
+        Self { enabled: true, state_file: None, window_minutes: 120, source_identifiers: Vec::new(), trusted_sources: None }
     }
 }
 
 fn default_max_body() -> usize {
     1024 * 1024
+}
+
+/// Our names for the kinds of trusted source, to open-appsec's.
+fn trusted_policy(cfg: &TrustedSourcesConfig) -> Result<waf_waap::indicators::trusted_sources::TrustedSourcesPolicy, String> {
+    use waf_waap::indicators::trusted_sources::{Identifier, TrustedSourcesPolicy};
+    let identifiers = cfg
+        .sources
+        .iter()
+        .map(|source| {
+            let kind = match source.kind.as_str() {
+                "source_ip" => "Source IP",
+                "x_forwarded_for" => "X-Forwarded-For",
+                "oauth2_proxy_cookie" => "Cookie:_oauth2_proxy",
+                "sm_user_header" => "Header:sm_user",
+                other => {
+                    return Err(format!(
+                        "waap.learning.trusted_sources: unknown kind '{other}' (use source_ip, x_forwarded_for, oauth2_proxy_cookie, sm_user_header)"
+                    ))
+                }
+            };
+            Ok(Identifier { source_identifier: kind.into(), value: source.value.clone() })
+        })
+        .collect::<Result<_, String>>()?;
+    if cfg.min_sources == 0 {
+        return Err("waap.learning.trusted_sources.min_sources must be at least 1".into());
+    }
+    Ok(TrustedSourcesPolicy { identifiers, num_of_sources: cfg.min_sources })
 }
 
 /// What was found in a request, in the form the log and the rules use.
@@ -135,6 +190,7 @@ pub struct Waap {
     /// What each site has learned, by site name. Empty when learning is off.
     learning: HashMap<String, Learning>,
     state_file: Option<String>,
+    pub source_identifiers: waf_waap::source_id::SourceIdentifiers,
 }
 
 impl Waap {
@@ -162,8 +218,13 @@ impl Waap {
                 },
                 None => serde_json::Value::Null,
             };
+            let trusted_sources = cfg.learning.trusted_sources.as_ref().map(trusted_policy).transpose()?;
             for site in sites {
-                let config = waf_waap::indicators::Config { interval_minutes: cfg.learning.window_minutes, ..Default::default() };
+                let config = waf_waap::indicators::Config {
+                    interval_minutes: cfg.learning.window_minutes,
+                    trusted_sources: trusted_sources.clone(),
+                    ..Default::default()
+                };
                 let state = Learning::new(config).map_err(|e| format!("waap.learning: {e}"))?;
                 if let Some(saved) = saved.get(site) {
                     state.load(saved).map_err(|e| format!("waap.learning.state_file, site {site}: {e}"))?;
@@ -180,6 +241,8 @@ impl Waap {
             beyond_limit: cfg.beyond_limit,
             learning,
             state_file: cfg.learning.state_file.clone(),
+            source_identifiers: waf_waap::source_id::SourceIdentifiers::new(&cfg.learning.source_identifiers)
+                .map_err(|e| format!("waap.learning.source_identifiers: {e}"))?,
         })
     }
 

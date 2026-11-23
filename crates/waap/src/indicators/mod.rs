@@ -525,6 +525,10 @@ impl LearnedTypes for Transaction<'_> {
     fn parameter_types(&self, location: &[u8], key: &[u8]) -> BTreeSet<String> {
         self.indicators.parameter_types(&self.key(&String::from_utf8_lossy(location), &String::from_utf8_lossy(key)))
     }
+
+    fn push_sample(&self, location: &[u8], key: &[u8], sample: &[u8]) {
+        Transaction::push_sample(self, &String::from_utf8_lossy(location), &String::from_utf8_lossy(key), sample);
+    }
 }
 
 #[cfg(test)]

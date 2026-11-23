@@ -100,6 +100,11 @@ pub trait LearnedTypes {
     /// The kinds of content (`html_input`, `pipes`, `binary_input`, ...) seen
     /// so far in the parameter `key` of the part `location` of the request.
     fn parameter_types(&self, location: &[u8], key: &[u8]) -> BTreeSet<String>;
+
+    /// A value that could be a list (it holds only characters a list item may
+    /// hold) was seen in that parameter: an observation for learning what kind
+    /// of content it holds.
+    fn push_sample(&self, _location: &[u8], _key: &[u8], _sample: &[u8]) {}
 }
 
 /// What is known about a leaf value at the moment it is handed over.
@@ -607,6 +612,12 @@ impl<'a> DeepParser<'a> {
         let mut cur_val_html_escaped = orig_val.clone();
         escape_html(&mut cur_val_html_escaped);
         let mut value_stats = ValueStats::new(&cur_val_html_escaped);
+
+        if value_stats.can_split_pipe || value_stats.can_split_semicolon {
+            if let Some(learned) = self.learned {
+                learned.push_sample(self.key.first(), self.key.str(), &cur_val);
+            }
+        }
 
         decode_utf16_value(&value_stats, &mut cur_val);
 
@@ -1590,6 +1601,31 @@ mod tests {
         assert_eq!(list.iter().map(|seen| seen.value.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
         assert!(list.iter().all(|seen| seen.parser == "comma"));
         assert_eq!(other.iter().map(|seen| seen.value.as_str()).collect::<Vec<_>>(), ["1,2,3"]);
+    }
+
+    #[test]
+    fn list_like_values_are_shown_to_learning() {
+        struct Samples(std::sync::Mutex<Vec<(String, String)>>);
+        impl LearnedTypes for Samples {
+            fn parameter_types(&self, _: &[u8], _: &[u8]) -> BTreeSet<String> {
+                BTreeSet::new()
+            }
+            fn push_sample(&self, location: &[u8], key: &[u8], _sample: &[u8]) {
+                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                self.0.lock().unwrap().push((text(location), text(key)));
+            }
+        }
+        let Some(signatures) = signatures() else { return };
+        let samples = Samples(Default::default());
+        let mut deep_parser = new_parser(&signatures, ContentType::Unknown);
+        deep_parser.set_learned_types(Some(&samples));
+        // As in the original, "can be split" means "holds only characters a list
+        // item may hold", which most plain values do; markup does not.
+        url_params(&mut deep_parser, &mut Recorder::default(), b"tags=a|b|c&plain=hello&markup=%3Cb%3Ex%3C/b%3E");
+        let seen = samples.0.into_inner().unwrap();
+        let keys: Vec<&str> = seen.iter().map(|(_, key)| key.as_str()).collect();
+        assert_eq!(keys, ["tags", "tags.pipe", "tags.pipe", "tags.pipe", "plain"]);
+        assert!(seen.iter().all(|(location, _)| location == "url_param"));
     }
 
     #[test]

@@ -88,6 +88,9 @@ pub struct Ctx {
     /// Site name and client address, as content inspection's learning knows them.
     waf_site: String,
     waf_source: String,
+    /// Who the sender is for learning, and the proxy the request came through.
+    waf_sender: String,
+    waf_proxy_ip: Option<String>,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -406,6 +409,9 @@ fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf
     waf_waap::engine::Origin {
         site: &ctx.waf_site,
         source: &ctx.waf_source,
+        sender: &ctx.waf_sender,
+        proxy_ip: ctx.waf_proxy_ip.as_deref(),
+        sm_user: header("sm_user"),
         user_agent: header("user-agent"),
         uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
         host: strip_port(request_host(req).unwrap_or("")),
@@ -528,6 +534,12 @@ impl ProxyHttp for WafProxy {
             let headers: Vec<(&[u8], &[u8])> = req.headers.iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
             ctx.waf_site = site.as_ref().map(|s| s.name.clone()).unwrap_or_default();
             ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
+            ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
+            ctx.waf_proxy_ip = req
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(waf_waap::source_id::proxy_address);
             ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
             ctx.waf_prevent = *mode == WaapMode::Prevent;
             ctx.waf_body = Some(Vec::new());

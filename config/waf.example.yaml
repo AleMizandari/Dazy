@@ -89,6 +89,22 @@ waap:
     state_file: /var/lib/waf/waap-learning.json   # kept across restarts; omit to start
                                                   # from nothing every time
     window_minutes: 120
+    # How senders are told apart, in order of preference; the first one a request
+    # carries wins. Without this list every client address is one sender, which
+    # is right unless the site sits behind a CDN or a proxy.
+    # source_identifiers:
+    #   - { source: header, values: [X-User-Id] }        # a header naming the user
+    #   - { source: cookie, values: [session] }          # a cookie naming the user
+    #   - { source: jwt, values: [sub, email] }          # a claim of a bearer token
+    #   - { source: x_forwarded_for, values: ["10.0.0.0/8"] }  # client behind these proxies
+    #   - { source: source_ip }
+    # Senders whose traffic is ordinary by definition, such as your own test
+    # robots: what they send is learned at once instead of over hours.
+    # trusted_sources:
+    #   min_sources: 1                                   # how many of them must agree
+    #   sources:
+    #     - { kind: source_ip, value: "192.0.2.0/24" }   # also: x_forwarded_for (network),
+    #                                                    # oauth2_proxy_cookie, sm_user_header (regex)
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:

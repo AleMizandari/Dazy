@@ -119,6 +119,13 @@ pub struct Origin<'a> {
     pub site: &'a str,
     /// The client's address.
     pub source: &'a str,
+    /// Who the sender is for learning: the client's address, or a user named by
+    /// the request (see `source_id`). Empty means the client's address.
+    pub sender: &'a str,
+    /// The address of the proxy the request came through, if any.
+    pub proxy_ip: Option<&'a str>,
+    /// The `sm_user` header, empty if absent.
+    pub sm_user: &'a str,
     pub user_agent: &'a str,
     /// The request's path and query.
     pub uri: &'a str,
@@ -146,12 +153,13 @@ pub fn inspect<'h>(
     part: Part<'_, impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone>,
 ) -> Option<Hit> {
     let path = origin.uri.split(['?', ';']).next().unwrap_or("");
+    let sender_id = if origin.sender.is_empty() { origin.source } else { origin.sender };
     let sender = Sender {
-        source_id: origin.source,
+        source_id: sender_id,
         remote_addr: origin.source,
-        proxy_ip: None,
+        proxy_ip: origin.proxy_ip,
         x_forwarded_for: origin.x_forwarded_for,
-        sm_user: "",
+        sm_user: origin.sm_user,
         cookie: origin.cookie,
     };
     let context = KeyContext { uri: origin.uri, host: origin.host, referer: origin.referer };
@@ -179,7 +187,7 @@ pub fn inspect<'h>(
         let no_keywords = Vec::new();
         let outcome = learning.reputation.analyze(&reputation::Input {
             site_id: origin.site,
-            source_identifier: origin.source,
+            source_identifier: sender_id,
             user_agent: origin.user_agent,
             uri: &reputation::normalize_uri(origin.uri),
             param: hit.as_ref().map_or("", |h| h.param.as_str()),
@@ -380,7 +388,7 @@ pub fn detect_content_type(value: &[u8]) -> ContentType {
 }
 
 /// Base64 in either alphabet, with or without padding. `None` if it is not base64.
-fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
     let text: Vec<u8> = text.iter().copied().filter(|c| !c.is_ascii_whitespace() && *c != b'=').collect();
     if text.is_empty() || text.len() % 4 == 1 {
         return None;
@@ -953,5 +961,27 @@ mod tests {
         let regular = learning_inspect(m, &learning, "198.51.100.9", doubtful).unwrap();
         eprintln!("raw {:.2}, stranger {:.2}, regular {:.2}", raw.final_score, stranger.final_score, regular.final_score);
         assert!(regular.final_score < stranger.final_score);
+    }
+
+    #[test]
+    fn a_trusted_sender_teaches_at_once_and_identity_comes_from_config() {
+        use crate::indicators::trusted_sources::{Identifier, TrustedSourcesPolicy};
+        let Some(m) = model() else { return };
+        let policy = TrustedSourcesPolicy {
+            identifiers: vec![Identifier { source_identifier: "Source IP".into(), value: "10.1.0.0/16".into() }],
+            num_of_sources: 1,
+        };
+        let learning = Learning::new(LearningConfig { trusted_sources: Some(policy), ..Default::default() }).unwrap();
+        let search = "/search?q=TOP&filter=searchSection%3A%22WOMAN%22%20OR%20searchSection%3A%22ALL%22";
+        assert!(learning_inspect(m, &learning, "198.51.100.1", search).is_some_and(|hit| hit.threat >= ThreatLevel::Medium));
+        // the shop's own test robot, from the office network
+        learning_inspect(m, &learning, "10.1.2.3", search);
+        let after = learning_inspect(m, &learning, "198.51.100.2", search);
+        assert!(after.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&after));
+
+        // a sender named by a header counts as one sender, whatever its address
+        let ids = crate::source_id::SourceIdentifiers::new(&[crate::source_id::IdentifierConfig { source: "header".into(), values: vec!["x-user".into()] }]).unwrap();
+        let headers = [("x-user", &b"alice"[..])];
+        assert_eq!(ids.identify("198.51.100.3", headers.iter().copied()), "alice");
     }
 }
