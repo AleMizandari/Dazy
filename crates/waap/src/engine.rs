@@ -15,6 +15,7 @@
 //! - an XML body in an encoding that hides ASCII (UTF-7, UTF-32, EBCDIC) is
 //!   reported as an evasion instead of being left unread.
 
+use crate::extra;
 use crate::deep_parser::{ContentType, DeepParser, LearnedTypes, RequestInfo, ValueContext, ValueReceiver};
 use crate::indicators::{Config as LearningConfig, Indicators, KeyContext, Sender, Transaction};
 use crate::reputation::{self, Reputation};
@@ -33,6 +34,10 @@ use crate::util::test_url_bad_utf8_evasion;
 use crate::value_stats::check_url_encoded;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+
+/// How a SQL construct ordinary text does not hold is scored: high, but below
+/// what a scan that finds a whole statement gives.
+const SQL_CONSTRUCT_SCORE: f64 = 7.0;
 
 /// What the XML parser hands over where a document declares an external entity.
 const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
@@ -340,16 +345,19 @@ struct Sink<'a> {
 
 impl Sink<'_> {
     fn judge(&mut self, value: &[u8], location: &str, param: &str, is_binary: bool, split: Option<&str>) {
-        let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
-            return;
-        };
-        self.found += 1;
         // the name exceptions and the report use; scoring keeps the scan's own
         let named = match (&self.form_field, location, param) {
             (Some(field), "body", "") => field.clone(),
             _ => param.to_string(),
         };
         let named = named.as_str();
+        if !is_binary {
+            self.extra(value, location, param, named, split);
+        }
+        let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
+            return;
+        };
+        self.found += 1;
         let mut ignored: BTreeSet<&str> = self.tuning.disabled_indicators.iter().map(String::as_str).collect();
         for exception in &self.exceptions {
             let here = exception.location.as_deref().is_none_or(|l| l == location) && exception.param.as_deref().is_none_or(|p| p == named);
@@ -395,6 +403,23 @@ impl Sink<'_> {
 }
 
 impl Sink<'_> {
+    /// Our own detections, for what the model scores too low (see `extra`).
+    fn extra(&mut self, value: &[u8], location: &str, param: &str, named: &str, split: Option<&str>) {
+        // decoded only when there is something to decode
+        let decoded = value.iter().any(|c| matches!(c, b'%' | b'&' | b'\\' | b'+')).then(|| unescape(value));
+        let either = |test: &dyn Fn(&[u8]) -> bool| test(value) || decoded.as_deref().is_some_and(test);
+        if either(&|v: &[u8]| extra::log4shell(v)) {
+            self.report_certain(location, named, "log4shell", "Remote Code Execution", 10.0);
+        }
+        if let Some(construct) = extra::sql_construct(value).or_else(|| decoded.as_deref().and_then(extra::sql_construct)) {
+            self.report_certain(location, named, construct, "SQL Injection", SQL_CONSTRUCT_SCORE);
+        }
+        // what MySQL would run, scanned like the value itself
+        if let Some(unwrapped) = extra::unwrap_mysql_comments(decoded.as_deref().unwrap_or(value)) {
+            self.judge(&unwrapped, location, param, false, split);
+        }
+    }
+
     /// Something that needs no scoring to be called an attack.
     fn report_certain(&mut self, location: &str, param: &str, keyword: &str, attack_type: &str, score: f64) {
         self.found += 1;

@@ -7,6 +7,7 @@
 
 pub mod deep_parser;
 pub mod engine;
+pub mod extra;
 pub mod indicators;
 pub mod key_stack;
 pub mod model;
