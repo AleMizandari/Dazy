@@ -473,3 +473,30 @@ fn open_devtools_cost_a_click_not_the_score() {
     assert_eq!(got.outcome, Outcome::Clean);
     assert!(got.finding_names().any(|f| f == "devtools-protocol"));
 }
+
+#[test]
+fn vouches_only_for_a_person_on_the_browser_it_saw() {
+    let s = sensor();
+    let report_from = |s: &Sensor, report: &Value| {
+        let (sid, _) = s.new_visitor();
+        let cfg = config_of(&s.script_for(&sid, &view()));
+        let mut report = report.clone();
+        report["seq"] = json!(1);
+        report["nonce"] = cfg["nonce"].clone();
+        s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+        sid
+    };
+    let ja4 = view().ja4;
+    let person = report_from(&s, &chrome_report());
+    assert!(s.vouches_for(&person, ja4, CHROME_UA));
+    // the cookie on another client: another User-Agent, or another TLS stack
+    assert!(!s.vouches_for(&person, ja4, "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"));
+    assert!(!s.vouches_for(&person, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
+    // a clean browser nobody was seen using, and a visitor never seen at all
+    let mut idle = chrome_report();
+    idle["behaviour"]["counts"] = json!({ "mousemove": 0, "click": 0, "keydown": 0, "wheel": 0, "touchstart": 0, "untrusted": 0 });
+    idle["behaviour"]["clicks"] = json!([]);
+    let idle = report_from(&s, &idle);
+    assert!(!s.vouches_for(&idle, ja4, CHROME_UA));
+    assert!(!s.vouches_for("nobody", ja4, CHROME_UA));
+}

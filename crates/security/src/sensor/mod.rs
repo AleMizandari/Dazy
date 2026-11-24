@@ -320,10 +320,30 @@ impl Sensor {
     }
 
     fn served_to(&self, view: &ServerView) -> u64 {
+        self.client(view.ja4, view.user_agent)
+    }
+
+    fn client(&self, ja4: &str, user_agent: &str) -> u64 {
         // Only the cipher-list part of JA4: the rest changes between a browser's own
         // connections, since a resumed TLS session carries an extra extension.
-        let tls_stack = view.ja4.split('_').nth(1).unwrap_or("");
-        self.hasher.hash_one((tls_stack, view.user_agent))
+        let tls_stack = ja4.split('_').nth(1).unwrap_or("");
+        self.hasher.hash_one((tls_stack, user_agent))
+    }
+
+    /// Whether the sensor vouches for this request as a person's: the visitor's
+    /// reports were clean, a person was seen using a page, and the request comes
+    /// from the browser the script was served to (its TLS stack and User-Agent),
+    /// so the cookie copied to another client does not carry it over.
+    pub fn vouches_for(&self, sid: &str, ja4: &str, user_agent: &str) -> bool {
+        let Some(session) = self.sessions.get(sid) else {
+            return false;
+        };
+        let s = session.lock().unwrap();
+        if s.reports == 0 || !s.human_input || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
+            return false;
+        }
+        let client = self.client(ja4, user_agent);
+        s.pages.iter().any(|page| page.served_to == client)
     }
 
     pub fn challenge(&self) -> &Challenge {

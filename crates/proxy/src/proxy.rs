@@ -27,7 +27,7 @@ use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
-use waf_shield::{Decision as ShieldDecision, Request as ShieldRequest, Shield};
+use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, Shield};
 
 pub struct Site {
     /// Its first host name.
@@ -286,8 +286,7 @@ impl WafProxy {
     /// a page, otherwise with a plain refusal, since nothing else could run it.
     async fn challenge(&self, session: &mut Session, ctx: &mut Ctx, mode: Mode, is_api: bool, score: u8) -> Result<()> {
         let req = session.req_header();
-        let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let wants_page = req.method == http::Method::GET && accept.contains("text/html") && !is_api;
+        let wants_page = is_page(req) && !is_api;
         let Some(sensor) = self.sensor.as_ref().filter(|_| wants_page) else {
             ctx.action = Some("challenge-refused");
             let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
@@ -570,6 +569,15 @@ impl WafProxy {
                 self.challenge(session, ctx, Mode::Managed, is_api, score).await?;
                 Ok(true)
             }
+            // A value the flood shares with people (a path, a browser's TLS stack or
+            // User-Agent): a person asking for a page gets the challenge instead, and
+            // once through is not throttled again. What one address does alone stays a 429.
+            ShieldDecision::Throttle { reason: Reason::AttackPath | Reason::AttackJa4 | Reason::AttackUserAgent, .. } if self.sensor.is_some() && is_page(session.req_header()) && !ctx.is_api => {
+                let score = ctx.bot.map_or(0, |b| b.score);
+                let is_api = ctx.is_api;
+                self.challenge(session, ctx, Mode::Managed, is_api, score).await?;
+                Ok(true)
+            }
             ShieldDecision::Throttle { retry_after, .. } => {
                 ctx.action = Some("shield-throttled");
                 let headers = [(http::header::RETRY_AFTER, retry_seconds(retry_after))];
@@ -674,6 +682,12 @@ fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
     }
 }
 
+/// A page someone navigates to, as opposed to what a page loads.
+fn is_page(req: &RequestHeader) -> bool {
+    let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    req.method == http::Method::GET && accept.contains("text/html")
+}
+
 fn request_host(req: &RequestHeader) -> Option<&str> {
     // HTTP/2 carries the host in :authority (the URI), HTTP/1 in the Host header
     req.uri
@@ -776,11 +790,24 @@ impl ProxyHttp for WafProxy {
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
 
-        // a client that passed the challenge has proven itself
-        ctx.verified = self.sensor.as_ref().is_some_and(|sensor| {
+        // A client has proven itself by passing the challenge or, while there is
+        // an attack to be spared from, by being a person the sensor has seen
+        // using this very browser.
+        if let Some(sensor) = &self.sensor {
+            let cookies = cookies(req);
             let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
-            sensor.challenge().has_pass(&cookies(req), strip_port(request_host(req).unwrap_or("")), ja4, user_agent.unwrap_or(""))
-        });
+            let user_agent = user_agent.unwrap_or("");
+            // The visitor id is only believed if we signed it
+            ctx.sid = cookies
+                .split(';')
+                .find_map(|c| c.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
+                .and_then(|value| sensor.visitor(value))
+                .map(str::to_string);
+            let site_name = site.as_ref().map(|s| s.name.as_str());
+            let attack = self.shield.as_ref().is_some_and(|shield| shield.under_attack(site_name) || shield.under_attack(None));
+            ctx.verified = sensor.challenge().has_pass(&cookies, strip_port(request_host(req).unwrap_or("")), ja4, user_agent)
+                || (attack && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, ja4, user_agent)));
+        }
 
         // 1. The shield: floods and abusive clients are turned away before
         //    anything else is spent on them.
@@ -812,12 +839,6 @@ impl ProxyHttp for WafProxy {
         }
         let cookies = cookies(req);
         if let Some(sensor) = &self.sensor {
-            // The visitor id is only believed if we signed it
-            ctx.sid = cookies
-                .split(';')
-                .find_map(|c| c.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
-                .and_then(|value| sensor.visitor(value))
-                .map(str::to_string);
 
             let path = req.uri.path();
             let is_report = path == inject::REPORT_PATH;
