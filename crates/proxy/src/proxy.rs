@@ -556,11 +556,14 @@ impl WafProxy {
     /// Answers a request as the shield decided. True if a response was sent.
     async fn act_on_shield(&self, session: &mut Session, ctx: &mut Ctx, decision: ShieldDecision, path: &str) -> Result<bool> {
         ctx.shield = (!decision.is_allow()).then(|| decision.reason().map_or("", |r| r.as_str()));
+        // The challenge's own script and reports must get through what is aimed at
+        // the flood as a whole, or nobody can pass it.
+        let own = path == inject::SCRIPT_PATH || path == inject::REPORT_PATH;
+        let shared = |reason| matches!(reason, Reason::AttackPath | Reason::AttackJa4 | Reason::AttackUserAgent);
         match decision {
             ShieldDecision::Allow => Ok(false),
+            ShieldDecision::Throttle { reason, .. } if own && shared(reason) && self.sensor.is_some() => Ok(false),
             ShieldDecision::Challenge { .. } => {
-                // the challenge's own script and reports must get through, or nobody passes
-                let own = path == inject::SCRIPT_PATH || path == inject::REPORT_PATH;
                 if own || self.sensor.is_none() {
                     return Ok(false);
                 }
@@ -572,7 +575,7 @@ impl WafProxy {
             // A value the flood shares with people (a path, a browser's TLS stack or
             // User-Agent): a person asking for a page gets the challenge instead, and
             // once through is not throttled again. What one address does alone stays a 429.
-            ShieldDecision::Throttle { reason: Reason::AttackPath | Reason::AttackJa4 | Reason::AttackUserAgent, .. } if self.sensor.is_some() && is_page(session.req_header()) && !ctx.is_api => {
+            ShieldDecision::Throttle { reason, .. } if shared(reason) && self.sensor.is_some() && is_page(session.req_header()) && !ctx.is_api => {
                 let score = ctx.bot.map_or(0, |b| b.score);
                 let is_api = ctx.is_api;
                 self.challenge(session, ctx, Mode::Managed, is_api, score).await?;
