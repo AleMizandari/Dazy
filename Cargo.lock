@@ -3008,6 +3008,7 @@ dependencies = [
 name = "waf-security"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "boring",
  "chacha20poly1305",

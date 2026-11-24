@@ -4,6 +4,8 @@
 //! Nothing is blocked here; the verdict is forwarded and logged for the layers above.
 
 use crate::tls_fingerprint::ClientInfo;
+use aho_corasick::AhoCorasick;
+use std::sync::LazyLock;
 use crate::ipintel::{flag, IpInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +103,9 @@ const TOOL_MARKERS: &[&str] = &[
     "apachebench", "ruby", "php", "perl", "bot", "crawler", "spider",
 ];
 
-fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
+/// All the markers in one pass over the User-Agent: it is read on every request.
+static TOOL_FINDER: LazyLock<AhoCorasick> =
+    LazyLock::new(|| AhoCorasick::builder().ascii_case_insensitive(true).build(TOOL_MARKERS).expect("plain strings"));
 
 pub fn claimed_engine(ua: &str) -> Option<Engine> {
     if !ua.starts_with("Mozilla/5.0") {
@@ -133,7 +132,7 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     if ua.is_empty() {
         return NO_USER_AGENT;
     }
-    if TOOL_MARKERS.iter().any(|m| contains_ignore_case(ua, m)) {
+    if TOOL_FINDER.is_match(ua) {
         return DECLARED_BOT;
     }
 

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aho-corasick = "1"
 # hashing only; the same BoringSSL build pingora links
 boring = "5"
 base64 = "0.22"
