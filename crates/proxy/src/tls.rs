@@ -7,7 +7,7 @@ use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
-use pingora::tls::ssl::{ClientHello, NameType, Ssl};
+use pingora::tls::ssl::{ClientHello, NameType, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
 use std::sync::{Arc, LazyLock};
@@ -44,6 +44,15 @@ impl CertKey {
             .ok_or_else(|| format!("{cert_path}: no certificate found"))?;
         let key = PKey::private_key_from_pem(&key_pem)
             .map_err(|e| format!("parse {key_path}: {e}"))?;
+        // Installed the way each handshake installs them, so a key that parses but
+        // cannot be used (explicit curve parameters, not the certificate's) fails
+        // here, at startup and with `-t`, rather than on every handshake.
+        let mut check = SslContextBuilder::new(SslMethod::tls()).map_err(|e| e.to_string())?;
+        check
+            .set_certificate(&leaf)
+            .and_then(|_| check.set_private_key(&key))
+            .and_then(|_| check.check_private_key())
+            .map_err(|e| format!("{key_path}: not usable with {cert_path}: {e}"))?;
         Ok(Self {
             leaf,
             chain: certs.collect(),
