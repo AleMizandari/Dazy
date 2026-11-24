@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
+use waf_security::behaviour::{self, Behaviour, Kind};
 use waf_security::bot::{self, Verdict};
 use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
@@ -54,6 +55,8 @@ pub struct WafProxy {
     pub sensor: Option<Arc<Sensor>>,
     /// The first line: floods are turned away here, before anything costly runs.
     pub shield: Option<Arc<Shield>>,
+    /// Remembers what each client does across its requests.
+    pub behaviour: Option<Arc<Behaviour>>,
     pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
@@ -80,6 +83,8 @@ pub struct Ctx {
     /// The client carries a challenge pass (as the shield was told).
     verified: bool,
     bot: Option<Verdict>,
+    /// This request as the client's behaviour record took it.
+    behaviour: Option<behaviour::Observed>,
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
     signals: String,
     ip: Option<IpInfo>,
@@ -393,6 +398,7 @@ impl WafProxy {
         let tls = client_info(session);
         let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
+        let behaviour_findings: Vec<&str> = ctx.behaviour.iter().flat_map(|o| o.findings.names()).collect();
         let waf = ctx.waf.clone();
         let waf_attack_types: Vec<&str> = waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
         let facts = Facts {
@@ -426,6 +432,7 @@ impl WafProxy {
                 (None, None) => "none",
             },
             sensor_findings: &sensor_findings,
+            behaviour_findings: &behaviour_findings,
             waf_score: waf.as_ref().map_or(0, |w| w.score),
             waf_threat: waf.as_ref().map_or("none", |w| w.threat.name()),
             waf_attack_types: &waf_attack_types,
@@ -533,11 +540,7 @@ impl WafProxy {
         let path = req.uri.path();
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
         let ja4 = client_info(session).map(|info| info.ja4.as_str());
-        // a client that passed the challenge has proven itself
-        let verified = self.sensor.as_ref().is_some_and(|sensor| {
-            sensor.challenge().has_pass(&cookies(req), strip_port(request_host(req).unwrap_or("")), ja4.unwrap_or(""), user_agent.unwrap_or(""))
-        });
-        ctx.verified = verified;
+        let verified = ctx.verified;
         let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
             return Ok(false);
         };
@@ -771,6 +774,12 @@ impl ProxyHttp for WafProxy {
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
 
+        // a client that passed the challenge has proven itself
+        ctx.verified = self.sensor.as_ref().is_some_and(|sensor| {
+            let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
+            sensor.challenge().has_pass(&cookies(req), strip_port(request_host(req).unwrap_or("")), ja4, user_agent.unwrap_or(""))
+        });
+
         // 1. The shield: floods and abusive clients are turned away before
         //    anything else is spent on them.
         if let Some(shield) = &self.shield {
@@ -781,7 +790,24 @@ impl ProxyHttp for WafProxy {
         }
         let req = session.req_header();
 
-        // 2. Who the client is: its stack, its address, what its browser reported.
+        // 2. Who the client is: its stack, its address, what its browser
+        //    reported, how it behaved so far. Verified crawlers and API
+        //    callers are programs by right: their behaviour is not recorded.
+        let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT));
+        if let (Some(behaviour), Some(site), Some(ip), false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot) {
+            let header = |name| req.headers.get(name).and_then(|v: &http::HeaderValue| v.to_str().ok());
+            let path = req.uri.path();
+            let request = behaviour::Request {
+                site: &site.name,
+                ip,
+                tls_stack: client_info(session).and_then(|info| info.ja4.split('_').nth(1)).unwrap_or(""),
+                path,
+                kind: Kind::of(req.method.as_str(), header("sec-fetch-dest"), header("accept").unwrap_or(""), path),
+                linked: behaviour::linked(header("sec-fetch-site"), header("referer").unwrap_or(""), strip_port(request_host(req).unwrap_or(""))),
+                has_cookie: req.headers.contains_key(http::header::COOKIE),
+            };
+            ctx.behaviour = Some(behaviour.observe(&request, Instant::now()));
+        }
         let cookies = cookies(req);
         if let Some(sensor) = &self.sensor {
             // The visitor id is only believed if we signed it
@@ -813,6 +839,16 @@ impl ProxyHttp for WafProxy {
                 ctx.signals.push_str(",sensor-");
                 ctx.signals.push_str(assessment.outcome.name());
                 ctx.sensor = Some(assessment);
+            }
+        }
+        if let Some(found) = ctx.behaviour.map(|o| o.findings).filter(|f| !f.is_empty()) {
+            for name in found.names() {
+                ctx.signals.push_str(",behaviour-");
+                ctx.signals.push_str(name);
+            }
+            // a person caught out clicks through the challenge once, and is believed
+            if !ctx.verified {
+                verdict = bot::apply_behaviour(verdict, found);
             }
         }
         ctx.bot = Some(verdict);
@@ -1279,6 +1315,14 @@ impl ProxyHttp for WafProxy {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Ctx) {
+        if let (Some(behaviour), Some(observed)) = (&self.behaviour, &ctx.behaviour) {
+            let tls = is_tls(session);
+            let (status, sets_cookie) = session.response_written().map_or((0, false), |resp| {
+                let set_cookies = resp.headers.get_all(http::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok());
+                (resp.status.as_u16(), behaviour::sets_cookie(set_cookies, tls))
+            });
+            behaviour.answered(observed, status, sets_cookie);
+        }
         if !self.access_log {
             return;
         }

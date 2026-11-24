@@ -41,6 +41,9 @@ pub struct Facts<'a> {
     pub sensor_status: &'a str,
     /// Names of the sensor's findings, e.g. `webdriver`, `timezone-ip-mismatch`.
     pub sensor_findings: &'a [&'a str],
+    /// What the client did over many requests that programs do, e.g.
+    /// `scanning`, `no-resources`, `ignores-cookies`, `machine-timing`, `no-navigation`.
+    pub behaviour_findings: &'a [&'a str],
     /// What the content inspection found in the URL, headers and cookies: the
     /// worst value's score from 0 (nothing) to 100 (certain attack).
     pub waf_score: u8,
@@ -98,17 +101,9 @@ fn text_list() -> Type {
     Type::Array(CompoundType::from(Type::Bytes))
 }
 
-fn sensor_findings<'a>(f: &Facts<'a>) -> LhsValue<'a> {
+fn names<'a>(names: &[&'a str]) -> LhsValue<'a> {
     let mut list: TypedArray<'a, Bytes<'a>> = TypedArray::new();
-    for name in f.sensor_findings {
-        list.push((*name).into());
-    }
-    LhsValue::Array(Array::from(list))
-}
-
-fn waf_attack_types<'a>(f: &Facts<'a>) -> LhsValue<'a> {
-    let mut list: TypedArray<'a, Bytes<'a>> = TypedArray::new();
-    for name in f.waf_attack_types {
+    for name in names {
         list.push((*name).into());
     }
     LhsValue::Array(Array::from(list))
@@ -171,10 +166,11 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
     FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
     FieldDef { name: "sensor.status", ty: bytes, get: |f| text(f.sensor_status) },
-    FieldDef { name: "sensor.findings", ty: text_list, get: sensor_findings },
+    FieldDef { name: "sensor.findings", ty: text_list, get: |f| names(f.sensor_findings) },
+    FieldDef { name: "behaviour.findings", ty: text_list, get: |f| names(f.behaviour_findings) },
     FieldDef { name: "waf.score", ty: int, get: |f| LhsValue::Int(f.waf_score.into()) },
     FieldDef { name: "waf.threat", ty: bytes, get: |f| text(f.waf_threat) },
-    FieldDef { name: "waf.attack_types", ty: text_list, get: waf_attack_types },
+    FieldDef { name: "waf.attack_types", ty: text_list, get: |f| names(f.waf_attack_types) },
     FieldDef { name: "waf.location", ty: bytes, get: |f| text(f.waf_location) },
     FieldDef { name: "device.type", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
     FieldDef { name: "device.os", ty: bytes, get: |f| text(device::os(f.user_agent)) },

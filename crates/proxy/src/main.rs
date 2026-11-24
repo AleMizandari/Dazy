@@ -181,6 +181,10 @@ fn run(cli: Cli) -> Result<(), String> {
     if shield.is_some() {
         info!("shield: on");
     }
+    let behaviour = cfg.behaviour.as_ref().map(|c| Arc::new(waf_security::behaviour::Behaviour::new(c)));
+    if behaviour.is_some() {
+        info!("behaviour: on");
+    }
     if let Some(waap) = &waap {
         let learning = if waap.learns() { "on" } else { "off" };
         info!("content inspection: {:?} mode, learning {learning}, model \"{}\"", waap.mode, waap.model_version());
@@ -330,6 +334,7 @@ fn run(cli: Cli) -> Result<(), String> {
         policy,
         sensor,
         shield: shield.clone(),
+        behaviour,
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),

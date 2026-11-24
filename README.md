@@ -55,6 +55,25 @@ cd sensor && npm install && npm run build
 The build writes several obfuscated variants of the script, each with its own key.
 The proxy serves a random one per page load. Rebuild and restart regularly.
 
+## Behaviour
+
+A client that looks like a browser on every single request can still give
+itself away over many of them. Per site, the proxy remembers each client (an
+address, or IPv6 /64, with its TLS stack) and looks for:
+
+- `scanning`: most of the pages it asks for do not exist;
+- `no-resources`: page after page, never the styles, scripts and images that
+  come with them (only on sites whose visitors do load them through the proxy);
+- `ignores-cookies`: cookies the site sets never come back;
+- `machine-timing`: new pages at intervals too regular for a person;
+- `no-navigation`: page after page, never by following a link.
+
+Each needs many requests before it counts, and is a share or a total a crowd
+behind one gateway does not reach either. Two or more lower the bot score to 10
+(`bot-behaviour`); one alone is left to rules, as `behaviour.findings`. Verified
+crawlers and API endpoints are not recorded, and a client that passed the
+challenge is believed.
+
 ## API endpoints
 
 Mark what programs call, per site: `api: true`, or `api: ["/api/", "/graphql"]`

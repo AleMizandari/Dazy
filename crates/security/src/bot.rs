@@ -205,6 +205,20 @@ pub fn apply_sensor(base: Verdict, sensor: &crate::sensor::Assessment) -> Verdic
     }
 }
 
+/// Several things it did over many requests are what programs do, not people.
+pub const BOT_BEHAVIOUR: Verdict = verdict(10, "bot-behaviour");
+
+/// Folds in how the client behaved across its requests. One finding alone is
+/// left to rules (`behaviour.findings`): people rarely trip one, never two.
+/// It only ever lowers a verdict.
+pub fn apply_behaviour(base: Verdict, findings: crate::behaviour::Findings) -> Verdict {
+    if findings.count() >= 2 {
+        lower(base, BOT_BEHAVIOUR)
+    } else {
+        base
+    }
+}
+
 /// What kind of network an address belongs to, worst finding first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IpKind {

@@ -198,6 +198,18 @@ cache:
 #   listen: "127.0.0.1:9900"          # keep it on a private address
 #   token_env: WAF_ADMIN_TOKEN        # at least 16 characters
 
+# How each client behaves over many requests: an address (an IPv6 /64) with its
+# TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
+# no-resources (pages without the styles, scripts and images that come with
+# them), ignores-cookies, machine-timing (new pages at regular intervals),
+# no-navigation (never follows a link). Each needs many requests before it
+# counts; two or more lower the bot score to 10 (`bot-behaviour`), and a client
+# that passed the challenge is believed. Rules see them as behaviour.findings.
+# On with these defaults when left out; `behaviour: null` turns it off.
+behaviour:
+  clients: 100000                    # remembered at once, ~250 bytes each
+  idle_secs: 1800                    # unseen this long: starts over
+
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:
   max_keys: 1000000

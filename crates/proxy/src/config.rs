@@ -31,6 +31,11 @@ pub struct Config {
     /// with its defaults when the section is left out; `shield: null` turns it off.
     #[serde(default = "default_shield")]
     pub shield: Option<waf_shield::ShieldConfig>,
+    /// How each client behaves over many requests (scanning, scraping). On
+    /// with its defaults when the section is left out; `behaviour: null`
+    /// turns it off.
+    #[serde(default = "default_behaviour")]
+    pub behaviour: Option<waf_security::behaviour::BehaviourConfig>,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -409,6 +414,10 @@ impl Config {
 
 fn default_shield() -> Option<waf_shield::ShieldConfig> {
     Some(waf_shield::ShieldConfig::default())
+}
+
+fn default_behaviour() -> Option<waf_security::behaviour::BehaviourConfig> {
+    Some(Default::default())
 }
 
 fn default_cache() -> Option<CacheConfig> {
