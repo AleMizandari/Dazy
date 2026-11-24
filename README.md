@@ -146,6 +146,26 @@ largest values and counts the rest as "(other)", so memory stays fixed under any
 flood. `stats.file` gets a JSON snapshot every second, with the shield's attack
 state. The snapshot is the interface an API will be built on.
 
+## Under attack
+
+What the shield does besides refusing requests, so that a flood costs it
+little:
+- `firewall` in the config puts its bans in nftables, so a banned client's
+  packets are dropped before any connection is made.
+- An HTTP/2 connection is closed when the shield drops a request on it, or
+  after 50 refusals, with every request still open on it: a banned client
+  cannot go on sending on a connection it already has.
+- The challenge page is small (about 6 KB, 2.5 KB compressed) and loads its
+  script, the large part, from a link that only works for the client it was
+  given to, a few times; a flood that runs no JavaScript gets only the page.
+- Requests from banned clients do not count towards an attack, so it ends once
+  what is left of the flood is banned.
+- During an attack, a page's own calls (fetch, XHR) from a browser the sensor's
+  script ran in go through, so an open tab keeps working.
+- The proxy's own answers (refusals, challenges) get at most 10 seconds to be
+  read, and errors from clients that left are summed up once a minute instead of
+  logged one by one.
+
 ## IP reputation
 
 Optional (`ip_intel` in the config), backed by [ipgeolocation.io](https://ipgeolocation.io/).

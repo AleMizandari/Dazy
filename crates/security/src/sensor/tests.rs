@@ -499,4 +499,11 @@ fn vouches_only_for_a_person_on_the_browser_it_saw() {
     let idle = report_from(&s, &idle);
     assert!(!s.vouches_for(&idle, ja4, CHROME_UA));
     assert!(!s.vouches_for("nobody", ja4, CHROME_UA));
+    // the script did run in that browser, though: its page's own calls count
+    assert!(s.runs_in(&idle, ja4, CHROME_UA) && s.runs_in(&person, ja4, CHROME_UA));
+    assert!(!s.runs_in(&idle, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
+    // a visitor given a script that never reported
+    let (silent, _) = s.new_visitor();
+    s.script_for(&silent, &view());
+    assert!(!s.runs_in(&silent, ja4, CHROME_UA) && !s.runs_in("nobody", ja4, CHROME_UA));
 }

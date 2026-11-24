@@ -224,6 +224,19 @@ cache:
 #   minutes: 60
 #   top: 100
 
+# The shield's bans applied in the kernel's firewall (nftables): a banned
+# client's packets to the proxy's listening ports are dropped on arrival, before
+# the TCP handshake, instead of each connection being accepted and refused. The
+# proxy makes its own table at start and removes it at shutdown; nothing but
+# its ports is filtered, so a ban never cuts off SSH. Needs the nft command
+# (nftables 1.0.8 or later) and CAP_NET_ADMIN, e.g. in the systemd unit:
+#   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+# If the table cannot be made, the shield refuses banned clients by itself.
+# Off unless set.
+# firewall:
+#   nft: nft
+#   table: waf
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with

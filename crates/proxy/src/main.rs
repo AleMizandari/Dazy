@@ -3,6 +3,7 @@ mod admin;
 mod balancer;
 mod config;
 mod filter;
+mod firewall;
 mod h2_capture;
 mod inject;
 mod hostmap;
@@ -314,7 +315,24 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     if let Some(shield) = &shield {
-        server.add_service(background_service("shield", services::ShieldTicker(shield.clone())));
+        server.add_service(background_service("shield", services::ShieldTicker { shield: shield.clone(), sites: cfg.sites.iter().map(site_name).collect() }));
+    }
+    match (&cfg.firewall, &shield) {
+        (Some(fc), Some(shield)) => {
+            fc.validate()?;
+            let mut ports: Vec<u16> = cfg
+                .listeners
+                .http
+                .iter()
+                .chain(&cfg.listeners.https)
+                .map(|addr| addr.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).ok_or_else(|| format!("listener {addr}: no port")))
+                .collect::<Result<_, String>>()?;
+            ports.sort_unstable();
+            ports.dedup();
+            server.add_service(background_service("firewall", firewall::Firewall { cfg: fc.clone(), shield: shield.clone(), ports }));
+        }
+        (Some(_), None) => return Err("firewall: needs the shield, whose bans it applies".into()),
+        (None, _) => {}
     }
     let stats = match &cfg.stats {
         Some(sc) => {

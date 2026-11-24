@@ -230,6 +230,18 @@ pub struct ScopeStatus {
     pub throttled: Vec<HeavyHitter>,
 }
 
+/// Changes kept for a firewall that has not taken them; past this, it misses
+/// some, and the shield still refuses them itself.
+const MAX_BAN_CHANGES: usize = 100_000;
+
+/// A ban imposed or lifted, as a firewall is told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BanChange {
+    /// An address (prefix 32 or 128) or a network, banned for `secs`.
+    Imposed { addr: IpAddr, prefix: u8, secs: u64 },
+    Lifted { addr: IpAddr, prefix: u8 },
+}
+
 /// A value seen often in the last heavy-hitter window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeavyHitter {
@@ -446,6 +458,9 @@ pub struct Shield {
     ban_filter: BanFilter,
     /// Serialises changes to `bans` with the sweep that rebuilds `ban_filter`.
     ban_lock: Mutex<()>,
+    /// Bans imposed and lifted since they were last taken, for a firewall to
+    /// follow; `None` until one asks.
+    ban_changes: Mutex<Option<Vec<BanChange>>>,
     accepts: Bucket,
     global: Scope,
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
@@ -490,6 +505,7 @@ impl Shield {
             bans: Cache::new(cap.bans),
             ban_filter: BanFilter::new(),
             ban_lock: Mutex::new(()),
+            ban_changes: Mutex::new(None),
             accepts: Bucket::default(),
             global: Scope::new(0, calm_sample),
             sites: ArcSwap::from_pointee(HashMap::new()),
@@ -587,13 +603,15 @@ impl Shield {
                 added.as_deref()
             }
         };
-        // Everything that arrives is load, refused or not
+        // Banned clients are turned away for next to nothing, whatever the
+        // attack state: they are not load, and must not keep an attack going.
+        // Everything else that arrives is, refused or not.
+        if let Some(reason) = self.banned(addr, net, now_ms) {
+            return Decision::Drop { reason };
+        }
         self.global.hits.add();
         if let Some(s) = site {
             s.hits.add();
-        }
-        if let Some(reason) = self.banned(addr, net, now_ms) {
-            return Decision::Drop { reason };
         }
         self.sample(req, addr, net, site);
 
@@ -779,6 +797,31 @@ impl Shield {
             },
         );
         self.ban_filter.set(key);
+        let (addr, prefix) = self.ban_target(key);
+        self.ban_changed(BanChange::Imposed { addr, prefix, secs: ms.div_ceil(1000) });
+    }
+
+    fn ban_target(&self, (addr, network): BanKey) -> (IpAddr, u8) {
+        let prefix = match (network, net::is_v4(addr)) {
+            (true, _) => self.prefixes.prefix_len(addr),
+            (false, true) => 32,
+            (false, false) => 128,
+        };
+        (net::to_ip(addr), prefix)
+    }
+
+    fn ban_changed(&self, change: BanChange) {
+        let mut changes = self.ban_changes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(changes) = changes.as_mut().filter(|c| c.len() < MAX_BAN_CHANGES) {
+            changes.push(change);
+        }
+    }
+
+    /// The bans imposed and lifted since the last call, oldest first. The first
+    /// call starts the record: nothing is kept for nobody.
+    pub fn take_ban_changes(&self) -> Vec<BanChange> {
+        let mut changes = self.ban_changes.lock().unwrap_or_else(|e| e.into_inner());
+        changes.replace(Vec::new()).unwrap_or_default()
     }
 
     /// Bans an address, or its whole network. `None` escalates like an automatic ban.
@@ -796,6 +839,8 @@ impl Shield {
             let _lock = self.ban_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.bans.remove(&key);
         }
+        let (addr, prefix) = self.ban_target(key);
+        self.ban_changed(BanChange::Lifted { addr, prefix });
         let entry = if network { self.networks.peek(&key.0) } else { self.clients.peek(&key.0) };
         if let Some(e) = entry {
             e.strikes.clear();

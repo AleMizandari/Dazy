@@ -335,6 +335,76 @@ fn attack_mode_tightens_and_challenges() {
 }
 
 #[test]
+fn banned_attackers_do_not_keep_the_attack_going() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(7);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    let bots: Vec<IpAddr> = (0..50).map(|n| v4(0xc633_6400 + n)).collect();
+    let flood = |from_s: u64, secs: u64, rng: &mut Lcg| {
+        let mut dropped = 0;
+        for sec in from_s..from_s + secs {
+            for i in 0..420u64 {
+                let now = sim.at(sec * 1000 + i * 1000 / 420);
+                let d = if i % 21 == 0 {
+                    s.check(&get(v4(0x6400_0000 + rng.below(1 << 20) as u32)), now)
+                } else {
+                    s.check(&get(bots[i as usize % bots.len()]), now)
+                };
+                dropped += usize::from(matches!(d, Decision::Drop { .. }));
+            }
+            s.tick(sim.at((sec + 1) * 1000));
+        }
+        dropped
+    };
+    flood(700, 10, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    for bot in &bots {
+        s.ban(*bot, false, Some(Duration::from_secs(3600)), sim.at(710_000));
+    }
+    // they keep sending, at the same rate, and are dropped for it
+    let dropped = flood(710, 120, &mut rng);
+    assert_eq!(dropped, 120 * 400);
+    assert!(!s.under_attack(Some("example.com")), "{:?}", s.status(Some("example.com")));
+}
+
+#[test]
+fn a_firewall_is_told_of_bans_once_it_asks() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    // nothing is kept before a firewall asks
+    s.ban(ip("192.0.2.1"), false, Some(Duration::from_secs(60)), sim.at(0));
+    assert!(s.take_ban_changes().is_empty());
+    s.ban(ip("192.0.2.1"), false, Some(Duration::from_millis(60_500)), sim.at(0));
+    s.ban(ip("2001:db8:1:2::9"), true, None, sim.at(0));
+    s.ban(ip("2001:db8:1:2::9"), false, Some(Duration::from_secs(5)), sim.at(0));
+    s.unban(ip("192.0.2.1"), false);
+    // an address struck out by the shield itself
+    let struck = ip("198.51.100.4");
+    let mut now = 1000;
+    while !matches!(s.check(&get(struck), sim.at(now)), Decision::Drop { .. }) {
+        now += 1;
+    }
+    let changes = s.take_ban_changes();
+    assert_eq!(
+        changes[..4],
+        [
+            BanChange::Imposed { addr: ip("192.0.2.1"), prefix: 32, secs: 61 },
+            BanChange::Imposed { addr: ip("2001:db8:1::"), prefix: 48, secs: 60 },
+            BanChange::Imposed { addr: ip("2001:db8:1:2::9"), prefix: 128, secs: 5 },
+            BanChange::Lifted { addr: ip("192.0.2.1"), prefix: 32 },
+        ]
+    );
+    assert!(matches!(changes[4], BanChange::Imposed { addr, prefix: 32, .. } if addr == struck));
+    assert!(s.take_ban_changes().is_empty());
+    // a firewall that stops taking them costs a bounded list
+    for n in 0..(MAX_BAN_CHANGES as u32 + 10) {
+        s.ban(v4(0x0a00_0000 + n), false, Some(Duration::from_secs(60)), sim.at(now));
+    }
+    assert_eq!(s.take_ban_changes().len(), MAX_BAN_CHANGES);
+}
+
+#[test]
 fn unknown_sites_are_bounded() {
     let sim = Sim::new();
     let mut cfg = ShieldConfig::default();

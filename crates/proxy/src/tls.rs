@@ -10,6 +10,7 @@ use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::ssl::{ClientHello, NameType, SelectCertError, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use waf_security::ja4db::{self, Kind};
@@ -17,7 +18,41 @@ use waf_security::tls_fingerprint::ClientInfo;
 use waf_shield::{Decision, Handshake, Shield};
 use waf_stats::Stats;
 
-type InfoIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
+type InfoIndex = boring::ex_data::Index<Ssl, Arc<Connection>>;
+
+/// Refusals on one connection after which it is closed: a client that keeps
+/// being refused is made to connect again, through the connection limits.
+const REFUSALS_BEFORE_CLOSE: u32 = 50;
+
+/// One TLS connection as the proxy keeps it: what the client's handshake gave
+/// away, and whether the connection is to end.
+pub struct Connection {
+    pub client: ClientInfo,
+    closing: AtomicBool,
+    refused: AtomicU32,
+}
+
+impl Connection {
+    pub fn new(client: ClientInfo) -> Self {
+        Self { client, closing: AtomicBool::new(false), refused: AtomicU32::new(0) }
+    }
+
+    /// Ends the connection: HTTP/2 on its next read, every stream with it
+    /// (see `h2_capture`); HTTP/1 is ended by not keeping it alive.
+    pub fn close(&self) {
+        self.closing.store(true, Relaxed);
+    }
+
+    pub fn closing(&self) -> bool {
+        self.closing.load(Relaxed)
+    }
+
+    /// Counts a request refused on this connection; true once there were
+    /// enough that the connection should end.
+    pub fn refused(&self) -> bool {
+        self.refused.fetch_add(1, Relaxed) + 1 >= REFUSALS_BEFORE_CLOSE
+    }
+}
 
 /// Slot on each TLS connection where its fingerprints are kept during the handshake.
 static INFO_INDEX: LazyLock<InfoIndex> =
@@ -58,7 +93,7 @@ impl HandshakeGuard {
         if let Some(stats) = &self.stats {
             stats.handshake(site.unwrap_or(""), None);
         }
-        hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(info));
+        hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(Connection::new(info)));
         Ok(())
     }
 }

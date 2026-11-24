@@ -8,6 +8,8 @@ const NEEDLE: &[u8] = b"</head";
 pub const SCRIPT_PATH: &str = "/__waf/s.js";
 /// Path the script reports to.
 pub const REPORT_PATH: &str = "/__waf/b";
+/// Path a challenge page loads its check's script from.
+pub const CHECK_PATH: &str = "/__waf/c.js";
 
 /// Whether a page's Content-Security-Policy lets our script run.
 #[derive(Debug, PartialEq)]

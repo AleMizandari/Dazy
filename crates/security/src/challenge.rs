@@ -160,10 +160,20 @@ struct Client {
     locked_until: Option<Instant>,
 }
 
+/// How long the link to a check's script stays good after its page was given.
+const SCRIPT_LINK_SECS: u64 = 120;
+/// Scripts one client may fetch: this many at once, then one every
+/// `SCRIPT_EVERY_SECS`. A person needs one per check; the script is the large
+/// part of a check, so this is what keeps checks from being farmed for it.
+const SCRIPT_BURST: f64 = 10.0;
+const SCRIPT_EVERY_SECS: f64 = 6.0;
+
 pub struct Challenge {
     secret: [u8; 32],
     cfg: ChallengeConfig,
     clients: Cache<u64, Client>,
+    /// Scripts each client may still fetch, and when that was worked out.
+    scripts: Cache<u64, (f64, Instant)>,
     hasher: RandomState,
 }
 
@@ -194,8 +204,66 @@ impl Challenge {
             secret,
             cfg: cfg.clone(),
             clients: Cache::new(cfg.max_clients.max(1)),
+            scripts: Cache::new(cfg.max_clients.max(1)),
             hasher: RandomState::new(),
         })
+    }
+
+    fn link_tag(&self, fields: &str) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.secret).expect("any key length");
+        mac.update(b"link");
+        mac.update(fields.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    /// What the page of a check given to visitor `sid` loads its script with:
+    /// signed, so only checks that were handed out can be fetched, and good for
+    /// a short while. URL-safe.
+    pub fn script_link(&self, sid: &str, request: GateRequest) -> String {
+        let mode = match request.mode {
+            Mode::Managed => 'm',
+            Mode::Interactive => 'i',
+        };
+        let fields = format!("{}.{}.{}.{mode}.{sid}", now_secs() + SCRIPT_LINK_SECS, request.client, request.score);
+        let tag = B64.encode(&self.link_tag(&fields)[..16]);
+        format!("{fields}.{tag}")
+    }
+
+    /// The visitor and check a link was made for, if it is ours and current.
+    pub fn open_script_link(&self, link: &str) -> Option<(String, GateRequest)> {
+        let (fields, tag) = link.rsplit_once('.')?;
+        let tag = B64.decode(tag).ok()?;
+        let expected = self.link_tag(fields);
+        // compared without stopping at the first difference
+        if tag.len() != 16 || tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+            return None;
+        }
+        let mut parts = fields.splitn(5, '.');
+        let (Some(expires), Some(client), Some(score), Some(mode), Some(sid)) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return None;
+        };
+        if expires.parse::<u64>().ok()? <= now_secs() {
+            return None;
+        }
+        let mode = match mode {
+            "m" => Mode::Managed,
+            "i" => Mode::Interactive,
+            _ => return None,
+        };
+        Some((sid.to_string(), GateRequest { client: client.parse().ok()?, score: score.parse().ok()?, mode }))
+    }
+
+    /// Takes one script from what `client` may fetch; false when it has had its share.
+    pub fn may_fetch_script(&self, client: u64) -> bool {
+        let now = Instant::now();
+        let (left, at) = self.scripts.get(&client).unwrap_or((SCRIPT_BURST, now));
+        let left = (left + now.duration_since(at).as_secs_f64() / SCRIPT_EVERY_SECS).min(SCRIPT_BURST);
+        if left < 1.0 {
+            self.scripts.insert(client, (left, now));
+            return false;
+        }
+        self.scripts.insert(client, (left - 1.0, now));
+        true
     }
 
     /// Who failures are counted against. IPv6 clients are grouped per /64, since one
@@ -364,14 +432,16 @@ impl Challenge {
         same && expires > now_secs()
     }
 
-    /// The page shown instead of the site. With a script it runs the check; without
-    /// one it is the final refusal. Also returns the id printed on the page.
+    /// The page shown instead of the site. With the address of its script it runs
+    /// the check; without one it is the final refusal. Also returns the id
+    /// printed on the page. The script is loaded, not part of the page, so that
+    /// a flood that runs none gets only the small page.
     pub fn page(&self, host: &str, ip: Option<IpAddr>, script: Option<&str>) -> (String, String) {
         let id: String = random::<8>().iter().map(|b| format!("{b:02x}")).collect();
         let host = escape(host);
         let ip = ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
         let time = utc(now_secs());
-        let script = script.map(|s| format!("<script>{s}</script>")).unwrap_or_default();
+        let script = script.map(|src| format!(r#"<script src="{}"></script>"#, escape(src))).unwrap_or_default();
         let state = if script.is_empty() { "denied" } else { "checking" };
 
         let mut html = String::with_capacity(PAGE.len() + script.len() + 256);
@@ -661,14 +731,46 @@ mod tests {
     #[test]
     fn page_is_filled_in_safely() {
         let c = challenge();
-        let (html, id) = c.page("exa<mple>.com", "2001:db8::1".parse().ok(), Some("var a='{{host}}';"));
+        let (html, id) = c.page("exa<mple>.com", "2001:db8::1".parse().ok(), Some("/__waf/c.js?g=1.2\"><x>{{host}}"));
         assert!(html.contains("exa&lt;mple&gt;.com") && !html.contains("exa<mple>"));
         assert!(html.contains(&id) && html.contains("2001:db8::1"));
         assert!(html.contains(r#"data-s="checking""#));
-        // text that looks like a placeholder inside the script is left alone
-        assert!(html.contains("<script>var a='{{host}}';</script>"));
+        // the script's address cannot break out of its attribute, and text in it
+        // that looks like a placeholder is left alone
+        assert!(html.contains(r#"<script src="/__waf/c.js?g=1.2&quot;&gt;&lt;x&gt;{{host}}"></script>"#), "{html}");
         let (html, _) = c.page("example.com", None, None);
         assert!(html.contains(r#"data-s="denied""#) && !html.contains("<script"));
+    }
+
+    #[test]
+    fn a_script_link_opens_only_as_it_was_given() {
+        let c = challenge();
+        let request = GateRequest { client: 12345678901234567890, score: 30, mode: Mode::Interactive };
+        let link = c.script_link("sid.with-dots_and-dashes", request);
+        assert!(link.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)), "{link}");
+        let (sid, opened) = c.open_script_link(&link).unwrap();
+        assert_eq!(sid, "sid.with-dots_and-dashes");
+        assert_eq!((opened.client, opened.score, opened.mode), (request.client, 30, Mode::Interactive));
+        // altered, cut, from another secret, or expired
+        assert!(c.open_script_link(&link.replacen(".30.", ".99.", 1)).is_none());
+        assert!(c.open_script_link(&link[..link.len() - 2]).is_none());
+        assert!(Challenge::new(&ChallengeConfig::default(), [9; 32]).unwrap().open_script_link(&link).is_none());
+        let old = format!("{}.1.30.m.sid", now_secs() - 1);
+        let tag = B64.encode(&c.link_tag(&old)[..16]);
+        assert!(c.open_script_link(&format!("{old}.{tag}")).is_none());
+        assert!(c.open_script_link("").is_none() && c.open_script_link("a.b").is_none());
+    }
+
+    #[test]
+    fn scripts_are_handed_out_a_few_at_a_time_per_client() {
+        let c = challenge();
+        let given = (0..50).filter(|_| c.may_fetch_script(1)).count();
+        assert_eq!(given, SCRIPT_BURST as usize);
+        // another client has its own share
+        assert!(c.may_fetch_script(2));
+        // and the share comes back with time
+        c.scripts.insert(1, (0.0, Instant::now() - Duration::from_secs_f64(SCRIPT_EVERY_SECS * 2.0)));
+        assert_eq!((0..5).filter(|_| c.may_fetch_script(1)).count(), 2);
     }
 
     #[test]

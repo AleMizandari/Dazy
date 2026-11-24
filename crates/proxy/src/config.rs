@@ -56,6 +56,11 @@ pub struct Config {
     /// country, path, client and more. Off unless set.
     #[serde(default)]
     pub stats: Option<waf_stats::StatsConfig>,
+    /// The shield's bans applied in the kernel's firewall (nftables), so that
+    /// banned clients' packets are dropped before any connection is made.
+    /// Needs the `nft` command and CAP_NET_ADMIN. Off unless set.
+    #[serde(default)]
+    pub firewall: Option<crate::firewall::FirewallConfig>,
     pub sites: Vec<SiteConfig>,
 }
 

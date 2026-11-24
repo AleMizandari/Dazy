@@ -87,17 +87,54 @@ impl BackgroundService for WaapLearning {
 }
 
 /// Keeps the shield's clock: windows, baselines, attack state, expiring bans.
-pub struct ShieldTicker(pub Arc<waf_shield::Shield>);
+/// Says when a site, or the proxy as a whole, goes under attack and when the
+/// attack ends.
+pub struct ShieldTicker {
+    pub shield: Arc<waf_shield::Shield>,
+    /// Site names, to report on each.
+    pub sites: Vec<String>,
+}
+
+impl ShieldTicker {
+    fn report(&self, scope: Option<&str>, was: &mut Option<std::time::Instant>) {
+        let Some(status) = self.shield.status(scope) else { return };
+        let name = scope.unwrap_or("all sites");
+        match (status.under_attack, *was) {
+            (true, None) => {
+                let throttled: Vec<String> = status.throttled.iter().map(|h| format!("{} {} ({:.0}/s)", h.dimension.as_str(), h.value, h.rate)).collect();
+                warn!(
+                    "attack on {name}: {:.0} requests/s against a usual {:.0}/s (threshold {:.0}/s); throttled: {}",
+                    status.rate,
+                    status.baseline,
+                    status.threshold,
+                    if throttled.is_empty() { "nothing yet".to_string() } else { throttled.join(", ") }
+                );
+                *was = Some(std::time::Instant::now());
+            }
+            (false, Some(since)) => {
+                info!("attack on {name} over after {}s; now {:.0} requests/s", since.elapsed().as_secs(), status.rate);
+                *was = None;
+            }
+            _ => {}
+        }
+    }
+}
 
 #[async_trait]
 impl BackgroundService for ShieldTicker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut all = None;
+        let mut sites = vec![None; self.sites.len()];
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = shutdown.changed() => return,
             }
-            self.0.tick(std::time::Instant::now());
+            self.shield.tick(std::time::Instant::now());
+            self.report(None, &mut all);
+            for (site, was) in self.sites.iter().zip(sites.iter_mut()) {
+                self.report(Some(site), was);
+            }
         }
     }
 }

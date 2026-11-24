@@ -3,6 +3,7 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
+use crate::tls::Connection;
 use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -186,8 +187,15 @@ impl ClientView {
     }
 }
 
+/// How long a client may take to read what the proxy answers by itself:
+/// refusals, challenges, the sensor's script. A flood's slow readers would
+/// otherwise hold each for the full client write timeout.
+const OWN_ANSWER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Answers the request ourselves, without involving a backend.
 async fn respond(session: &mut Session, status: u16, headers: &[(http::HeaderName, String)], body: Bytes) -> Result<()> {
+    let limit = session.get_write_timeout().map_or(OWN_ANSWER_WRITE_TIMEOUT, |t| t.min(OWN_ANSWER_WRITE_TIMEOUT));
+    session.set_write_timeout(Some(limit));
     let mut resp = ResponseHeader::build(status, Some(headers.len() + 1))?;
     for (name, value) in headers {
         resp.append_header(name, value)?;
@@ -289,6 +297,43 @@ impl WafProxy {
         respond(session, 200, &headers, body.into()).await
     }
 
+    /// The script of a check, for the page that was given its link: to the
+    /// client it was given to, a few at a time.
+    async fn check_script(&self, session: &mut Session, ctx: &mut Ctx, sensor: &Sensor, view: ClientView) -> Result<()> {
+        ctx.action = Some("sensor");
+        let req = session.req_header();
+        let link = req.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("g="));
+        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        let checks = sensor.challenge();
+        let client = checks.client_key(client_ip, &view.ja4);
+        // the link works for the client it was made for, so it cannot be handed round
+        let Some((sid, gate)) = link.and_then(|link| checks.open_script_link(link)).filter(|(_, gate)| gate.client == client) else {
+            ctx.action = Some("challenge-refused");
+            count_refusal(session);
+            return respond(session, 403, &[], Bytes::new()).await;
+        };
+        if req.method != http::Method::GET {
+            return respond(session, 405, &[], Bytes::new()).await;
+        }
+        if !checks.may_fetch_script(client) {
+            ctx.action = Some("challenge-throttled");
+            count_refusal(session);
+            return respond(session, 429, &[(http::header::RETRY_AFTER, "10".to_string())], Bytes::new()).await;
+        }
+        let script = sensor.challenge_script(&sid, &view.as_view(), gate);
+        let mut headers = vec![
+            (http::header::CONTENT_TYPE, "text/javascript; charset=utf-8".to_string()),
+            (http::header::CACHE_CONTROL, "no-store".to_string()),
+        ];
+        let body = if accepts_gzip(session) {
+            headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
+            gzip(script.as_bytes())
+        } else {
+            script.into_bytes()
+        };
+        respond(session, 200, &headers, body.into()).await
+    }
+
     /// Answers a challenged request: with the check page if a browser is asking for
     /// a page, otherwise with a plain refusal, since nothing else could run it.
     async fn challenge(&self, session: &mut Session, ctx: &mut Ctx, mode: Mode, is_api: bool, score: u8) -> Result<()> {
@@ -296,6 +341,7 @@ impl WafProxy {
         let wants_page = is_page(req) && !is_api;
         let Some(sensor) = self.sensor.as_ref().filter(|_| wants_page) else {
             ctx.action = Some("challenge-refused");
+            count_refusal(session);
             let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
             return respond(session, 403, &headers, Bytes::from_static(b"Challenge required\n")).await;
         };
@@ -322,8 +368,8 @@ impl WafProxy {
                     sid
                 }
             };
-            let script = sensor.challenge_script(&sid, &view.as_view(), GateRequest { client, score, mode });
-            checks.page(&host, client_ip, Some(&script))
+            let link = format!("{}?g={}", inject::CHECK_PATH, checks.script_link(&sid, GateRequest { client, score, mode }));
+            checks.page(&host, client_ip, Some(&link))
         };
         ctx.challenge_id = Some(id);
         let body = if accepts_gzip(session) {
@@ -614,7 +660,7 @@ impl WafProxy {
         ctx.shield = (!decision.is_allow()).then(|| decision.reason().map_or("", |r| r.as_str()));
         // The challenge's own script and reports must get through what is aimed at
         // the flood as a whole, or nobody can pass it.
-        let own = path == inject::SCRIPT_PATH || path == inject::REPORT_PATH;
+        let own = path == inject::SCRIPT_PATH || path == inject::REPORT_PATH || path == inject::CHECK_PATH;
         let shared = |reason| matches!(reason, Reason::AttackPath | Reason::AttackJa4 | Reason::AttackUserAgent);
         match decision {
             ShieldDecision::Allow => Ok(false),
@@ -639,14 +685,16 @@ impl WafProxy {
             }
             ShieldDecision::Throttle { retry_after, .. } => {
                 ctx.action = Some("shield-throttled");
+                count_refusal(session);
                 let headers = [(http::header::RETRY_AFTER, retry_seconds(retry_after))];
                 respond(session, 429, &headers, Bytes::from_static(b"Too many requests\n")).await?;
                 Ok(true)
             }
             ShieldDecision::Drop { .. } => {
                 ctx.action = Some("shield-dropped");
-                // as little as possible, and the connection is not kept
-                session.set_keepalive(None);
+                // as little as possible, and the connection is not kept, nor on
+                // HTTP/2 any other request the client has open on it
+                close_connection(session);
                 respond(session, 403, &[(http::header::CONNECTION, "close".to_string())], Bytes::new()).await?;
                 Ok(true)
             }
@@ -828,7 +876,28 @@ fn ip_facts(ip: &IpInfo) -> IpFacts<'_> {
 }
 
 fn client_info(session: &Session) -> Option<&ClientInfo> {
+    connection(session).map(|c| &c.client)
+}
+
+fn connection(session: &Session) -> Option<&Connection> {
     session.digest()?.ssl_digest.as_ref()?.extension.get()
+}
+
+/// Ends the client's connection once this response is out, with every other
+/// request on it if it is HTTP/2.
+fn close_connection(session: &mut Session) {
+    session.set_keepalive(None);
+    if let Some(c) = connection(session) {
+        c.close();
+    }
+}
+
+/// Counts a refusal against the client's connection, and ends the connection
+/// once it has seen enough of them.
+fn count_refusal(session: &mut Session) {
+    if connection(session).is_some_and(Connection::refused) {
+        close_connection(session);
+    }
 }
 
 #[async_trait]
@@ -881,8 +950,13 @@ impl ProxyHttp for WafProxy {
                 .map(str::to_string);
             let site_name = site.as_ref().map(|s| s.name.as_str());
             let attack = self.shield.as_ref().is_some_and(|shield| shield.under_attack(site_name) || shield.under_attack(None));
+            // A page's own calls (fetch, XHR) cannot answer a challenge: during
+            // an attack they go through if they come from a browser the script
+            // ran in, such as a tab opened before it.
+            let page = is_page(req);
             ctx.verified = sensor.challenge().has_pass(&cookies, strip_port(request_host(req).unwrap_or("")), ja4, user_agent)
-                || (attack && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, ja4, user_agent)));
+                || (attack
+                    && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, ja4, user_agent) || (!page && sensor.runs_in(sid, ja4, user_agent))));
         }
 
         // 1. The shield: floods and abusive clients are turned away before
@@ -918,6 +992,11 @@ impl ProxyHttp for WafProxy {
 
             let path = req.uri.path();
             let is_report = path == inject::REPORT_PATH;
+            if path == inject::CHECK_PATH {
+                let view = ClientView::of(session, ctx.ip);
+                self.check_script(session, ctx, sensor, view).await?;
+                return Ok(true);
+            }
             if is_report || path == inject::SCRIPT_PATH {
                 let view = ClientView::of(session, ctx.ip);
                 self.sensor_endpoint(session, ctx, sensor, view, is_report).await?;

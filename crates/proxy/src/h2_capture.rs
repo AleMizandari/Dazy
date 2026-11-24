@@ -1,5 +1,7 @@
 //! The h2 library hides what the HTTP/2 fingerprint needs, so we watch the first
-//! decrypted bytes of the connection as they pass through to it.
+//! decrypted bytes of the connection as they pass through to it. Being in the
+//! way of every read, this is also where an HTTP/2 connection the proxy wants
+//! closed is ended: Pingora cannot close one from a request.
 
 use async_trait::async_trait;
 use pingora::apps::ServerApp;
@@ -17,26 +19,32 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use waf_security::h2_fingerprint::{fingerprint, MAX_CAPTURE, PREFACE};
-use waf_security::tls_fingerprint::ClientInfo;
+use crate::tls::Connection;
 
 /// Passes all I/O through untouched while copying the first bytes read from the client.
 struct H2Capture {
     inner: Stream,
-    /// TLS digest carrying the [`ClientInfo`] to fill; `None` once done.
-    target: Option<Arc<SslDigest>>,
+    /// TLS digest carrying the [`Connection`]: its fingerprint to fill, and
+    /// whether it is to be closed.
+    digest: Arc<SslDigest>,
+    /// Still taking the fingerprint.
+    capturing: bool,
     buf: Vec<u8>,
 }
 
 impl H2Capture {
+    fn connection(&self) -> Option<&Connection> {
+        self.digest.extension.get::<Connection>()
+    }
+
     fn observe(&mut self, data: &[u8]) {
-        let Some(digest) = &self.target else { return };
         let room = MAX_CAPTURE - self.buf.len();
         self.buf.extend_from_slice(&data[..data.len().min(room)]);
         let last = data.is_empty() || self.buf.len() >= MAX_CAPTURE;
         let done = match fingerprint(&self.buf, last) {
             Some(fp) => {
-                if let Some(info) = digest.extension.get::<ClientInfo>() {
-                    let _ = info.h2.set(fp);
+                if let Some(c) = self.connection() {
+                    let _ = c.client.h2.set(fp);
                 }
                 true
             }
@@ -44,7 +52,7 @@ impl H2Capture {
             None => last || !PREFACE.starts_with(&self.buf[..self.buf.len().min(PREFACE.len())]),
         };
         if done {
-            self.target = None;
+            self.capturing = false;
             self.buf = Vec::new();
         }
     }
@@ -56,9 +64,14 @@ impl AsyncRead for H2Capture {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // what the client sends next is not read: the end of the stream ends
+        // the connection, and every request still open on it
+        if self.connection().is_some_and(Connection::closing) {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if self.target.is_some() && matches!(res, Poll::Ready(Ok(()))) {
+        if self.capturing && matches!(res, Poll::Ready(Ok(()))) {
             let this = &mut *self;
             this.observe(&buf.filled()[before..]);
         }
@@ -188,7 +201,8 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
         let stream: Stream = match digest {
             Some(digest) => Box::new(H2Capture {
                 inner: stream,
-                target: Some(digest),
+                digest,
+                capturing: true,
                 buf: Vec::new(),
             }),
             None => stream,

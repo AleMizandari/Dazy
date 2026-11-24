@@ -335,11 +335,23 @@ impl Sensor {
     /// from the browser the script was served to (its TLS stack and User-Agent),
     /// so the cookie copied to another client does not carry it over.
     pub fn vouches_for(&self, sid: &str, ja4: &str, user_agent: &str) -> bool {
+        self.seen_running(sid, ja4, user_agent, true)
+    }
+
+    /// Whether the request comes from a browser the script ran in, with clean
+    /// reports, on a page it was served: what a page's own calls to the site
+    /// (fetch, XHR) carry. A person need not have been seen yet: the tab may
+    /// just have opened.
+    pub fn runs_in(&self, sid: &str, ja4: &str, user_agent: &str) -> bool {
+        self.seen_running(sid, ja4, user_agent, false)
+    }
+
+    fn seen_running(&self, sid: &str, ja4: &str, user_agent: &str, person: bool) -> bool {
         let Some(session) = self.sessions.get(sid) else {
             return false;
         };
         let s = session.lock().unwrap();
-        if s.reports == 0 || !s.human_input || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
+        if s.reports == 0 || (person && !s.human_input) || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
             return false;
         }
         let client = self.client(ja4, user_agent);
