@@ -859,20 +859,10 @@ impl ProxyHttp for WafProxy {
         }
         ctx.bot = Some(verdict);
 
-        // 3. The rules that do not need content inspection: rate limits,
-        //    bot and verification rules, blocks and allows.
-        let outcome = self.run_rules(session, ctx, Phase::Before);
-        if self.act_on(session, ctx, outcome).await? {
-            return Ok(true);
-        }
+        // Plain HTTP on a site that is HTTPS only goes there first, as Cloudflare's
+        // "Always Use HTTPS" does: the rules judge the request where it will be served.
         let req = session.req_header();
-
-        // 4. Cheap checks on the request itself.
-        let Some(site) = site else {
-            session.respond_error(421).await?;
-            return Ok(true);
-        };
-        if site.force_https && !is_tls(session) {
+        if site.as_ref().is_some_and(|s| s.force_https) && !is_tls(session) {
             // force_https sites are matched by name, so `host` is present unless this is the default site
             let Some(host) = host.as_deref() else {
                 session.respond_error(400).await?;
@@ -887,6 +877,20 @@ impl ProxyHttp for WafProxy {
             session.write_response_header(Box::new(resp), true).await?;
             return Ok(true);
         }
+
+        // 3. The rules that do not need content inspection: rate limits,
+        //    bot and verification rules, blocks and allows.
+        let outcome = self.run_rules(session, ctx, Phase::Before);
+        if self.act_on(session, ctx, outcome).await? {
+            return Ok(true);
+        }
+        let req = session.req_header();
+
+        // 4. Cheap checks on the request itself.
+        let Some(site) = site else {
+            session.respond_error(421).await?;
+            return Ok(true);
+        };
         if limits.max_request_body_bytes > 0 {
             let declared = req
                 .headers
