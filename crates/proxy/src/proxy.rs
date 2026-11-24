@@ -28,6 +28,7 @@ use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
 use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, Shield};
+use waf_stats::Stats;
 
 pub struct Site {
     /// Its first host name.
@@ -60,6 +61,7 @@ pub struct WafProxy {
     pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
+    pub stats: Option<Arc<Stats>>,
 }
 
 /// The response cache, as the proxy uses it.
@@ -134,6 +136,11 @@ pub struct Ctx {
     /// how much of the body it has been given.
     waf_spent: Duration,
     waf_bytes: usize,
+    /// When the request started, and when it went to the origin.
+    started: Option<Instant>,
+    origin_started: Option<Instant>,
+    /// Until the origin's response headers came.
+    origin_took: Option<Duration>,
 }
 
 /// What the server saw of the client, copied out of the request so it stays usable
@@ -331,6 +338,55 @@ impl WafProxy {
 }
 
 impl WafProxy {
+    /// Adds the request, as it ended, to the traffic counters.
+    fn count(&self, session: &Session, ctx: &Ctx, stats: &Stats) {
+        let req = session.req_header();
+        let host = request_host(req).unwrap_or("");
+        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let info = client_info(session);
+        let tls = is_tls(session);
+        let behaviour = ctx
+            .behaviour
+            .as_ref()
+            .filter(|o| !o.findings.is_empty())
+            .map(|o| o.findings.names().collect::<Vec<_>>().join("+"));
+        stats.record(&waf_stats::Request {
+            site: site.map_or("", |s| s.name.as_str()),
+            host: strip_port(host),
+            method: req.method.as_str(),
+            path: req.uri.path(),
+            status: session.response_written().map_or(0, |r| r.status.as_u16()),
+            protocol: match (tls, session.is_http2()) {
+                (true, true) => "https/2",
+                (true, false) => "https/1.1",
+                (false, true) => "http/2",
+                (false, false) => "http/1.1",
+            },
+            bytes: session.body_bytes_sent() as u64,
+            page: is_page(req),
+            ip: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()),
+            country: ctx.ip.as_ref().and_then(|i| i.country()).unwrap_or(""),
+            asn: ctx.ip.as_ref().map_or(0, |i| i.asn),
+            ja4: info.map_or("", |i| i.ja4.as_str()),
+            client: match info {
+                Some(i) => i.known.map_or("unknown", |k| &k.name),
+                None => "",
+            },
+            user_agent: req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            visitor: visitor(ctx),
+            bot: ctx.bot.map_or("", |b| b.class),
+            action: ctx.action.unwrap_or("passed"),
+            shield: ctx.shield.unwrap_or(""),
+            rules: &ctx.matched_rules,
+            attacks: ctx.waf.as_ref().map_or(&[][..], |w| &w.attack_types[..]),
+            behaviour: behaviour.as_deref().unwrap_or(""),
+            sensor: ctx.sensor.as_ref().map_or("", |a| a.outcome.name()),
+            cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
+            took: ctx.started.map(|at| at.elapsed()),
+            origin: ctx.origin_took,
+        });
+    }
+
     /// Acts on what was found in a piece of the request body: the rules get a
     /// second look, now that `waf.*` describes the body, and then the inspection
     /// itself decides.
@@ -685,6 +741,23 @@ fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
     }
 }
 
+/// Person or program, as far as the request showed: the sensor's word for a
+/// person at the keyboard, otherwise the bot score.
+fn visitor(ctx: &Ctx) -> &'static str {
+    use waf_security::sensor::Outcome;
+    if ctx.sensor.as_ref().is_some_and(|a| a.human_input && a.outcome == Outcome::Clean) {
+        return "human";
+    }
+    match ctx.bot {
+        Some(b) if b.class == bot::VERIFIED_BOT.class => "verified-bot",
+        Some(b) if b.score <= 1 => "automated",
+        Some(b) if b.score < 30 => "likely-automated",
+        Some(_) => "likely-human",
+        // turned away before it was looked at
+        None => "unscored",
+    }
+}
+
 /// A page someone navigates to, as opposed to what a page loads.
 fn is_page(req: &RequestHeader) -> bool {
     let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -763,7 +836,7 @@ impl ProxyHttp for WafProxy {
     type CTX = Ctx;
 
     fn new_ctx(&self) -> Ctx {
-        Ctx::default()
+        Ctx { started: Some(Instant::now()), ..Ctx::default() }
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
@@ -1080,6 +1153,7 @@ impl ProxyHttp for WafProxy {
 
     /// Compresses what the origin sent uncompressed, before it is cached.
     async fn upstream_response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        ctx.origin_took = ctx.origin_started.map(|at| at.elapsed());
         let Some(site) = &ctx.site else {
             return Ok(());
         };
@@ -1293,6 +1367,7 @@ impl ProxyHttp for WafProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        ctx.origin_started = Some(Instant::now());
         if ctx.may_inject {
             upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
         } else if session.cache.enabled() || ctx.site.as_ref().is_some_and(|site| site.compression.enabled) {
@@ -1356,6 +1431,9 @@ impl ProxyHttp for WafProxy {
                 (resp.status.as_u16(), behaviour::sets_cookie(set_cookies, tls))
             });
             behaviour.answered(observed, status, sets_cookie);
+        }
+        if let Some(stats) = &self.stats {
+            self.count(session, ctx, stats);
         }
         if !self.access_log {
             return;

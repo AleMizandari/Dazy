@@ -316,6 +316,17 @@ fn run(cli: Cli) -> Result<(), String> {
     if let Some(shield) = &shield {
         server.add_service(background_service("shield", services::ShieldTicker(shield.clone())));
     }
+    let stats = match &cfg.stats {
+        Some(sc) => {
+            sc.validate()?;
+            let stats = Arc::new(waf_stats::Stats::new(sc.clone()));
+            info!("stats: on{}", sc.file.as_ref().map(|f| format!(", written to {f}")).unwrap_or_default());
+            let sites = cfg.sites.iter().map(site_name).collect();
+            server.add_service(background_service("stats", services::StatsWriter { stats: stats.clone(), shield: shield.clone(), sites }));
+            Some(stats)
+        }
+        None => None,
+    };
     if let Some(waap) = waap.as_ref().filter(|w| w.learns()) {
         server.add_service(background_service("waap-learning", services::WaapLearning(waap)));
     }
@@ -354,6 +365,7 @@ fn run(cli: Cli) -> Result<(), String> {
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
+        stats: stats.clone(),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
@@ -373,7 +385,7 @@ fn run(cli: Cli) -> Result<(), String> {
     for addr in &cfg.listeners.http {
         service.add_tcp_with_settings(addr, sock_opt.clone());
     }
-    let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), sites: site_hosts(&cfg) });
+    let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), sites: site_hosts(&cfg), stats: stats.clone() });
     for addr in &cfg.listeners.https {
         let store = cert_store.clone().expect("validated: https requires a certificate");
         let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store)))
@@ -385,7 +397,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     if !cfg.blocked_ips.is_empty() || shield.is_some() {
         let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
-        service.set_connection_filter(Arc::new(filter::Admission { blocked, shield: shield.clone() }));
+        service.set_connection_filter(Arc::new(filter::Admission { blocked, shield: shield.clone(), stats: stats.clone() }));
     }
 
     info!(

@@ -1,0 +1,11 @@
+[package]
+name = "waf-stats"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ahash = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

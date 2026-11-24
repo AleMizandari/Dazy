@@ -211,6 +211,19 @@ cache:
 #   listen: "127.0.0.1:9900"          # keep it on a private address
 #   token_env: WAF_ADMIN_TOKEN        # at least 16 characters
 
+# Traffic counters per site: requests, bytes, unique addresses, response times,
+# and the largest values by host, path (ids as {id}), country, ASN, IP, JA4, TLS
+# client, user agent, person or program, bot class, what the WAF did and why
+# (shield, rules, attacks, behaviour, sensor), cache, status, and refused
+# connections and handshakes. Per second for the last two minutes, per minute
+# for `minutes`. Fixed memory: at most `top` values per breakdown and minute,
+# the rest counted as "(other)"; about 10 MB per busy site for an hour.
+# `file` gets what they hold every second, as JSON. Off unless set.
+# stats:
+#   file: /run/waf/stats.json
+#   minutes: 60
+#   top: 100
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with

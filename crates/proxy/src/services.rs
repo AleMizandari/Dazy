@@ -111,3 +111,79 @@ impl BackgroundService for IpIntelService {
         self.0.run(shutdown).await
     }
 }
+
+/// Closes each second of the traffic counters and, when a file is set, writes
+/// what they hold there with the shield's attack state: the live view.
+pub struct StatsWriter {
+    pub stats: Arc<waf_stats::Stats>,
+    pub shield: Option<Arc<waf_shield::Shield>>,
+    /// Site names, for the shield's state of each.
+    pub sites: Vec<String>,
+}
+
+/// Values per breakdown in the file.
+const STATS_LARGEST: usize = 25;
+
+fn shield_state(shield: &waf_shield::Shield, site: Option<&str>) -> Option<serde_json::Value> {
+    let status = shield.status(site)?;
+    let hitters = |list: Vec<waf_shield::HeavyHitter>| -> Vec<serde_json::Value> {
+        list.into_iter()
+            .map(|h| serde_json::json!({ "dimension": h.dimension.as_str(), "value": h.value, "rate": h.rate, "share": h.share, "throttled": h.throttled }))
+            .collect()
+    };
+    Some(serde_json::json!({
+        "under_attack": status.under_attack,
+        "attack_secs": status.attack_since.map(|at| at.elapsed().as_secs()),
+        "rate": status.rate,
+        "baseline": status.baseline,
+        "threshold": status.threshold,
+        "throttled": hitters(status.throttled),
+        "heavy_hitters": hitters(shield.heavy_hitters(site)),
+    }))
+}
+
+impl StatsWriter {
+    fn write(&self, path: &str) -> std::io::Result<()> {
+        let mut shield = serde_json::Map::new();
+        if let Some(s) = &self.shield {
+            if let Some(all) = shield_state(s, None) {
+                shield.insert("(all)".into(), all);
+            }
+            for site in &self.sites {
+                if let Some(state) = shield_state(s, Some(site)) {
+                    shield.insert(site.clone(), state);
+                }
+            }
+        }
+        let live = serde_json::json!({ "counters": self.stats.snapshot(STATS_LARGEST), "shield": shield });
+        // written aside and renamed, so a reader never sees half a file
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&live)?)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+#[async_trait]
+impl BackgroundService for StatsWriter {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => return,
+            }
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            self.stats.tick(now);
+            let Some(path) = &self.stats.config().file else { continue };
+            match self.write(path) {
+                // said once, not every second
+                Err(e) if !failing => {
+                    warn!("stats: {path} not written: {e}");
+                    failing = true;
+                }
+                Err(_) => {}
+                Ok(()) => failing = false,
+            }
+        }
+    }
+}

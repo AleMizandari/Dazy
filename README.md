@@ -14,6 +14,7 @@ crates/proxy/      the binary: Pingora glue, TLS, routing, config, rule actions
 crates/security/   who is the client: fingerprints, IP reputation, sensor report analysis, bot score
 crates/rules/      rule engine: Cloudflare-style expressions over request facts
 crates/ratelimit/  sliding-window rate limiter
+crates/stats/      traffic counters per site, fixed memory, read as a snapshot
 sensor/            browser script: raw client signals, sealed and reported to the proxy
 config/            waf.example.yaml, rules.example.yaml — copy and edit
 ```
@@ -133,6 +134,17 @@ The shield uses it at the ClientHello, before the key exchange that makes up mos
 of a new connection's cost: a stack known not to be a browser gets at most 1000
 handshakes a second from all addresses together, and during an attack a JA4 that
 carries the surge is cut off there, unless browsers use it.
+
+## Traffic counters
+
+`stats` in the config counts every request where it ends, plus connections and
+handshakes refused before any request: per site, per second and per minute,
+broken down by host, path, country, ASN, IP, JA4, client, person or program, and
+what the WAF did and why. Each worker thread counts into its own shard, merged
+once a second, so counting costs no lock contention; each breakdown keeps its
+largest values and counts the rest as "(other)", so memory stays fixed under any
+flood. `stats.file` gets a JSON snapshot every second, with the shield's attack
+state. The snapshot is the interface an API will be built on.
 
 ## IP reputation
 

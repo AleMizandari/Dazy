@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cache", "crates/proxy", "crates/ratelimit", "crates/rules", "crates/security", "crates/shield", "crates/waap"]
+members = ["crates/cache", "crates/proxy", "crates/ratelimit", "crates/rules", "crates/security", "crates/shield", "crates/stats", "crates/waap"]
 
 [workspace.package]
 version = "0.1.0"

@@ -2984,6 +2984,7 @@ dependencies = [
  "waf-rules",
  "waf-security",
  "waf-shield",
+ "waf-stats",
  "waf-waap",
 ]
 
@@ -3030,6 +3031,15 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "quick_cache",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "waf-stats"
+version = "0.1.0"
+dependencies = [
+ "ahash",
  "serde",
  "serde_json",
 ]

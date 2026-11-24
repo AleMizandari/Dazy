@@ -52,6 +52,10 @@ pub struct Config {
     /// A listener for operating the proxy (purging the cache). Off unless set.
     #[serde(default)]
     pub admin: Option<AdminConfig>,
+    /// Traffic counters per site: requests, visitors, what the WAF did, by
+    /// country, path, client and more. Off unless set.
+    #[serde(default)]
+    pub stats: Option<waf_stats::StatsConfig>,
     pub sites: Vec<SiteConfig>,
 }
 

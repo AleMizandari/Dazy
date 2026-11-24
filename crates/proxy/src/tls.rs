@@ -15,6 +15,7 @@ use std::time::Instant;
 use waf_security::ja4db::{self, Kind};
 use waf_security::tls_fingerprint::ClientInfo;
 use waf_shield::{Decision, Handshake, Shield};
+use waf_stats::Stats;
 
 type InfoIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
 
@@ -28,6 +29,7 @@ pub struct HandshakeGuard {
     pub shield: Option<Arc<Shield>>,
     /// Site name by host, for the SNI.
     pub sites: HostMap<String>,
+    pub stats: Option<Arc<Stats>>,
 }
 
 impl HandshakeGuard {
@@ -37,17 +39,24 @@ impl HandshakeGuard {
         };
         let sni = hello.servername(NameType::HOST_NAME);
         debug!("client hello: ja4={} ja3={} sni={}", info.ja4, info.ja3, sni.unwrap_or("-"));
+        let site = sni.and_then(|name| self.sites.get(name)).map(String::as_str);
         if let Some(shield) = &self.shield {
             let handshake = Handshake {
-                site: sni.and_then(|name| self.sites.get(name)).map(String::as_str),
+                site,
                 ja4: &info.ja4,
                 browser: ja4db::db().browser_like(&info.ja4),
                 tool: info.known.is_some_and(|known| known.kind != Kind::Browser),
             };
             if let Decision::Drop { reason } = shield.check_handshake(&handshake, Instant::now()) {
                 debug!("handshake refused ({}): ja4={} sni={}", reason.as_str(), info.ja4, sni.unwrap_or("-"));
+                if let Some(stats) = &self.stats {
+                    stats.handshake(site.unwrap_or(""), Some(reason.as_str()));
+                }
                 return Err(SelectCertError::ERROR);
             }
+        }
+        if let Some(stats) = &self.stats {
+            stats.handshake(site.unwrap_or(""), None);
         }
         hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(info));
         Ok(())
