@@ -2946,7 +2946,9 @@ name = "waf-cache"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "brotli",
  "bytes",
+ "flate2",
  "http",
  "log",
  "pingora-cache",

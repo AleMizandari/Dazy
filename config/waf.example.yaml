@@ -175,12 +175,25 @@ cache:
   lock_timeout_secs: 10               # one request fetches a missing object; others
                                       # wait this long for it
 
-# Operating the proxy from outside: purging the cache. Every request needs
-# `Authorization: Bearer <token>`, the token taken from the environment.
+# Operating the proxy from outside: purging the cache, development mode. Every
+# request needs `Authorization: Bearer <token>`, the token taken from the
+# environment.
 #   curl -H "Authorization: Bearer $WAF_ADMIN_TOKEN" http://127.0.0.1:9900/cache
 #   curl -H "Authorization: Bearer $WAF_ADMIN_TOKEN" -X POST \
 #        --data '{"url": "example.com/assets/site.css"}' http://127.0.0.1:9900/cache/purge
-#   (or {"prefix": "https://example.com/assets/"}, or {"everything": true})
+#   purge bodies, one kind per request:
+#     {"url": "https://example.com/a.css"}     every version of one address
+#     {"prefix": "https://example.com/assets/"}
+#     {"hosts": ["example.com"]}               everything of these hosts
+#     {"tags": ["product-42"]}                 what the origin sent with
+#                                              `Cache-Tag: product-42, ...`
+#     {"tags": ["product-42"], "hosts": ["example.com"]}
+#     {"everything": true}
+#   development mode (the site's requests skip the cache, ends by itself):
+#     POST /cache/development {"host": "example.com"}                three hours
+#     POST /cache/development {"host": "example.com", "minutes": 30} at most 1440
+#     POST /cache/development {"host": "example.com", "minutes": 0}  off
+#     GET  /cache/development                                         what is on
 # admin:
 #   listen: "127.0.0.1:9900"          # keep it on a private address
 #   token_env: WAF_ADMIN_TOKEN        # at least 16 characters
@@ -220,6 +233,14 @@ sites:
       query: full                  # full, sorted (order ignored), ignore
       stale_while_revalidate_secs: 60    # served while refreshed in the background
       stale_if_error_secs: 86400         # served when the origin is down
+    compression:                   # all optional; these are the defaults. Text
+      enabled: true                # (html, css, js, json, svg, xml, fonts) the
+                                   # origin sends plain is compressed for visitors
+                                   # that accept brotli or gzip; cached compressed
+      min_bytes: 256
+      gzip_level: 6
+      brotli_level: 4              # compressed on the way through
+      brotli_level_cached: 8       # compressed once, then served from the cache
     tls:
       cert: /etc/waf/certs/example.com/fullchain.pem
       key: /etc/waf/certs/example.com/privkey.pem

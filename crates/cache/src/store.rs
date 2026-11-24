@@ -16,6 +16,9 @@
 //! head) and `<key>.body`. Both are written under another name first and then
 //! renamed, so a crash never leaves half an object behind. What is on disk is
 //! found again at start.
+//!
+//! Every object knows its address and the tags its origin gave it
+//! (`Cache-Tag`), so it can be purged by address, prefix, host or tag.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -58,6 +61,72 @@ type Hash = HashBinary;
 /// A response head as Pingora serializes it: its own part, and the HTTP head.
 type Meta = (Vec<u8>, Vec<u8>);
 
+/// What an object is kept for: what purging goes by.
+struct Kept {
+    /// The key's primary part: the address without its variance.
+    primary: Hash,
+    url: Box<str>,
+    /// Lowercase.
+    tags: Box<[Box<str>]>,
+}
+
+impl Kept {
+    fn new(primary: Hash, url: &str, meta: &CacheMeta) -> Self {
+        Self { primary, url: url.into(), tags: crate::policy::cache_tags(meta.headers()).into() }
+    }
+
+    /// As `new`, from a head as stored; no tags if it does not read.
+    fn of_stored(primary: Hash, url: &str, meta: &Meta) -> Self {
+        match CacheMeta::deserialize(&meta.0, &meta.1) {
+            Ok(meta) => Self::new(primary, url, &meta),
+            Err(_) => Self { primary, url: url.into(), tags: Box::default() },
+        }
+    }
+
+    /// The same object under a new head (after revalidation): its tags may
+    /// have changed.
+    fn with_meta(&self, meta: &Meta) -> Self {
+        Self::of_stored(self.primary, &self.url, meta)
+    }
+
+    fn weight(&self) -> usize {
+        self.url.len() + self.tags.iter().map(|t| t.len() + 16).sum::<usize>()
+    }
+}
+
+/// Which objects a purge takes.
+pub enum Purge<'a> {
+    /// Every variant kept under a key's primary part.
+    Url(&'a str),
+    Prefix(&'a str),
+    /// Hosts, lowercase.
+    Hosts(&'a [String]),
+    /// Tags, lowercase; within the hosts given, when some are.
+    Tags { tags: &'a [String], hosts: &'a [String] },
+    Everything,
+}
+
+impl Purge<'_> {
+    fn matcher(&self) -> impl Fn(&Kept) -> bool + '_ {
+        let primary = match self {
+            Purge::Url(url) => Some(CacheKey::new(*url, "").primary_bin()),
+            _ => None,
+        };
+        move |kept: &Kept| match self {
+            Purge::Url(_) => Some(kept.primary) == primary,
+            Purge::Prefix(prefix) => kept.url.starts_with(prefix),
+            Purge::Hosts(hosts) => in_hosts(hosts, &kept.url),
+            Purge::Tags { tags, hosts } => (hosts.is_empty() || in_hosts(hosts, &kept.url)) && kept.tags.iter().any(|t| tags.iter().any(|w| **t == **w)),
+            Purge::Everything => true,
+        }
+    }
+}
+
+fn in_hosts(hosts: &[String], url: &str) -> bool {
+    let host = crate::policy::key_host(url);
+    hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
 /// Pieces a body is read from disk in.
 const READ_PIECE: usize = 64 * 1024;
 /// What an object costs besides its body and head: the entry, its address.
@@ -91,24 +160,10 @@ impl Store {
         ((self.memory.count(), self.memory.size.load(Ordering::Relaxed)), disk)
     }
 
-    /// Removes every variant kept under `url` (the key's primary part, as
-    /// `policy::key_url` gives it). Returns how many objects went.
-    pub async fn purge_url(&self, url: &str, user_tag: &str) -> usize {
-        let primary = CacheKey::new(url, user_tag).primary_bin();
-        self.purge_where(|_, entry_primary, _| entry_primary == &primary).await
-    }
-
-    /// Removes everything kept under addresses that start with `prefix`.
-    pub async fn purge_prefix(&self, prefix: &str) -> usize {
-        self.purge_where(|_, _, url| url.starts_with(prefix)).await
-    }
-
-    /// Removes everything.
-    pub async fn purge_all(&self) -> usize {
-        self.purge_where(|_, _, _| true).await
-    }
-
-    async fn purge_where(&self, matches: impl Fn(&Hash, &Hash, &str) -> bool) -> usize {
+    /// Removes what `purge` names (an address as `policy::key_url` gives
+    /// it). Returns how many objects went.
+    pub async fn purge_by(&self, purge: &Purge<'_>) -> usize {
+        let matches = purge.matcher();
         let mut purged = self.memory.remove_where(&matches);
         if let Some(disk) = &self.disk {
             purged += disk.remove_where(&matches).await;
@@ -145,8 +200,7 @@ impl Storage for Store {
         Ok(Box::new(Miss {
             store: self,
             hash: key.combined_bin(),
-            primary: key.primary_bin(),
-            url: Arc::from(String::from_utf8_lossy(key.primary_key()).as_ref()),
+            kept: Arc::new(Kept::new(key.primary_bin(), &String::from_utf8_lossy(key.primary_key()), meta)),
             meta: meta.serialize()?,
             buffer: self.disk.is_none().then(Vec::new),
             temp,
@@ -188,8 +242,7 @@ struct MemObject {
     id: u64,
     meta: Meta,
     body: Bytes,
-    primary: Hash,
-    url: Arc<str>,
+    kept: Arc<Kept>,
     weight: usize,
     /// Asked for since the clock hand last passed.
     used: AtomicBool,
@@ -238,13 +291,13 @@ impl Memory {
         Some(object)
     }
 
-    fn insert(&self, hash: Hash, primary: Hash, url: Arc<str>, meta: Meta, body: Bytes) {
-        let weight = body.len() + meta.0.len() + meta.1.len() + url.len() + OVERHEAD;
+    fn insert(&self, hash: Hash, kept: Arc<Kept>, meta: Meta, body: Bytes) {
+        let weight = body.len() + meta.0.len() + meta.1.len() + kept.weight() + OVERHEAD;
         if weight > self.max_object {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let object = Arc::new(MemObject { id, meta, body, primary, url, weight, used: AtomicBool::new(false) });
+        let object = Arc::new(MemObject { id, meta, body, kept, weight, used: AtomicBool::new(false) });
         {
             let mut shard = self.shard(&hash);
             if let Some(old) = shard.objects.insert(hash, object) {
@@ -291,12 +344,12 @@ impl Memory {
         removed.map(|object| self.size.fetch_sub(object.weight, Ordering::Relaxed)).is_some()
     }
 
-    fn remove_where(&self, matches: &impl Fn(&Hash, &Hash, &str) -> bool) -> usize {
+    fn remove_where(&self, matches: &impl Fn(&Kept) -> bool) -> usize {
         let mut removed = 0;
         for shard in &self.shards {
             let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            shard.objects.retain(|hash, object| {
-                let keep = !matches(hash, &object.primary, &object.url);
+            shard.objects.retain(|_, object| {
+                let keep = !matches(&object.kept);
                 if !keep {
                     removed += 1;
                     self.size.fetch_sub(object.weight, Ordering::Relaxed);
@@ -310,13 +363,13 @@ impl Memory {
     fn replace_meta(&self, hash: &Hash, meta: &Meta) -> bool {
         let mut shard = self.shard(hash);
         let Some(old) = shard.objects.get(hash).cloned() else { return false };
-        let weight = old.weight - old.meta.0.len() - old.meta.1.len() + meta.0.len() + meta.1.len();
+        let kept = Arc::new(old.kept.with_meta(meta));
+        let weight = old.weight - old.meta.0.len() - old.meta.1.len() - old.kept.weight() + meta.0.len() + meta.1.len() + kept.weight();
         let object = MemObject {
             id: old.id,
             meta: meta.clone(),
             body: old.body.clone(),
-            primary: old.primary,
-            url: old.url.clone(),
+            kept,
             weight,
             used: AtomicBool::new(true),
         };
@@ -382,8 +435,7 @@ struct DiskEntry {
     id: u64,
     /// Body and head, bytes.
     size: u64,
-    primary: Hash,
-    url: Arc<str>,
+    kept: Arc<Kept>,
 }
 
 #[derive(Default)]
@@ -424,16 +476,16 @@ impl Disk {
                 if path.extension().is_none_or(|e| e != "meta") {
                     continue;
                 }
-                let parsed = std::fs::read(&path).ok().and_then(|bytes| parse_meta_file(&bytes).map(|(primary, url, meta)| (primary, url, meta.0.len() + meta.1.len())));
+                let parsed = std::fs::read(&path).ok().and_then(|bytes| parse_meta_file(&bytes).map(|(primary, url, meta)| (Kept::of_stored(primary, &url, &meta), meta.0.len() + meta.1.len())));
                 let body = path.with_extension("body");
-                let (Some((primary, url, meta_len)), Ok(body_meta)) = (parsed, std::fs::metadata(&body)) else {
+                let (Some((kept, meta_len)), Ok(body_meta)) = (parsed, std::fs::metadata(&body)) else {
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_file(&body);
                     continue;
                 };
                 let Some(hash) = path.file_stem().and_then(|s| s.to_str()).and_then(from_hex) else { continue };
                 let modified = file.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-                found.push((modified, hash, DiskEntry { id: 0, size: body_meta.len() + meta_len as u64, primary, url: Arc::from(url) }));
+                found.push((modified, hash, DiskEntry { id: 0, size: body_meta.len() + meta_len as u64, kept: Arc::new(kept) }));
             }
         }
         found.sort_by_key(|(modified, ..)| *modified);
@@ -504,7 +556,7 @@ impl Disk {
             tokio::fs::create_dir_all(folder).await.or_err(ErrorType::InternalError, "creating a cache folder")?;
         }
         let meta_temp = body_temp.with_extension("meta");
-        tokio::fs::write(&meta_temp, meta_file(&entry.primary, &entry.url, meta)).await.or_err(ErrorType::InternalError, "writing a cache file")?;
+        tokio::fs::write(&meta_temp, meta_file(&entry.kept.primary, &entry.kept.url, meta)).await.or_err(ErrorType::InternalError, "writing a cache file")?;
         tokio::fs::rename(body_temp, &body_path).await.or_err(ErrorType::InternalError, "placing a cache file")?;
         tokio::fs::rename(&meta_temp, &meta_path).await.or_err(ErrorType::InternalError, "placing a cache file")?;
         let victims = {
@@ -562,10 +614,10 @@ impl Disk {
         removed
     }
 
-    async fn remove_where(&self, matches: &impl Fn(&Hash, &Hash, &str) -> bool) -> usize {
+    async fn remove_where(&self, matches: &impl Fn(&Kept) -> bool) -> usize {
         let victims: Vec<Hash> = {
             let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            let victims: Vec<Hash> = index.entries.iter().filter(|(hash, (entry, _))| matches(hash, &entry.primary, &entry.url)).map(|(hash, _)| *hash).collect();
+            let victims: Vec<Hash> = index.entries.iter().filter(|(_, (entry, _))| matches(&entry.kept)).map(|(hash, _)| *hash).collect();
             for hash in &victims {
                 if let Some((entry, _)) = index.entries.remove(hash) {
                     index.size -= entry.size;
@@ -589,8 +641,14 @@ impl Disk {
         };
         let (meta_path, _) = self.paths(hash);
         let temp = self.root.join("tmp").join(format!("{}-{}.meta", std::process::id(), self.next_id.fetch_add(1, Ordering::Relaxed)));
-        tokio::fs::write(&temp, meta_file(&entry.primary, &entry.url, meta)).await.or_err(ErrorType::InternalError, "writing a cache file")?;
+        tokio::fs::write(&temp, meta_file(&entry.kept.primary, &entry.kept.url, meta)).await.or_err(ErrorType::InternalError, "writing a cache file")?;
         tokio::fs::rename(&temp, &meta_path).await.or_err(ErrorType::InternalError, "placing a cache file")?;
+        // its tags may have changed with its head
+        let kept = Arc::new(entry.kept.with_meta(meta));
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((current, _)) = index.entries.get_mut(hash).filter(|(current, _)| current.id == entry.id) {
+            current.kept = kept;
+        }
         Ok(true)
     }
 }
@@ -669,8 +727,7 @@ impl HandleHit for DiskHit {
             // unless a newer version was written while this one was read
             let current = self.store.disk.as_ref().is_some_and(|disk| disk.current(&self.hash, self.entry.id));
             if let Some(body) = self.promote.take().filter(|_| current) {
-                let url = self.entry.url.clone();
-                self.store.memory.insert(self.hash, self.entry.primary, url, std::mem::take(&mut self.meta), Bytes::from(body));
+                self.store.memory.insert(self.hash, self.entry.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body));
             }
             return Ok(None);
         }
@@ -710,8 +767,7 @@ impl HandleHit for DiskHit {
 struct Miss {
     store: &'static Store,
     hash: Hash,
-    primary: Hash,
-    url: Arc<str>,
+    kept: Arc<Kept>,
     meta: Meta,
     /// The body, when it goes to memory (no disk tier).
     buffer: Option<Vec<u8>>,
@@ -746,7 +802,7 @@ impl HandleMiss for Miss {
             file.flush().await.or_err(ErrorType::InternalError, "writing a cache file")?;
             drop(file);
             let disk = self.store.disk.as_ref().expect("a temporary file means a disk tier");
-            let entry = DiskEntry { id: 0, size: self.written + (self.meta.0.len() + self.meta.1.len()) as u64, primary: self.primary, url: self.url.clone() };
+            let entry = DiskEntry { id: 0, size: self.written + (self.meta.0.len() + self.meta.1.len()) as u64, kept: self.kept.clone() };
             let placed = disk.insert(self.hash, entry, &self.meta, &path).await;
             if placed.is_err() {
                 let _ = tokio::fs::remove_file(&path).await;
@@ -756,7 +812,7 @@ impl HandleMiss for Miss {
             self.store.memory.remove(&self.hash);
         }
         if let Some(body) = self.buffer.take() {
-            self.store.memory.insert(self.hash, self.primary, self.url.clone(), std::mem::take(&mut self.meta), Bytes::from(body));
+            self.store.memory.insert(self.hash, self.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body));
         }
         Ok(MissFinishType::Created(size))
     }
@@ -853,10 +909,10 @@ mod tests {
         // purging by address, by prefix and everything
         put(again, "https://a/y.css", b"y").await;
         put(again, "https://b/z.css", b"z").await;
-        assert_eq!(again.purge_url("https://a/x.css", "").await, 2);
-        assert_eq!(again.purge_prefix("https://a/").await, 1);
+        assert_eq!(again.purge_by(&Purge::Url("https://a/x.css")).await, 2);
+        assert_eq!(again.purge_by(&Purge::Prefix("https://a/")).await, 1);
         assert_eq!(get(again, "https://b/z.css").await.as_deref(), Some(&b"z"[..]));
-        again.purge_all().await;
+        again.purge_by(&Purge::Everything).await;
         assert_eq!(get(again, "https://b/z.css").await, None);
         assert_eq!(again.usage().1, (0, 0));
         let _ = std::fs::remove_dir_all(root);
@@ -882,6 +938,55 @@ mod tests {
             body.extend_from_slice(&piece);
         }
         assert_eq!(body, vec![19u8; 10]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn tagged(tags: &str) -> CacheMeta {
+        let now = SystemTime::now();
+        let mut head = ResponseHeader::build(200, None).unwrap();
+        head.insert_header("Cache-Tag", tags).unwrap();
+        CacheMeta::new(now + Duration::from_secs(60), now, 0, 0, head)
+    }
+
+    async fn put_tagged(store: &'static Store, url: &str, tags: &str) {
+        let key = CacheKey::new(url, "");
+        let mut miss = store.get_miss_handler(&key, &tagged(tags), &span()).await.unwrap();
+        miss.write_body(Bytes::from_static(b"x"), true).await.unwrap();
+        miss.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purged_by_host_and_by_tag_in_both_tiers() {
+        let root = folder("tags");
+        let config = StoreConfig { memory_bytes: 1 << 20, max_memory_object: 1 << 16, disk: Some(root.clone()), disk_bytes: 1 << 20, max_disk_object: 1 << 19 };
+        let store = leak(config.clone());
+        put_tagged(store, "https://shop.example/p/42", "Product-42, catalog").await;
+        put_tagged(store, "https://shop.example/p/43", "product-43, catalog").await;
+        put_tagged(store, "https://blog.example/post", "catalog").await;
+        put_tagged(store, "http://shop.example/a.css", "").await;
+        // one copy in memory as well
+        get(store, "https://shop.example/p/42").await;
+        assert_eq!(store.usage().0 .0, 1);
+
+        // tags come back with what is on disk
+        let store = leak(config.clone());
+        get(store, "https://shop.example/p/42").await;
+        let tag = |t: &str| vec![t.to_string()];
+        assert_eq!(store.purge_by(&Purge::Tags { tags: &tag("product-42"), hosts: &[] }).await, 2, "memory and disk");
+        assert!(get(store, "https://shop.example/p/42").await.is_none());
+        // within a host
+        assert_eq!(store.purge_by(&Purge::Tags { tags: &tag("catalog"), hosts: &tag("blog.example") }).await, 1);
+        assert!(get(store, "https://shop.example/p/43").await.is_some());
+        // a host, both schemes
+        assert_eq!(store.purge_by(&Purge::Hosts(&tag("SHOP.example"))).await, 3);
+        assert_eq!(store.usage().1 .0, 0);
+
+        // a revalidated head brings its tags
+        put_tagged(store, "https://shop.example/p/44", "old").await;
+        let key = CacheKey::new("https://shop.example/p/44", "");
+        store.update_meta(&key, &tagged("new"), &span()).await.unwrap();
+        assert_eq!(store.purge_by(&Purge::Tags { tags: &tag("old"), hosts: &[] }).await, 0);
+        assert_eq!(store.purge_by(&Purge::Tags { tags: &tag("new"), hosts: &[] }).await, 1);
         let _ = std::fs::remove_dir_all(root);
     }
 

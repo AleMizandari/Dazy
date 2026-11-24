@@ -39,6 +39,7 @@ pub struct Site {
     /// Content inspection mode for this site, if it differs from the global one.
     pub waap: Option<WaapMode>,
     pub cache: waf_cache::SiteCache,
+    pub compression: waf_cache::Compression,
 }
 
 pub struct WafProxy {
@@ -65,6 +66,8 @@ pub struct Cache {
     pub lock: &'static CacheKeyLockImpl,
     /// Larger responses are not kept.
     pub max_object: usize,
+    /// Sites whose requests go past the cache for now.
+    pub development: &'static waf_cache::DevelopmentMode,
 }
 
 #[derive(Default)]
@@ -97,6 +100,10 @@ pub struct Ctx {
     /// The response may turn out to be an HTML page that should carry the sensor.
     may_inject: bool,
     injector: Option<Injector>,
+    /// Compresses the response from the origin, before it is cached.
+    encoder: Option<waf_cache::compress::Encoder>,
+    /// Compresses a page the sensor goes into, after the script is in.
+    page_encoder: Option<waf_cache::compress::Encoder>,
     /// The worst thing content inspection found in this request.
     waf: Option<WaapVerdict>,
     /// Refuse the request if its body turns out to be an attack.
@@ -573,6 +580,35 @@ impl WafProxy {
             }
         }
     }
+
+    /// Puts the sensor's script into a page, when the page lets it run.
+    fn inject(&self, session: &Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        let content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let is_html = content_type.trim_start().to_ascii_lowercase().starts_with("text/html");
+        if resp.status != 200 || !is_html || resp.headers.contains_key(http::header::CONTENT_ENCODING) {
+            return Ok(());
+        }
+        // Every policy on the page has to let the script run
+        let mut nonce = None;
+        for policy in resp.headers.get_all(http::header::CONTENT_SECURITY_POLICY) {
+            match inject::csp(policy.to_str().unwrap_or("")) {
+                Csp::Blocked => return Ok(()),
+                Csp::Nonce(n) => nonce = Some(n),
+                Csp::Allowed => {}
+            }
+        }
+        ctx.injector = Some(Injector::new(inject::script_tag(nonce.as_deref())));
+        // The page grows, so its length is no longer what the backend said
+        resp.remove_header(&http::header::CONTENT_LENGTH);
+        // HTTP/1.0 has no chunking; there the body simply ends when the connection does
+        if resp.version != http::Version::HTTP_10 {
+            resp.insert_header(http::header::TRANSFER_ENCODING, "chunked")?;
+        }
+        if let Some(cookie) = ctx.new_cookie.take() {
+            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
+        }
+        Ok(())
+    }
 }
 
 /// Whole seconds, rounded up so the client does not retry a moment too early.
@@ -879,14 +915,14 @@ impl ProxyHttp for WafProxy {
                 ctx.may_inject = true;
             }
         }
-        if ctx.may_inject {
-            // We ask the backend for an uncompressed page so the tag can be inserted,
-            // and compress it ourselves on the way out.
-            let Session { downstream_session, downstream_modules_ctx, .. } = session;
-            if let Some(compression) = downstream_modules_ctx.get_mut::<ResponseCompression>() {
-                compression.adjust_level(3);
-                compression.request_filter(downstream_session.req_header());
-            }
+        // A copy kept in an encoding this visitor does not take (an origin
+        // that ignored what it was asked for) is unpacked on the way out.
+        // Pages the sensor goes into are asked for uncompressed and
+        // compressed here after the script is in (`page_encoder`).
+        let Session { downstream_session, downstream_modules_ctx, .. } = session;
+        if let Some(compression) = downstream_modules_ctx.get_mut::<ResponseCompression>() {
+            compression.adjust_decompression(true);
+            compression.request_filter(downstream_session.req_header());
         }
 
         ctx.site = Some(site);
@@ -900,6 +936,10 @@ impl ProxyHttp for WafProxy {
         let settings = waf_cache::CacheSettings { site: &site.cache, rule: cache_rule(ctx) };
         if let Some(reason) = waf_cache::policy::request_bypass(session.req_header(), &settings) {
             ctx.cache_bypass = Some(reason);
+            return Ok(());
+        }
+        if cache.development.active(&site.name, Instant::now()) {
+            ctx.cache_bypass = Some("development");
             return Ok(());
         }
         session.cache.enable(cache.store, None, None, Some(cache.lock), None);
@@ -968,7 +1008,38 @@ impl ProxyHttp for WafProxy {
         waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""), &cache_rule(ctx).key)
     }
 
+    /// Compresses what the origin sent uncompressed, before it is cached.
+    async fn upstream_response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        let Some(site) = &ctx.site else {
+            return Ok(());
+        };
+        // pages the sensor may go into are compressed after it is in
+        if ctx.may_inject || !waf_cache::compress::compressible(resp, &site.compression) {
+            return Ok(());
+        }
+        // the copy for one encoding is not the copy for another
+        waf_cache::compress::vary_on_encoding(resp)?;
+        let req = session.req_header();
+        if req.method == http::Method::HEAD {
+            return Ok(());
+        }
+        // what will be kept is compressed harder: once for many visitors
+        let settings = waf_cache::CacheSettings { site: &site.cache, rule: cache_rule(ctx) };
+        let cached = session.cache.enabled() && matches!(waf_cache::policy::response_cacheable(resp, req.uri.path(), false, &settings), RespCacheable::Cacheable(_));
+        ctx.encoder = waf_cache::compress::Encoder::start(resp, waf_cache::policy::encoding(req), &site.compression, cached)?;
+        Ok(())
+    }
+
+    fn upstream_response_body_filter(&self, _session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<Option<Duration>> {
+        if let Some(encoder) = &mut ctx.encoder {
+            encoder.feed(body, end_of_stream)?;
+        }
+        Ok(None)
+    }
+
     async fn response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+        // for the cache to purge by, not for visitors
+        resp.remove_header("cache-tag");
         if self.cache.is_some() {
             resp.insert_header("X-Cache-Status", cache_status(session, ctx))?;
             // never for a request kept out of the cache (signed in, credentials):
@@ -981,29 +1052,13 @@ impl ProxyHttp for WafProxy {
         if !ctx.may_inject {
             return Ok(());
         }
-        let content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let is_html = content_type.trim_start().to_ascii_lowercase().starts_with("text/html");
-        if resp.status != 200 || !is_html || resp.headers.contains_key(http::header::CONTENT_ENCODING) {
-            return Ok(());
+        let compress = ctx.site.as_ref().filter(|site| waf_cache::compress::compressible(resp, &site.compression)).map(|site| site.compression.clone());
+        if compress.is_some() {
+            waf_cache::compress::vary_on_encoding(resp)?;
         }
-        // Every policy on the page has to let the script run
-        let mut nonce = None;
-        for policy in resp.headers.get_all(http::header::CONTENT_SECURITY_POLICY) {
-            match inject::csp(policy.to_str().unwrap_or("")) {
-                Csp::Blocked => return Ok(()),
-                Csp::Nonce(n) => nonce = Some(n),
-                Csp::Allowed => {}
-            }
-        }
-        ctx.injector = Some(Injector::new(inject::script_tag(nonce.as_deref())));
-        // The page grows, so its length is no longer what the backend said
-        resp.remove_header(&http::header::CONTENT_LENGTH);
-        // HTTP/1.0 has no chunking; there the body simply ends when the connection does
-        if resp.version != http::Version::HTTP_10 {
-            resp.insert_header(http::header::TRANSFER_ENCODING, "chunked")?;
-        }
-        if let Some(cookie) = ctx.new_cookie.take() {
-            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
+        self.inject(session, resp, ctx)?;
+        if let Some(settings) = compress.filter(|_| session.req_header().method != http::Method::HEAD) {
+            ctx.page_encoder = waf_cache::compress::Encoder::start(resp, waf_cache::policy::encoding(session.req_header()), &settings, false)?;
         }
         Ok(())
     }
@@ -1023,6 +1078,9 @@ impl ProxyHttp for WafProxy {
                     sensor.page_tagged(sid);
                 }
             }
+        }
+        if let Some(encoder) = &mut ctx.page_encoder {
+            encoder.feed(body, end_of_stream)?;
         }
         Ok(None)
     }
@@ -1167,6 +1225,11 @@ impl ProxyHttp for WafProxy {
     ) -> Result<()> {
         if ctx.may_inject {
             upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
+        } else if session.cache.enabled() || ctx.site.as_ref().is_some_and(|site| site.compression.enabled) {
+            // the one encoding this visitor gets, or plain: what comes back is
+            // what is cached for that encoding, or what is compressed into it
+            let encoding = waf_cache::compress::upstream_encoding(waf_cache::policy::encoding(session.req_header()));
+            upstream_request.insert_header(http::header::ACCEPT_ENCODING, encoding)?;
         }
         // what would change the answer without being part of its key
         if session.cache.enabled() {

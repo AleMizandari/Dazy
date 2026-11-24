@@ -280,6 +280,9 @@ pub struct SiteConfig {
     /// How this site's responses are cached (when the `cache` section is on).
     #[serde(default)]
     pub cache: waf_cache::SiteCache,
+    /// How this site's responses are compressed for visitors.
+    #[serde(default)]
+    pub compression: waf_cache::Compression,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 }
@@ -387,6 +390,7 @@ impl Config {
             if site.upstreams.is_empty() {
                 return Err(format!("sites[{i}]: no upstreams"));
             }
+            site.compression.validate().map_err(|e| format!("sites[{i}]: {e}"))?;
             if let ApiScope::Paths(prefixes) = &site.api {
                 if let Some(bad) = prefixes.iter().find(|p| !p.starts_with('/')) {
                     return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));

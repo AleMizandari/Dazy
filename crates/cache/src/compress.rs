@@ -1,0 +1,303 @@
+//! Compressing responses at the edge, before they are cached.
+//!
+//! A response the origin sends uncompressed is compressed on its way through
+//! for a visitor who accepts brotli or gzip, and is cached compressed. Each
+//! encoding is its own cached copy (the key varies by the encoding a visitor
+//! gets, see `policy::variance`), so a hit costs no compression at all, and
+//! the origin is asked for one encoding at a time (`upstream_encoding`).
+//!
+//! What is already compressed (images, video, archives, woff fonts) is left
+//! as it is, and so is anything the origin marks `no-transform`, a partial
+//! response, and a stream of events (compressing would hold events back).
+
+use bytes::Bytes;
+use http::header;
+use pingora_cache::cache_control::CacheControl;
+use pingora_error::{ErrorType, OrErr, Result};
+use std::io::Write;
+use pingora_http::ResponseHeader;
+use serde::Deserialize;
+
+/// A site's compression, as configured.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Compression {
+    pub enabled: bool,
+    /// Smaller responses are sent as they are: what they would save does not
+    /// pay for the encoding's own header.
+    pub min_bytes: u64,
+    pub gzip_level: u32,
+    /// For responses compressed on the way through and not kept.
+    pub brotli_level: u32,
+    /// For responses that go into the cache: compressed once, sent many times.
+    pub brotli_level_cached: u32,
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        Self { enabled: true, min_bytes: 256, gzip_level: 6, brotli_level: 4, brotli_level_cached: 8 }
+    }
+}
+
+impl Compression {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=9).contains(&self.gzip_level) {
+            return Err("compression.gzip_level: 1 to 9".into());
+        }
+        if !(1..=11).contains(&self.brotli_level) || !(1..=11).contains(&self.brotli_level_cached) {
+            return Err("compression.brotli_level, brotli_level_cached: 1 to 11".into());
+        }
+        Ok(())
+    }
+}
+
+/// Types worth compressing. Anything else is either compressed already
+/// (images, media, archives, woff) or unknown.
+fn compressible_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if essence == "text/event-stream" {
+        return false;
+    }
+    essence.starts_with("text/")
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+        || matches!(
+            essence.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/wasm"
+                | "application/graphql-response+json"
+                | "application/x-ndjson"
+                | "application/x-font-ttf"
+                | "application/x-font-otf"
+                | "application/vnd.ms-fontobject"
+                | "application/x-httpd-php"
+                | "font/ttf"
+                | "font/otf"
+                | "font/eot"
+                | "image/svg+xml"
+                | "image/x-icon"
+                | "image/vnd.microsoft.icon"
+                | "image/bmp"
+        )
+}
+
+/// Whether a response would be compressed for a visitor who accepts it: then
+/// it varies by `Accept-Encoding`, whether or not this visitor gets it
+/// compressed.
+pub fn compressible(resp: &ResponseHeader, settings: &Compression) -> bool {
+    if !settings.enabled || resp.headers.contains_key(header::CONTENT_ENCODING) || resp.headers.contains_key(header::CONTENT_RANGE) {
+        return false;
+    }
+    let status = resp.status.as_u16();
+    if status < 200 || matches!(status, 204 | 206 | 304) {
+        return false;
+    }
+    let content_type = resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !compressible_type(content_type) {
+        return false;
+    }
+    let length = resp.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if length.is_some_and(|length| length < settings.min_bytes) {
+        return false;
+    }
+    !CacheControl::from_resp_headers(resp).is_some_and(|cc| cc.has_key("no-transform"))
+}
+
+/// What the origin is asked for, given the encoding the visitor would get
+/// (`policy::encoding`): that one, or nothing compressed. The copy cached
+/// under that encoding is then either what the visitor accepts or plain.
+pub fn upstream_encoding(visitor: &str) -> &'static str {
+    match visitor {
+        "br" => "br",
+        "gzip" => "gzip",
+        _ => "identity",
+    }
+}
+
+/// Adds `Accept-Encoding` to the response's `Vary`, unless it is there.
+pub fn vary_on_encoding(resp: &mut ResponseHeader) -> Result<()> {
+    let present = resp.headers.get_all(header::VARY).iter().any(|v| {
+        v.to_str().unwrap_or("").split(',').any(|name| {
+            let name = name.trim();
+            name == "*" || name.eq_ignore_ascii_case("accept-encoding")
+        })
+    });
+    if !present {
+        resp.append_header(header::VARY, "Accept-Encoding")?;
+    }
+    Ok(())
+}
+
+/// Brotli's window: 1 MB, as much as a page or bundle needs, without each
+/// response in flight holding more.
+const BROTLI_WINDOW: u32 = 20;
+
+/// Compresses one response's body as it passes. (Pingora's own encoders are
+/// not used: its brotli one never ends its stream, which strict decoders
+/// refuse.)
+pub struct Encoder {
+    inner: Inner,
+}
+
+enum Inner {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    /// Taken at the end, which closes the stream.
+    Brotli(Option<Box<brotli::CompressorWriter<Vec<u8>>>>),
+}
+
+impl Encoder {
+    /// Starts compressing a response that is `compressible`, for a visitor
+    /// who gets `encoding`, and changes its head to match. None when there is
+    /// nothing to do for that encoding.
+    pub fn start(resp: &mut ResponseHeader, encoding: &str, settings: &Compression, cached: bool) -> Result<Option<Self>> {
+        let inner = match encoding {
+            "br" => {
+                let level = if cached { settings.brotli_level_cached } else { settings.brotli_level };
+                Inner::Brotli(Some(Box::new(brotli::CompressorWriter::new(Vec::new(), 4096, level, BROTLI_WINDOW))))
+            }
+            "gzip" => Inner::Gzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(settings.gzip_level))),
+            _ => return Ok(None),
+        };
+        resp.insert_header(header::CONTENT_ENCODING, encoding)?;
+        // the length is known only at the end; a range of the plain body no
+        // longer means anything
+        resp.remove_header(&header::CONTENT_LENGTH);
+        resp.remove_header(&header::ACCEPT_RANGES);
+        if resp.version != http::Version::HTTP_10 {
+            resp.insert_header(header::TRANSFER_ENCODING, "chunked")?;
+        }
+        // the same bytes no more: a strong validator becomes a weak one
+        if let Some(etag) = resp.headers.get(header::ETAG).map(|v| v.as_bytes().to_vec()) {
+            if etag.starts_with(b"\"") {
+                resp.insert_header(header::ETAG, [b"W/".as_slice(), &etag].concat())?;
+            } else if !etag.starts_with(b"W/") {
+                resp.remove_header(&header::ETAG);
+            }
+        }
+        Ok(Some(Self { inner }))
+    }
+
+    /// Compresses one piece of body; at the end, what the encoder still holds.
+    pub fn feed(&mut self, body: &mut Option<Bytes>, end: bool) -> Result<()> {
+        let input = body.as_deref().unwrap_or_default();
+        if input.is_empty() && !end {
+            return Ok(());
+        }
+        let output = match &mut self.inner {
+            Inner::Gzip(gzip) => {
+                gzip.write_all(input).or_err(ErrorType::InternalError, "compressing")?;
+                if end {
+                    gzip.try_finish().or_err(ErrorType::InternalError, "compressing")?;
+                }
+                std::mem::take(gzip.get_mut())
+            }
+            Inner::Brotli(slot) => {
+                let Some(brotli) = slot else { return Ok(()) };
+                brotli.write_all(input).or_err(ErrorType::InternalError, "compressing")?;
+                match end {
+                    true => slot.take().map(|b| b.into_inner()).unwrap_or_default(),
+                    false => std::mem::take(brotli.get_mut()),
+                }
+            }
+        };
+        *body = (!output.is_empty()).then(|| Bytes::from(output));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn response(content_type: &str, length: Option<usize>) -> ResponseHeader {
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("Content-Type", content_type).unwrap();
+        if let Some(length) = length {
+            resp.insert_header("Content-Length", length.to_string()).unwrap();
+        }
+        resp
+    }
+
+    #[test]
+    fn what_is_compressed() {
+        let on = Compression::default();
+        assert!(compressible(&response("text/html; charset=utf-8", Some(5000)), &on));
+        assert!(compressible(&response("application/javascript", None), &on));
+        assert!(compressible(&response("application/ld+json", Some(400)), &on));
+        assert!(compressible(&response("image/svg+xml", Some(4000)), &on));
+        // compressed already, or a stream, or too small
+        assert!(!compressible(&response("image/png", Some(5000)), &on));
+        assert!(!compressible(&response("font/woff2", Some(5000)), &on));
+        assert!(!compressible(&response("application/zip", Some(5000)), &on));
+        assert!(!compressible(&response("text/event-stream", None), &on));
+        assert!(!compressible(&response("text/css", Some(100)), &on));
+        assert!(!compressible(&response("", Some(5000)), &on));
+
+        let mut encoded = response("text/css", Some(5000));
+        encoded.insert_header("Content-Encoding", "gzip").unwrap();
+        assert!(!compressible(&encoded, &on));
+        let mut kept_as_is = response("text/css", Some(5000));
+        kept_as_is.insert_header("Cache-Control", "public, no-transform").unwrap();
+        assert!(!compressible(&kept_as_is, &on));
+        let mut partial = response("text/css", Some(5000));
+        partial.set_status(206).unwrap();
+        assert!(!compressible(&partial, &on));
+        assert!(!compressible(&response("text/css", Some(5000)), &Compression { enabled: false, ..on }));
+    }
+
+    #[test]
+    fn a_body_is_compressed_and_its_head_follows() {
+        let settings = Compression::default();
+        let text = "body { color: red; margin: 0 auto; }\n".repeat(200);
+        for encoding in ["gzip", "br"] {
+            let mut resp = response("text/css", Some(text.len()));
+            resp.insert_header("ETag", "\"v1\"").unwrap();
+            resp.insert_header("Accept-Ranges", "bytes").unwrap();
+            let mut encoder = Encoder::start(&mut resp, encoding, &settings, true).unwrap().expect("an encoder");
+            assert_eq!(resp.headers.get("content-encoding").unwrap(), encoding);
+            assert_eq!(resp.headers.get("etag").unwrap(), "W/\"v1\"");
+            assert!(resp.headers.get("content-length").is_none() && resp.headers.get("accept-ranges").is_none());
+
+            let mut out = Vec::new();
+            let pieces: Vec<&[u8]> = text.as_bytes().chunks(1000).collect();
+            for (i, piece) in pieces.iter().enumerate() {
+                let mut body = Some(Bytes::copy_from_slice(piece));
+                encoder.feed(&mut body, false).unwrap();
+                out.extend_from_slice(body.as_deref().unwrap_or_default());
+                if i == pieces.len() - 1 {
+                    let mut end = None;
+                    encoder.feed(&mut end, true).unwrap();
+                    out.extend_from_slice(end.as_deref().unwrap_or_default());
+                }
+            }
+            assert!(out.len() < text.len() / 10, "{encoding}: {} bytes", out.len());
+            let mut plain = String::new();
+            match encoding {
+                "gzip" => flate2::read::GzDecoder::new(out.as_slice()).read_to_string(&mut plain).unwrap(),
+                _ => brotli::Decompressor::new(out.as_slice(), 4096).read_to_string(&mut plain).unwrap(),
+            };
+            assert_eq!(plain, text);
+        }
+        let mut resp = response("text/css", Some(text.len()));
+        assert!(Encoder::start(&mut resp, "", &settings, false).unwrap().is_none());
+        assert!(resp.headers.get("content-encoding").is_none());
+    }
+
+    #[test]
+    fn vary_is_added_once() {
+        let mut resp = response("text/css", None);
+        vary_on_encoding(&mut resp).unwrap();
+        vary_on_encoding(&mut resp).unwrap();
+        assert_eq!(resp.headers.get_all("vary").iter().count(), 1);
+        let mut resp = response("text/css", None);
+        resp.insert_header("Vary", "Origin, accept-encoding").unwrap();
+        vary_on_encoding(&mut resp).unwrap();
+        assert_eq!(resp.headers.get_all("vary").iter().count(), 1);
+    }
+}

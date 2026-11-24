@@ -383,13 +383,21 @@ pub fn browser_cache_control(resp: &ResponseHeader, rule: &Override) -> Option<S
     (keepable && !refused && !resp.headers.contains_key(header::SET_COOKIE)).then(|| format!("max-age={}", ttl.as_secs()))
 }
 
+/// The encoding a visitor gets: `br`, `gzip`, or none (`""`).
+pub fn encoding(req: &RequestHeader) -> &'static str {
+    accepted_encoding(req.headers.get(header::ACCEPT_ENCODING).map(|v| v.as_bytes()).unwrap_or_default())
+}
+
 /// The one encoding an `Accept-Encoding` header would get: `br`, `gzip` or none.
 fn accepted_encoding(value: &[u8]) -> &'static str {
     let value = String::from_utf8_lossy(value).to_ascii_lowercase();
-    let accepts = |name: &str| value.split(',').any(|part| {
-        let mut fields = part.split(';');
-        fields.next().is_some_and(|n| n.trim() == name) && !fields.any(|q| q.trim().replace(' ', "") == "q=0")
-    });
+    let accepts = |name: &str| {
+        value.split(',').any(|part| {
+            let mut fields = part.split(';');
+            let refused = |q: &str| q.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok()).is_some_and(|q| q <= 0.0);
+            fields.next().is_some_and(|n| n.trim() == name) && !fields.any(refused)
+        })
+    };
     if accepts("br") {
         "br"
     } else if accepts("gzip") {
@@ -397,6 +405,36 @@ fn accepted_encoding(value: &[u8]) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Most tags an object is kept under, and the longest tag.
+const MAX_TAGS: usize = 256;
+const MAX_TAG_LEN: usize = 1024;
+
+/// The tags an origin gave a response in `Cache-Tag` (comma-separated, any
+/// number of fields), to purge it by later. Tags are matched without regard
+/// to case.
+pub fn cache_tags(headers: &http::HeaderMap) -> Vec<Box<str>> {
+    let mut tags: Vec<Box<str>> = Vec::new();
+    for value in headers.get_all("cache-tag") {
+        for tag in String::from_utf8_lossy(value.as_bytes()).split(',') {
+            let tag = tag.trim();
+            if tag.is_empty() || tag.len() > MAX_TAG_LEN || tags.len() == MAX_TAGS {
+                continue;
+            }
+            let tag = tag.to_ascii_lowercase();
+            if !tags.iter().any(|t| **t == *tag) {
+                tags.push(tag.into());
+            }
+        }
+    }
+    tags
+}
+
+/// The host of an address `key_url` made.
+pub fn key_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?']).next().unwrap_or("")
 }
 
 #[cfg(test)]
@@ -597,5 +635,18 @@ mod tests {
         assert_eq!(accepted_encoding(b"gzip;q=1.0, br;q=0"), "gzip");
         assert_eq!(accepted_encoding(b"identity"), "");
         assert_eq!(accepted_encoding(b""), "");
+        assert_eq!(accepted_encoding(b"br;q=0.000, gzip"), "gzip");
+        assert_eq!(accepted_encoding(b"BR;Q=0.5"), "br");
+    }
+
+    #[test]
+    fn tags_and_hosts() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("Cache-Tag", "product-42, Shop ,product-42".parse().unwrap());
+        headers.append("cache-tag", ",,category-7".parse().unwrap());
+        let tags = cache_tags(&headers);
+        assert_eq!(tags.iter().map(|t| &**t).collect::<Vec<_>>(), ["product-42", "shop", "category-7"]);
+        assert_eq!(key_host("https://shop.example/a.css?v=1"), "shop.example");
+        assert_eq!(key_host("http://shop.example?x"), "shop.example");
     }
 }

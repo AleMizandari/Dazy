@@ -4,11 +4,20 @@
 //!     POST /cache/purge {"url": "https://shop.example/a.css"}
 //!     POST /cache/purge {"url": "shop.example/a.css"}      http and https
 //!     POST /cache/purge {"prefix": "https://shop.example/assets/"}
+//!     POST /cache/purge {"hosts": ["shop.example"]}        http and https
+//!     POST /cache/purge {"tags": ["product-42"]}
+//!     POST /cache/purge {"tags": ["product-42"], "hosts": ["shop.example"]}
 //!     POST /cache/purge {"everything": true}
+//!     GET  /cache/development              sites in development mode
+//!     POST /cache/development {"host": "shop.example"}                 3 hours
+//!     POST /cache/development {"host": "shop.example", "minutes": 30}
+//!     POST /cache/development {"host": "shop.example", "minutes": 0}   off
 //!
 //! A URL is matched the way the cache keys it: with the query as the site's
-//! `cache.query` setting keeps it (none for `ignore`). Every request carries
-//! `Authorization: Bearer <token>`.
+//! `cache.query` setting keeps it (none for `ignore`). Tags are the ones the
+//! origin sent in `Cache-Tag`, matched without regard to case. Development
+//! mode is for the whole site any of whose hosts is named. Every request
+//! carries `Authorization: Bearer <token>`.
 
 use async_trait::async_trait;
 use http::{Response, StatusCode};
@@ -16,14 +25,27 @@ use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use serde::Deserialize;
 use serde_json::json;
-use waf_cache::Store;
+use std::time::{Duration, Instant};
+use waf_cache::{DevelopmentMode, Store};
+
+use crate::hostmap::HostMap;
 
 /// Bodies are small JSON; more than this is refused.
 const MAX_BODY: usize = 64 * 1024;
+/// Most hosts or tags one purge names.
+const MAX_NAMES: usize = 100;
 
 pub struct Admin {
     pub token: String,
-    pub cache: Option<&'static Store>,
+    pub cache: Option<CacheAdmin>,
+}
+
+/// What the admin listener operates the cache with.
+pub struct CacheAdmin {
+    pub store: &'static Store,
+    pub development: &'static DevelopmentMode,
+    /// Every host, to the name of its site.
+    pub sites: HostMap<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,7 +54,19 @@ struct Purge {
     url: Option<String>,
     prefix: Option<String>,
     #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     everything: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Development {
+    host: String,
+    /// Left out: three hours. Zero: off.
+    minutes: Option<u64>,
 }
 
 fn reply(status: StatusCode, body: serde_json::Value) -> Response<Vec<u8>> {
@@ -43,6 +77,19 @@ fn reply(status: StatusCode, body: serde_json::Value) -> Response<Vec<u8>> {
         .header("Content-Length", body.len())
         .body(body)
         .expect("a valid response")
+}
+
+/// Hosts or tags as a purge names them: trimmed, lowercase, none empty, and
+/// not too many.
+fn names(list: Vec<String>, what: &str) -> Result<Vec<String>, String> {
+    if list.len() > MAX_NAMES {
+        return Err(format!("at most {MAX_NAMES} {what}"));
+    }
+    let list: Vec<String> = list.iter().map(|n| n.trim().to_ascii_lowercase()).collect();
+    if list.iter().any(String::is_empty) {
+        return Err(format!("an empty name in {what}"));
+    }
+    Ok(list)
 }
 
 /// Compares in time that does not depend on where the first difference is.
@@ -68,22 +115,53 @@ impl Admin {
         Some(body)
     }
 
-    async fn purge(&self, store: &'static Store, request: Purge) -> Response<Vec<u8>> {
-        let purged = match request {
-            Purge { url: Some(url), prefix: None, everything: false } => {
+    async fn purge(store: &'static Store, request: Purge) -> Response<Vec<u8>> {
+        use waf_cache::Purge as P;
+        let (hosts, tags) = match (names(request.hosts, "hosts"), names(request.tags, "tags")) {
+            (Ok(hosts), Ok(tags)) => (hosts, tags),
+            (Err(e), _) | (_, Err(e)) => return reply(StatusCode::BAD_REQUEST, json!({"error": e})),
+        };
+        let purged = match (request.url, request.prefix, hosts.is_empty(), tags.is_empty(), request.everything) {
+            (Some(url), None, true, true, false) => {
                 if url.starts_with("http://") || url.starts_with("https://") {
-                    store.purge_url(&url, "").await
+                    store.purge_by(&P::Url(&url)).await
                 } else {
-                    store.purge_url(&format!("http://{url}"), "").await + store.purge_url(&format!("https://{url}"), "").await
+                    store.purge_by(&P::Url(&format!("http://{url}"))).await + store.purge_by(&P::Url(&format!("https://{url}"))).await
                 }
             }
-            Purge { url: None, prefix: Some(prefix), everything: false } if !prefix.is_empty() => store.purge_prefix(&prefix).await,
-            Purge { url: None, prefix: None, everything: true } => store.purge_all().await,
-            _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "give one of: url, prefix, everything: true"})),
+            (None, Some(prefix), true, true, false) if !prefix.is_empty() => store.purge_by(&P::Prefix(&prefix)).await,
+            (None, None, false, true, false) => store.purge_by(&P::Hosts(&hosts)).await,
+            (None, None, _, false, false) => store.purge_by(&P::Tags { tags: &tags, hosts: &hosts }).await,
+            (None, None, true, true, true) => store.purge_by(&P::Everything).await,
+            _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "give one of: url, prefix, hosts, tags (with or without hosts), everything: true"})),
         };
         log::info!("cache purge: {purged} objects");
         reply(StatusCode::OK, json!({"purged": purged}))
     }
+
+    fn development(cache: &CacheAdmin, request: Development) -> Response<Vec<u8>> {
+        let Some(site) = cache.sites.get(request.host.trim()) else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "no site has that host"}));
+        };
+        let length = match request.minutes {
+            None => waf_cache::development::DEFAULT_LENGTH,
+            Some(minutes) if minutes <= waf_cache::development::MAX_LENGTH.as_secs() / 60 => Duration::from_secs(minutes * 60),
+            Some(_) => return reply(StatusCode::BAD_REQUEST, json!({"error": "minutes: at most 1440 (a day)"})),
+        };
+        let now = Instant::now();
+        let until = cache.development.set(site, length, now);
+        let seconds = until.map_or(0, |until| (until - now).as_secs());
+        log::info!("cache: development mode for {site} {}", if until.is_some() { format!("on for {seconds} s") } else { "off".into() });
+        reply(StatusCode::OK, json!({"site": site, "on": until.is_some(), "remaining_secs": seconds}))
+    }
+}
+
+/// A JSON body, or the reply that refuses it.
+async fn json_body<T: serde::de::DeserializeOwned>(session: &mut ServerSession) -> Result<T, Box<Response<Vec<u8>>>> {
+    let Some(body) = Admin::body(session).await else {
+        return Err(Box::new(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"}))));
+    };
+    serde_json::from_slice(&body).map_err(|e| Box::new(reply(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}))))
 }
 
 #[async_trait]
@@ -94,23 +172,26 @@ impl ServeHttp for Admin {
         }
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_string();
-        let Some(store) = self.cache else {
+        let Some(cache) = &self.cache else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "the cache is off"}));
         };
         match (method.as_str(), path.as_str()) {
             ("GET", "/cache") => {
-                let ((objects, bytes), (disk_objects, disk_bytes)) = store.usage();
+                let ((objects, bytes), (disk_objects, disk_bytes)) = cache.store.usage();
                 reply(StatusCode::OK, json!({"memory": {"objects": objects, "bytes": bytes}, "disk": {"objects": disk_objects, "bytes": disk_bytes}}))
             }
-            ("POST", "/cache/purge") => {
-                let Some(body) = Self::body(session).await else {
-                    return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"}));
-                };
-                match serde_json::from_slice::<Purge>(&body) {
-                    Ok(request) => self.purge(store, request).await,
-                    Err(e) => reply(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
-                }
+            ("POST", "/cache/purge") => match json_body(session).await {
+                Ok(request) => Self::purge(cache.store, request).await,
+                Err(refused) => *refused,
+            },
+            ("GET", "/cache/development") => {
+                let sites: Vec<_> = cache.development.list(Instant::now()).into_iter().map(|(site, left)| json!({"site": site, "remaining_secs": left.as_secs()})).collect();
+                reply(StatusCode::OK, json!({"sites": sites}))
             }
+            ("POST", "/cache/development") => match json_body(session).await {
+                Ok(request) => Self::development(cache, request),
+                Err(refused) => *refused,
+            },
             _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),
         }
     }

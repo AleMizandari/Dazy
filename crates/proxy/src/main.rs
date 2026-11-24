@@ -204,7 +204,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     None => "off".into(),
                 }
             );
-            Some(proxy::Cache { store, lock, max_object: store_config.max_object() })
+            let development: &'static waf_cache::DevelopmentMode = Box::leak(Box::default());
+            Some(proxy::Cache { store, lock, max_object: store_config.max_object(), development })
         }
         None => None,
     };
@@ -279,6 +280,7 @@ fn run(cli: Cli) -> Result<(), String> {
             api: sc.api.clone(),
             waap: sc.waap,
             cache: sc.cache.clone(),
+            compression: sc.compression.clone(),
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
@@ -330,7 +332,7 @@ fn run(cli: Cli) -> Result<(), String> {
         shield: shield.clone(),
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
-        cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object }),
+        cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
@@ -379,7 +381,14 @@ fn run(cli: Cli) -> Result<(), String> {
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        let app = admin::Admin { token, cache: cache.as_ref().map(|c| c.store) };
+        // any of a site's hosts names it
+        let mut site_hosts = HostMap::default();
+        for sc in &cfg.sites {
+            for host in &sc.hosts {
+                site_hosts.insert(host, site_name(sc));
+            }
+        }
+        let app = admin::Admin { token, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts }) };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);
