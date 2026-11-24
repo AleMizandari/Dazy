@@ -353,6 +353,10 @@ struct Crowd {
     rng: Lcg,
     pool: u32,
     offset: u32,
+    /// Share of the crowd's requests over plain HTTP, without a TLS
+    /// fingerprint, in percent; and whether the botnet uses plain HTTP.
+    plain_percent: u64,
+    plain_bots: bool,
 }
 
 const JA4S: [&str; 6] = [
@@ -382,6 +386,8 @@ impl Crowd {
             rng: Lcg(seed),
             pool,
             offset,
+            plain_percent: 0,
+            plain_bots: false,
         }
     }
 
@@ -403,7 +409,7 @@ impl Crowd {
         Request {
             // spread over many networks
             ip: v4(self.offset + (self.rng.below(self.pool as u64) as u32) * 4099),
-            ja4: Some(ja4),
+            ja4: (self.rng.below(100) >= self.plain_percent).then_some(ja4),
             user_agent: Some(UAS[self.rng.below(UAS.len() as u64) as usize]),
             ..get(v4(0))
         }
@@ -445,7 +451,7 @@ fn mixed(
                 let req = Request {
                     ip: addr,
                     path: &p,
-                    ja4: Some("t13d1011h2_botnet000000_000000000000"),
+                    ja4: (!crowd.plain_bots).then_some("t13d1011h2_botnet000000_000000000000"),
                     user_agent: Some(UAS[rng.below(UAS.len() as u64) as usize]),
                     ..get(addr)
                 };
@@ -512,6 +518,22 @@ fn botnet_sharing_a_fingerprint_is_throttled_by_it() {
     assert!(!s.under_attack(Some("example.com")));
     assert!(s.status(Some("example.com")).unwrap().throttled.is_empty());
     assert!(after[after.len() - 100..].iter().all(|d| d.is_allow()));
+}
+
+#[test]
+fn over_plain_http_the_missing_fingerprint_is_nobody_s_to_share() {
+    // a site mostly on HTTPS; a few visitors come over plain HTTP, and so does a botnet
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    crowd.plain_percent = 5;
+    crowd.plain_bots = true;
+    let mut rng = Lcg(11);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    let (crowd_during, _) = mixed(&s, &sim, 600, 60, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    assert_eq!(count(&crowd_during, "attack-ja4"), 0, "visitors without a fingerprint were throttled as one");
+    assert!(crowd_during.iter().all(|d| !matches!(d, Decision::Throttle { .. } | Decision::Drop { .. })));
 }
 
 #[test]

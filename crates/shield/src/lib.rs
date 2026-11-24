@@ -756,7 +756,13 @@ impl Shield {
         match dim {
             Dimension::Ip => self.hasher.hash_one(addr),
             Dimension::Network => self.hasher.hash_one(net),
-            Dimension::Ja4 => self.hasher.hash_one(req.ja4.unwrap_or("")),
+            // Plain HTTP has no fingerprint, and every such client would share the
+            // empty one: it stands for the client itself instead, so throttling it
+            // can never reach anybody else.
+            Dimension::Ja4 => match req.ja4.filter(|ja4| !ja4.is_empty()) {
+                Some(ja4) => self.hasher.hash_one(ja4),
+                None => self.hasher.hash_one((Dimension::Ja4 as u8, addr)),
+            },
             Dimension::UserAgent => self.hasher.hash_one(req.user_agent.unwrap_or("")),
             Dimension::Path => self.hasher.hash_one(path_only(req.path)),
         }
