@@ -27,14 +27,30 @@
 //! Saving to disk and syncing between agents are not ported; the state derives
 //! serde so that it can be added (the original saves only the false-positive
 //! counters, every ten minutes).
+//!
+//! Not in the original, which keeps whatever traffic brings: every collection
+//! here has a size limit ([`MAX_SENDERS`], [`MAX_PLACES`], [`MAX_HISTORY`]), so
+//! a flood of new addresses or of made-up URLs cannot grow memory, or the saved
+//! state, without end. Below the limits the numbers are the original's.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Declared next to the counters in the original and never used there: the
-/// number of senders is not limited by it or by anything but the clean-up.
+/// number of senders is not limited by it, but by [`MAX_SENDERS`].
 pub const MAX_NUM_OF_KEYS_IN_COUNTER: usize = 100;
+/// Senders of each kind kept per site id. When a new one would go past it, the
+/// quarter with the least to their name is forgotten: those with the fewest
+/// clean requests, and those held responsible for attacks last of all.
+pub const MAX_SENDERS: usize = 100_000;
+/// URLs, and as many parameter names, with learned counts per asset. When a new
+/// one would go past it, the quarter with the least evidence is forgotten,
+/// those with false positives (the only ones whose score moves) last of all.
+pub const MAX_PLACES: usize = 50_000;
+/// What was counted once, per asset. Kept in two halves: when the newer is
+/// full, the older is forgotten, and something forgotten can be counted again.
+pub const MAX_HISTORY: usize = 100_000;
 /// The senders are cleaned up whenever the number of reputation observations is
 /// a multiple of this.
 pub const COUNTER_BACKUP_THRESHOLD: u64 = 200_000;
@@ -146,7 +162,17 @@ impl Reputation {
     }
 
     /// Replaces everything learned with a saved copy.
-    pub fn restore(&self, sites: HashMap<String, D2Main>) {
+    pub fn restore(&self, mut sites: HashMap<String, D2Main>) {
+        for site in sites.values_mut() {
+            site.fp_mitigation.bound();
+            for bucket in site.behavior_analyzer.buckets.values_mut() {
+                for senders in [&mut bucket.ips, &mut bucket.user_agents, &mut bucket.ip_user_agents] {
+                    if senders.sources.len() > MAX_SENDERS {
+                        senders.shrink();
+                    }
+                }
+            }
+        }
         *self.lock() = sites;
     }
 
@@ -225,9 +251,16 @@ struct Source {
 impl Source {
     fn counters(&mut self, source: &str) -> &mut Counters {
         if !self.sources.contains_key(source) {
+            if self.sources.len() >= MAX_SENDERS {
+                self.shrink();
+            }
             self.sources.insert(source.to_owned(), Counters::default());
         }
         self.sources.get_mut(source).expect("inserted above")
+    }
+
+    fn shrink(&mut self) {
+        keep_heaviest(&mut self.sources, MAX_SENDERS / 4 * 3, |c| if c.attacks_score_sum > 0.0 { 1e12 + c.attacks_score_sum } else { f64::from(c.count_legit) });
     }
 
     /// Drops the senders marked by the previous clean-up and marks the rest.
@@ -590,6 +623,12 @@ impl PolicyDataCounter {
         }
     }
 
+    /// How much was learned about the place. Only false positives move its
+    /// score, so those count first.
+    fn evidence(&self) -> f64 {
+        self.false_positive as f64 * 1e12 + self.true_positive as f64
+    }
+
     fn evaluate_score(&mut self) {
         // A place starts with 51 true positives to its name, so that a few
         // false positives do not silence it.
@@ -606,8 +645,11 @@ struct FpMitigationScore {
     policy_data_param: HashMap<String, PolicyDataCounter>,
     /// What has already been counted once: URL+parameter pairs as true
     /// positives, User-Agent+source pairs as false positives. Both kinds of key
-    /// share the one set, as in the original, and it only grows.
+    /// share the one set, as in the original, where it only grows; here it is
+    /// the newer half of [`MAX_HISTORY`], and `history_before` the older.
     history: HashSet<String>,
+    #[serde(default)]
+    history_before: HashSet<String>,
     counter: usize,
 }
 
@@ -622,17 +664,39 @@ impl FpMitigationScore {
     }
 
     fn identify_false_true_positive(&mut self, relative_reputation: f64, short_uri: &str, canonised_param: &str, user_agent_ip: &str) -> PolicyCounterType {
-        if relative_reputation < TRUE_POSITIVE_REPUTATION_THRESHOLD {
-            let uri_param = format!("{short_uri}{canonised_param}");
-            if self.history.insert(uri_param) {
-                return PolicyCounterType::TruePositive;
-            }
+        if relative_reputation < TRUE_POSITIVE_REPUTATION_THRESHOLD && self.remember(&format!("{short_uri}{canonised_param}")) {
+            return PolicyCounterType::TruePositive;
         }
-        if relative_reputation > FALSE_POSITIVE_REPUTATION_THRESHOLD && !self.history.contains(user_agent_ip) {
-            self.history.insert(user_agent_ip.to_owned());
+        if relative_reputation > FALSE_POSITIVE_REPUTATION_THRESHOLD && self.remember(user_agent_ip) {
             return PolicyCounterType::FalsePositive;
         }
         PolicyCounterType::Unknown
+    }
+
+    /// Adds `key` to what was counted once; false if it was there already.
+    fn remember(&mut self, key: &str) -> bool {
+        if self.history.contains(key) || self.history_before.contains(key) {
+            return false;
+        }
+        if self.history.len() >= MAX_HISTORY / 2 {
+            self.history_before = std::mem::take(&mut self.history);
+        }
+        self.history.insert(key.to_owned());
+        true
+    }
+
+    /// Brings a state saved without limits within them.
+    fn bound(&mut self) {
+        for places in [&mut self.policy_data_url, &mut self.policy_data_param] {
+            if places.len() > MAX_PLACES {
+                keep_heaviest(places, MAX_PLACES, PolicyDataCounter::evidence);
+            }
+        }
+        if self.history.len() + self.history_before.len() > MAX_HISTORY {
+            self.history_before.clear();
+            let newer = std::mem::take(&mut self.history);
+            self.history = newer.into_iter().take(MAX_HISTORY / 2).collect();
+        }
     }
 
     fn learn_false_positive(&mut self, keyword_matches: &[String], rep: PolicyCounterType, short_uri: &str, canonised_param: &str) {
@@ -642,8 +706,12 @@ impl FpMitigationScore {
         if rep == PolicyCounterType::Unknown {
             return;
         }
-        self.policy_data_url.entry(short_uri.to_owned()).or_default().increment_counter(rep);
-        self.policy_data_param.entry(canonised_param.to_owned()).or_default().increment_counter(rep);
+        for (places, place) in [(&mut self.policy_data_url, short_uri), (&mut self.policy_data_param, canonised_param)] {
+            if !places.contains_key(place) && places.len() >= MAX_PLACES {
+                keep_heaviest(places, MAX_PLACES / 4 * 3, PolicyDataCounter::evidence);
+            }
+            places.entry(place.to_owned()).or_default().increment_counter(rep);
+        }
         self.counter = self.counter.wrapping_add(1);
 
         if self.counter.is_multiple_of(FP_SCORE_CALCULATION_INTERVALS) {
@@ -651,6 +719,17 @@ impl FpMitigationScore {
             self.policy_data_param.values_mut().for_each(PolicyDataCounter::evaluate_score);
         }
     }
+}
+
+/// Keeps the `keep` entries of `map` that weigh most.
+fn keep_heaviest<V>(map: &mut HashMap<String, V>, keep: usize, weight: impl Fn(&V) -> f64) {
+    if map.len() <= keep {
+        return;
+    }
+    let mut entries: Vec<(String, V)> = map.drain().collect();
+    entries.select_nth_unstable_by(keep, |a, b| weight(&b.1).total_cmp(&weight(&a.1)));
+    entries.truncate(keep);
+    map.extend(entries);
 }
 
 /// The form of the request URI that stage 2 keys on: the path without the
@@ -773,7 +852,7 @@ mod tests {
         let out = send(&rep, &Request { ip: "10.0.0.0", ua: "ua0", ..attack(8.0) });
         check(out, (10.0, 17.089920000000003, 1.82, 8.649, Unknown, 42.836454722222385, 143.20650270185007));
 
-        // MAX_NUM_OF_KEYS_IN_COUNTER limits nothing, here as in the original
+        // MAX_NUM_OF_KEYS_IN_COUNTER limits nothing, as in the original; MAX_SENDERS does
         let sites = rep.snapshot();
         let bucket = &sites["s"].behavior_analyzer.buckets["s"];
         assert_eq!(bucket.ips.sources.len(), 150);
@@ -979,5 +1058,70 @@ mod tests {
         assert_eq!(normalize_uri("?x=/1"), "");
         assert_eq!(normalize_uri(""), "");
         assert_eq!(normalize_uri("/"), "/");
+    }
+
+    #[test]
+    fn a_flood_of_new_senders_stays_within_the_limit() {
+        let rep = Reputation::new();
+        let regular = Request { ip: "7.7.7.7", ..CLEAN };
+        let attacker = Request { ip: "6.6.6.6", ..attack(8.0) };
+        for _ in 0..50 {
+            send(&rep, &regular);
+        }
+        send(&rep, &attacker);
+        for i in 0..MAX_SENDERS as u32 * 3 {
+            let ip = std::net::Ipv4Addr::from(i).to_string();
+            send(&rep, &Request { ip: &ip, ..CLEAN });
+        }
+        let sites = rep.snapshot();
+        let bucket = &sites["s"].behavior_analyzer.buckets["s"];
+        for senders in [&bucket.ips, &bucket.ip_user_agents] {
+            assert!(senders.sources.len() <= MAX_SENDERS, "{}", senders.sources.len());
+        }
+        // what the counters are for is still there: who attacked, who is regular
+        assert_eq!(bucket.ips.sources["7.7.7.7"].count_legit, 50);
+        assert!(send(&rep, &Request { ip: "6.6.6.6", ..CLEAN }).attacked_before);
+    }
+
+    #[test]
+    fn a_flood_of_made_up_urls_stays_within_the_limits() {
+        let rep = Reputation::new();
+        let mut site = D2Main::new();
+        let keywords = ["select".to_string(), "union".to_string()];
+        // a place that learned false positives, which is what moves scores
+        site.fp_mitigation.learn_false_positive(&keywords, PolicyCounterType::FalsePositive, "/search", "q");
+        for i in 0..MAX_PLACES * 2 {
+            let (ip, uri) = (format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), format!("/x{i}"));
+            let param = format!("p{i}");
+            send(&rep, &Request { ip: &ip, uri: &uri, param: &param, ..attack(8.0) });
+            let class = site.fp_mitigation.identify_false_true_positive(1.0, &uri, &param, &ip);
+            site.fp_mitigation.learn_false_positive(&keywords, class, &uri, &param);
+        }
+        let sites = rep.snapshot();
+        for fp in [&sites["s"].fp_mitigation, &site.fp_mitigation] {
+            assert!(fp.policy_data_url.len() <= MAX_PLACES && fp.policy_data_param.len() <= MAX_PLACES);
+            assert!(fp.history.len() + fp.history_before.len() <= MAX_HISTORY);
+        }
+        assert_eq!(site.fp_mitigation.policy_data_url["/search"].false_positive, 1);
+        assert_eq!(site.fp_mitigation.policy_data_param["q"].false_positive, 1);
+    }
+
+    #[test]
+    fn a_state_saved_without_limits_is_brought_within_them() {
+        let mut site = D2Main::new();
+        for i in 0..MAX_PLACES + 10 {
+            site.fp_mitigation.policy_data_url.insert(format!("/u{i}"), PolicyDataCounter::default());
+        }
+        site.fp_mitigation.history = (0..MAX_HISTORY + 10).map(|i| i.to_string()).collect();
+        let bucket = site.behavior_analyzer.buckets.entry("s".into()).or_default();
+        bucket.ips.sources = (0..MAX_SENDERS + 10).map(|i| (i.to_string(), Counters::default())).collect();
+
+        let rep = Reputation::new();
+        rep.restore(HashMap::from([("s".to_string(), site)]));
+        let sites = rep.snapshot();
+        let fp = &sites["s"].fp_mitigation;
+        assert!(fp.policy_data_url.len() <= MAX_PLACES);
+        assert!(fp.history.len() + fp.history_before.len() <= MAX_HISTORY);
+        assert!(sites["s"].behavior_analyzer.buckets["s"].ips.sources.len() <= MAX_SENDERS);
     }
 }

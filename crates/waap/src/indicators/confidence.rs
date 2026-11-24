@@ -24,6 +24,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const SCORE_THRESHOLD: f64 = 100.0;
 /// Bound of the estimated size of one window, in bytes.
 pub const DEFAULT_MAX_MEMORY_USAGE: usize = 40 * 1024 * 1024;
+/// Not in the original, where what outlives a window only grows: keys tracked,
+/// keys with confidence levels and keys with learned values, at most this many
+/// each. Past it, the keys furthest from being learned go first, and of the
+/// learned ones the longest unchanged. A tracked key that goes is tracked again
+/// at its next value.
+pub const MAX_KEYS: usize = 100_000;
 
 // What the original charges per entry: the size of its string and container
 // objects plus the text. Only the point where a window spills depends on them.
@@ -236,7 +242,7 @@ impl ConfidenceCalculator {
             return !self.params.learn_permanently;
         }
         if !self.params.learn_permanently && self.confident_sets.contains_key(key) {
-            self.tracking_keys.insert(key.to_string());
+            self.track(key);
             return true;
         }
         let tracked = self.tracking_keys.contains(key);
@@ -244,9 +250,41 @@ impl ConfidenceCalculator {
             return false;
         }
         if !tracked {
-            self.tracking_keys.insert(key.to_string());
+            self.track(key);
         }
         tracked || value != self.null_obj
+    }
+
+    fn track(&mut self, key: &str) {
+        if self.tracking_keys.len() >= MAX_KEYS {
+            let levels = &self.confidence_level;
+            self.tracking_keys.retain(|key| levels.contains_key(key));
+            if self.tracking_keys.len() >= MAX_KEYS / 4 * 3 {
+                self.tracking_keys.clear();
+            }
+        }
+        self.tracking_keys.insert(key.to_string());
+    }
+
+    /// Keeps what outlives a window within [`MAX_KEYS`].
+    fn bound(&mut self) {
+        if self.confidence_level.len() > MAX_KEYS {
+            let closest = |levels: &HashMap<String, f64>| levels.values().copied().fold(f64::MIN, f64::max);
+            let mut keys: Vec<_> = self.confidence_level.drain().collect();
+            keys.select_nth_unstable_by(MAX_KEYS / 4 * 3, |a, b| closest(&b.1).total_cmp(&closest(&a.1)));
+            keys.truncate(MAX_KEYS / 4 * 3);
+            self.confidence_level.extend(keys);
+        }
+        if self.confident_sets.len() > MAX_KEYS {
+            let mut keys: Vec<_> = self.confident_sets.drain().collect();
+            keys.select_nth_unstable_by_key(MAX_KEYS / 4 * 3, |(_, (_, updated))| std::cmp::Reverse(*updated));
+            keys.truncate(MAX_KEYS / 4 * 3);
+            self.confident_sets.extend(keys);
+        }
+        if self.tracking_keys.len() > MAX_KEYS {
+            let levels = &self.confidence_level;
+            self.tracking_keys.retain(|key| levels.contains_key(key));
+        }
     }
 
     fn log_one(&mut self, key: &str, value: &str, source: &str) {
@@ -350,6 +388,7 @@ impl ConfidenceCalculator {
         if self.confidence_level.values().flat_map(HashMap::values).any(|level| !level.is_finite()) {
             self.confidence_level.clear();
         }
+        self.bound();
     }
 
     fn calc_confident_values(&mut self, now_secs: u64) {
@@ -432,6 +471,7 @@ impl ConfidenceCalculator {
         self.last_indicators_update = saved.last_indicators_update;
         self.tracking_keys = saved.tracking_keys.into_iter().collect();
         self.tracking_keys_received = saved.tracking_keys_received;
+        self.bound();
         Ok(())
     }
 }
@@ -673,5 +713,27 @@ mod tests {
         broken["confidence_level"]["k"]["v"] = "much".into();
         assert!(copy.load(&broken).is_err());
         assert!(copy.is_confident("k", "v"));
+    }
+
+    #[test]
+    fn made_up_keys_stay_within_the_limit() {
+        let mut calc = calculator();
+        window(&mut calc, "url_param#q", "select", 3, 3);
+        for i in 0..MAX_KEYS * 2 {
+            let key = format!("url_param#p{i}");
+            assert!(calc.should_track_parameter(&key, "select"));
+            // a few of them in front of enough sources to get confidence levels
+            if i % 1000 == 0 {
+                for source in 0..3 {
+                    calc.log(&key, "select", &format!("10.1.0.{source}"));
+                }
+            }
+        }
+        calc.process_window(&[], 1_000_001);
+        assert!(calc.tracking_keys().len() <= MAX_KEYS);
+        assert!(calc.confidence_levels().len() <= MAX_KEYS);
+        // what was being learned is still being learned
+        assert!(calc.confidence_level("url_param#q", "select").is_some());
+        assert!(calc.confidence_level("url_param#p1000", "select").is_some());
     }
 }
