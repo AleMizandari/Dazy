@@ -1,0 +1,41 @@
+# What TLS client stacks are, by their JA4 fingerprint (TLS client only;
+# JA4 is BSD-3-Clause). Our own list: every entry says where it came from.
+#
+# A JA4 is `a_b_c`: a = protocol, TLS version, SNI, counts and ALPN; b = hash of
+# the cipher suites, set by the TLS library and its build; c = hash of the
+# extensions and signature algorithms. An entry is the whole fingerprint, or
+# `*_b_c`, or `*_b_*`; the most precise one that matches wins.
+#
+# Kinds: browser (people's browsers and the stacks they share), library (HTTP
+# libraries inside programs), tool (command-line clients), bot (known bad
+# tooling). Only `browser` is never cut off at the handshake during an attack.
+#
+# pattern                                kind     name
+
+# The TLS stacks of the three browser engines. Shared by every browser on them
+# (Chrome, Edge, Opera, Brave, Samsung, WebView; Firefox, Tor; Safari and every
+# browser on iOS). Also used by tools that copy a browser's handshake on purpose.
+*_8daaf6152771_*                         browser  Chromium (BoringSSL)
+*_5b57614c22b0_*                         browser  Firefox (NSS)
+*_a09f3c656075_*                         browser  Safari / WebKit (Apple TLS)
+# observed 2026-11-24: Chrome 1xx headless, macOS
+t13d1516h2_8daaf6152771_806a8c22fdea     browser  Chrome
+
+# Libraries. Observed 2026-11-24 on macOS unless noted.
+*_f57a46bbacb6_*                         library  Go crypto/tls (Go 1.27)
+*_9dc949149365_*                         library  Go crypto/tls (older Go)
+*_85036bcba153_*                         library  Python ssl (OpenSSL 1.1)
+# OpenSSL 3's default cipher list: Python and much else built on OpenSSL,
+# including some TLS-inspecting proxies and antivirus that people sit behind.
+*_ab0a1bf427ad_*                         library  OpenSSL 3 (default ciphers)
+*_ab0a1bf427ad_8e6e362c5eac              library  Python urllib / httpx (OpenSSL 3)
+*_ab0a1bf427ad_882d495ac381              library  Python requests / urllib3 (OpenSSL 3)
+*_b262b3658495_*                         library  Node.js (https, fetch/undici)
+*_1d947a95fc68_*                         library  Java HttpClient (JDK 21)
+*_ee6d613a0e2f_*                         library  Ruby net/http (Ruby 2.6, LibreSSL)
+*_d02f8f66dc9e_*                         library  Perl LWP / IO::Socket::SSL
+
+# Tools.
+*_0d8feac7bc37_*                         tool     LibreSSL 3 (macOS curl, openssl s_client)
+t13d4907h2_0d8feac7bc37_7395dae3b2f3     tool     curl 8.7 (macOS, LibreSSL)
+*_13e0e9e1c501_*                         tool     GNU Wget (GnuTLS)

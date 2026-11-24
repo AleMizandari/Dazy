@@ -19,6 +19,10 @@ pub struct Config {
     /// IP reputation lookups. Omit the section to turn them off.
     #[serde(default)]
     pub ip_intel: Option<IpIntelConfig>,
+    /// A file of JA4 fingerprints and what they are, in the format of
+    /// crates/security/data/ja4.txt; its entries win over the built-in list.
+    #[serde(default)]
+    pub ja4_database: Option<String>,
     /// Browser sensor: a script added to HTML pages that reports from inside the
     /// browser. Omit the section to turn it off.
     #[serde(default)]

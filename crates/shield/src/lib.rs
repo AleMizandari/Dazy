@@ -27,7 +27,8 @@ mod heavy;
 mod net;
 
 pub use config::{
-    AttackConfig, BanConfig, CapacityConfig, ConnectionConfig, HeavyHitterConfig, Rate, RequestConfig, ShieldConfig,
+    AttackConfig, BanConfig, CapacityConfig, ConnectionConfig, HandshakeConfig, HeavyHitterConfig, Rate, RequestConfig,
+    ShieldConfig,
 };
 pub use heavy::Dimension;
 
@@ -74,6 +75,8 @@ pub enum Reason {
     AttackJa4,
     AttackUserAgent,
     AttackPath,
+    /// Too many handshakes with a fingerprint known not to be a browser.
+    HandshakeRate,
     /// Too many requests from the address that the cache could not answer.
     CacheMissRate,
     /// The path is being cache-busted and the client has not proven itself.
@@ -98,6 +101,7 @@ impl Reason {
             Self::AttackJa4 => "attack-ja4",
             Self::AttackUserAgent => "attack-ua",
             Self::AttackPath => "attack-path",
+            Self::HandshakeRate => "handshake-rate",
             Self::CacheMissRate => "cache-miss-rate",
             Self::CacheBusting => "cache-busting",
         }
@@ -165,6 +169,18 @@ pub struct Request<'a> {
     /// crawler). Never challenged and never throttled as a heavy hitter; per-address
     /// limits still apply.
     pub verified: bool,
+}
+
+/// A TLS handshake, as far as the shield cares, when its ClientHello arrives.
+#[derive(Debug, Clone, Copy)]
+pub struct Handshake<'a> {
+    /// The configured site the SNI names, if any.
+    pub site: Option<&'a str>,
+    pub ja4: &'a str,
+    /// A stack people's browsers use: never judged here.
+    pub browser: bool,
+    /// A stack known not to be a browser: a library, a tool, a bot.
+    pub tool: bool,
 }
 
 /// A request that missed the cache, for `Shield::check_miss`.
@@ -437,6 +453,8 @@ pub struct Shield {
     any_attack: AtomicBool,
     /// Misses with a query string per site and path, for cache busting.
     paths: Cache<u64, Arc<PathMisses>>,
+    /// Handshakes per TLS fingerprint known not to be a browser.
+    fingerprints: Cache<u64, Arc<Bucket>>,
     /// Randomly seeded, so clients cannot make their values collide on purpose.
     hasher: RandomState,
     clock: Mutex<Clock>,
@@ -478,6 +496,7 @@ impl Shield {
             adding_site: Mutex::new(()),
             any_attack: AtomicBool::new(false),
             paths: Cache::new(cap.paths),
+            fingerprints: Cache::new(cap.fingerprints.max(1)),
             hasher: RandomState::new(),
             clock: Mutex::new(Clock {
                 last_ms: 0,
@@ -614,6 +633,38 @@ impl Shield {
         Decision::Challenge {
             reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
         }
+    }
+
+    /// A TLS handshake, when its ClientHello arrives. `Drop` means abort it: the
+    /// client gets no key exchange, and the connection closes.
+    pub fn check_handshake(&self, h: &Handshake, now: Instant) -> Decision {
+        if h.browser || h.ja4.is_empty() {
+            return Decision::Allow;
+        }
+        let now_ms = self.ms(now);
+        let attack = self.any_attack.load(Relaxed);
+        let key = self.hasher.hash_one(h.ja4);
+        if let (Some(rate), true) = (&self.cfg.handshakes.per_tool_fingerprint, h.tool) {
+            let f = if attack { self.cfg.attack.tighten_factor } else { 1.0 };
+            let fresh = || Ok::<_, std::convert::Infallible>(Arc::<Bucket>::default());
+            let Ok(bucket) = self.fingerprints.get_or_insert_with(&key, fresh);
+            if bucket.take(now_ms, rate.per_sec / f, rate.burst / f, 1.0).is_err() {
+                return Decision::Drop { reason: Reason::HandshakeRate };
+            }
+        }
+        if !attack {
+            return Decision::Allow;
+        }
+        // what the requests showed to carry the surge, cut off before it costs a key exchange
+        let site = h.site.and_then(|name| self.sites.load().get(name).cloned()).filter(|s| s.attacking.load(Relaxed));
+        let global = self.global.attacking.load(Relaxed).then_some(&self.global);
+        for scope in [site.as_deref(), global].into_iter().flatten() {
+            let flags = scope.flags.load();
+            if flags.iter().any(|flag| flag.dim == Dimension::Ja4 && flag.key == key && random() > flag.admit) {
+                return Decision::Drop { reason: Reason::AttackJa4 };
+            }
+        }
+        Decision::Allow
     }
 
     /// A request the cache should have answered (a cached file, or something

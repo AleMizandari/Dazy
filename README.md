@@ -119,6 +119,21 @@ Fingerprints and IP reputation are judged together, because each explains the
 other: a foreign TLS stack is innocent behind a corporate gateway and damning
 on a proxy, and a perfect browser fingerprint means little from a datacenter.
 
+## JA4 database
+
+What a TLS client stack is, by its JA4: a browser engine, an HTTP library, a
+command-line tool or a bot. Our own list, in `crates/security/data/ja4.txt`, each
+entry noting where it came from; `ja4_database` in the config adds yours on top.
+Rules see `tls.client.kind` and `tls.client.name`. A stack also counts as a
+browser once the sensor has verified people using it from several networks,
+which covers browsers the list does not know and people behind TLS-inspecting
+proxies.
+
+The shield uses it at the ClientHello, before the key exchange that makes up most
+of a new connection's cost: a stack known not to be a browser gets at most 1000
+handshakes a second from all addresses together, and during an attack a JA4 that
+carries the surge is cut off there, unless browsers use it.
+
 ## IP reputation
 
 Optional (`ip_intel` in the config), backed by [ipgeolocation.io](https://ipgeolocation.io/).

@@ -11,15 +11,19 @@ pub struct ClientInfo {
     pub ja4: String,
     /// Akamai-style HTTP/2 fingerprint; set once the first request arrives.
     pub h2: OnceLock<String>,
+    /// What the JA4 database knows the stack to be.
+    pub known: Option<&'static crate::ja4db::Known>,
 }
 
 impl ClientInfo {
     /// `client_hello` is the handshake message body, without its 4-byte header.
     pub fn from_client_hello(client_hello: &[u8]) -> Option<Self> {
         let hello = Hello::parse(client_hello)?;
+        let ja4 = hello.ja4();
         Some(Self {
             ja3: hello.ja3(),
-            ja4: hello.ja4(),
+            known: crate::ja4db::db().lookup(&ja4),
+            ja4,
             h2: OnceLock::new(),
         })
     }

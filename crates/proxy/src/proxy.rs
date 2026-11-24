@@ -425,6 +425,8 @@ impl WafProxy {
             bot_class: ctx.bot.map_or("", |b| b.class),
             ja3: tls.map_or("", |t| &t.ja3),
             ja4: tls.map_or("", |t| &t.ja4),
+            tls_client_kind: tls.and_then(|t| t.known).map_or("unknown", |k| k.kind.name()),
+            tls_client_name: tls.and_then(|t| t.known).map_or("", |k| &k.name),
             h2_fingerprint: tls.and_then(|t| t.h2.get()).map_or("", |s| s),
             sensor_status: match (&ctx.sensor, &ctx.sid) {
                 (Some(assessment), _) => assessment.outcome.name(),
@@ -838,6 +840,10 @@ impl ProxyHttp for WafProxy {
                 verdict = bot::apply_sensor(verdict, &assessment);
                 ctx.signals.push_str(",sensor-");
                 ctx.signals.push_str(assessment.outcome.name());
+                // a person on a real browser: the TLS stack in front of it is people's
+                if let (waf_security::sensor::Outcome::Clean, true, Some(info), Some(ip)) = (assessment.outcome, assessment.human_input, client_info(session), client_ip) {
+                    waf_security::ja4db::db().seen_with_people(&info.ja4, ip);
+                }
                 ctx.sensor = Some(assessment);
             }
         }

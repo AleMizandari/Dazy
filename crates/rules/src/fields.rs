@@ -33,6 +33,11 @@ pub struct Facts<'a> {
     /// Empty on plain-HTTP connections.
     pub ja3: &'a str,
     pub ja4: &'a str,
+    /// What the JA4 database knows the TLS stack to be: `browser`, `library`,
+    /// `tool`, `bot`, or `unknown` (also on plain HTTP); and its name, e.g.
+    /// `Go crypto/tls (Go 1.27)`, empty when unknown.
+    pub tls_client_kind: &'a str,
+    pub tls_client_name: &'a str,
     /// Empty unless the connection is HTTP/2.
     pub h2_fingerprint: &'a str,
     /// What the browser sensor has established about this visitor: `none` (no
@@ -164,6 +169,8 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "bot.class", ty: bytes, get: |f| text(f.bot_class) },
     FieldDef { name: "tls.ja3", ty: bytes, get: |f| text(f.ja3) },
     FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
+    FieldDef { name: "tls.client.kind", ty: bytes, get: |f| text(f.tls_client_kind) },
+    FieldDef { name: "tls.client.name", ty: bytes, get: |f| text(f.tls_client_name) },
     FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
     FieldDef { name: "sensor.status", ty: bytes, get: |f| text(f.sensor_status) },
     FieldDef { name: "sensor.findings", ty: text_list, get: |f| names(f.sensor_findings) },

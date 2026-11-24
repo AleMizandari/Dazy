@@ -45,6 +45,7 @@ pub struct ShieldConfig {
     /// a single host can rotate through a whole /64 at will, so anything longer is useless.
     pub ipv6_prefix: u8,
     pub connections: ConnectionConfig,
+    pub handshakes: HandshakeConfig,
     pub requests: RequestConfig,
     pub bans: BanConfig,
     pub attack: AttackConfig,
@@ -85,6 +86,7 @@ impl Default for ShieldConfig {
             ipv4_prefix: 24,
             ipv6_prefix: 48,
             connections: ConnectionConfig::default(),
+            handshakes: HandshakeConfig::default(),
             requests: RequestConfig::default(),
             bans: BanConfig::default(),
             attack: AttackConfig::default(),
@@ -123,6 +125,26 @@ impl Default for ConnectionConfig {
             global: None,
             max_open_per_ip: 256,
         }
+    }
+}
+
+/// TLS handshakes, judged when the ClientHello arrives: before the key exchange,
+/// which is most of what a new connection costs. Stacks people's browsers use are
+/// never judged here; neither are clients on the allow list (unknown at this point,
+/// so they count like anyone else).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HandshakeConfig {
+    /// Handshakes per second of one fingerprint known not to be a browser (a
+    /// library, a tool, a bot), from all addresses together: a botnet sharing one
+    /// TLS stack opens connections far faster than honest programs, which keep
+    /// theirs open. `null` turns it off. A quarter of it during an attack.
+    pub per_tool_fingerprint: Option<Rate>,
+}
+
+impl Default for HandshakeConfig {
+    fn default() -> Self {
+        Self { per_tool_fingerprint: Some(Rate::new(1000.0, 5000.0)) }
     }
 }
 
@@ -304,6 +326,8 @@ pub struct CapacityConfig {
     pub sites: usize,
     /// Paths tracked for cache busting.
     pub paths: usize,
+    /// TLS fingerprints tracked for handshake rates.
+    pub fingerprints: usize,
 }
 
 impl Default for CapacityConfig {
@@ -314,6 +338,7 @@ impl Default for CapacityConfig {
             bans: 100_000,
             sites: 256,
             paths: 100_000,
+            fingerprints: 10_000,
         }
     }
 }
@@ -336,6 +361,9 @@ impl ShieldConfig {
         c.per_network.validate("connections.per_network")?;
         if let Some(g) = &c.global {
             g.validate("connections.global")?;
+        }
+        if let Some(rate) = &self.handshakes.per_tool_fingerprint {
+            rate.validate("handshakes.per_tool_fingerprint")?;
         }
         let r = &self.requests;
         r.per_ip.validate("requests.per_ip")?;

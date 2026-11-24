@@ -40,6 +40,11 @@ rules:
   path: config/rules.yaml
   reload_secs: 2                      # 0 = load once at startup
 
+# What TLS client stacks are, by JA4: built in (crates/security/data/ja4.txt), plus
+# this file of your own entries in the same format, which win. Rules see the result
+# as tls.client.kind and tls.client.name.
+# ja4_database: /etc/waf/ja4.txt
+
 # Browser sensor: a script tag added to HTML pages. The script reports raw facts
 # from inside the browser; the proxy checks them against what it saw itself and
 # folds the result into the bot score. Remove this section to turn it off.
@@ -141,6 +146,14 @@ shield:
     per_ip: { per_sec: 20, burst: 60 }   # new connections per second, refused before TLS
     per_network: { per_sec: 200, burst: 600 }   # per /24 (IPv4) or /48 (IPv6)
     max_open_per_ip: 256
+  handshakes:                         # judged at the ClientHello, before the key exchange
+    per_tool_fingerprint: { per_sec: 1000, burst: 5000 }   # handshakes of one JA4 the
+                                      # database knows is not a browser (library, tool,
+                                      # bot), all addresses together; a quarter during an
+                                      # attack. During an attack, a JA4 the heavy hitters
+                                      # flagged is cut off here too, unless browsers use it.
+                                      # Refused handshakes are summed up in the log once a
+                                      # minute, not logged one by one.
   requests:
     per_ip: { per_sec: 50, burst: 250 }  # over this: 429, and repeated offences ban
     per_network: { per_sec: 500, burst: 2500 }

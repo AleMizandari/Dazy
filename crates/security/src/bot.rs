@@ -90,9 +90,13 @@ impl Engine {
     }
 }
 
-/// JA4 cipher-list hashes of common non-browser TLS stacks.
+/// JA4 cipher-list hashes of non-browser TLS stacks that prove a browser claim
+/// false. Narrower than what the JA4 database calls libraries on purpose: OpenSSL's
+/// default list is also what TLS-inspecting proxies and antivirus present on behalf
+/// of the browsers behind them.
 const LIBRARY_CIPHERS: &[&str] = &[
-    "9dc949149365", // Go crypto/tls
+    "9dc949149365", // Go crypto/tls, older Go
+    "f57a46bbacb6", // Go crypto/tls, Go 1.27
     "85036bcba153", // Python ssl
 ];
 
@@ -142,7 +146,10 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     let is_library = LIBRARY_CIPHERS.contains(&ciphers);
 
     let Some(engine) = claimed_engine(ua) else {
-        return if is_library { LIBRARY } else { UNKNOWN };
+        // not claiming a browser, so nothing to protect: whatever the database
+        // knows not to be one counts
+        let not_a_browser = info.and_then(|i| i.known).is_some_and(|k| k.kind != crate::ja4db::Kind::Browser);
+        return if is_library || not_a_browser { LIBRARY } else { UNKNOWN };
     };
     let Some(info) = info else {
         return UNVERIFIED;
@@ -334,12 +341,26 @@ mod tests {
     fn info(ja4: &str, h2: Option<&str>) -> ClientInfo {
         let info = ClientInfo {
             ja4: ja4.into(),
+            known: crate::ja4db::db().lookup(ja4),
             ..Default::default()
         };
         if let Some(h2) = h2 {
             info.h2.set(h2.into()).unwrap();
         }
         info
+    }
+
+    #[test]
+    fn what_the_ja4_database_knows() {
+        const GO_127: &str = "t13d1312h2_f57a46bbacb6_f50d94e863eb";
+        const OPENSSL_3: &str = "t13d1712h1_ab0a1bf427ad_8e6e362c5eac";
+        // today's Go cannot pass for Chrome
+        assert_eq!(classify(Some(CHROME_UA), Some(&info(GO_127, None))), SPOOFED_BROWSER);
+        // OpenSSL could be a proxy or antivirus in front of a real Chrome: not proof
+        assert_eq!(classify(Some(CHROME_UA), Some(&info(OPENSSL_3, None))), TLS_MISMATCH);
+        // a made-up User-Agent on a known library stack is a program
+        assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info(OPENSSL_3, None))), LIBRARY);
+        assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info("t13d1312h2_123456789abc_f50d94e863eb", None))), UNKNOWN);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod filter;
 mod h2_capture;
 mod inject;
 mod hostmap;
+mod logger;
 mod proxy;
 mod services;
 mod tls;
@@ -161,8 +162,23 @@ fn site_name(site: &config::SiteConfig) -> String {
     site.hosts.first().cloned().unwrap_or_else(|| "default".into())
 }
 
+/// Any of a site's hosts names it.
+fn site_hosts(cfg: &Config) -> HostMap<String> {
+    let mut hosts = HostMap::default();
+    for sc in &cfg.sites {
+        for host in &sc.hosts {
+            hosts.insert(host, site_name(sc));
+        }
+    }
+    hosts
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let cfg = Config::load(&cli.config)?;
+    // before the first ClientHello, every one of which is looked up in it
+    if let Some(path) = &cfg.ja4_database {
+        waf_security::ja4db::install(waf_security::ja4db::Ja4Db::with_file(path)?);
+    }
     if !cli.check_ip.is_empty() {
         return check_ips(&cfg, &cli.check_ip);
     }
@@ -357,15 +373,14 @@ fn run(cli: Cli) -> Result<(), String> {
     for addr in &cfg.listeners.http {
         service.add_tcp_with_settings(addr, sock_opt.clone());
     }
+    let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), sites: site_hosts(&cfg) });
     for addr in &cfg.listeners.https {
         let store = cert_store.clone().expect("validated: https requires a certificate");
         let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store)))
             .map_err(|e| format!("tls setup: {e}"))?;
         settings.enable_h2();
-        settings.set_select_certificate_callback(|hello| {
-            tls::on_client_hello(hello);
-            Ok(())
-        });
+        let guard = guard.clone();
+        settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
         service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
     }
     if !cfg.blocked_ips.is_empty() || shield.is_some() {
@@ -386,14 +401,7 @@ fn run(cli: Cli) -> Result<(), String> {
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        // any of a site's hosts names it
-        let mut site_hosts = HostMap::default();
-        for sc in &cfg.sites {
-            for host in &sc.hosts {
-                site_hosts.insert(host, site_name(sc));
-            }
-        }
-        let app = admin::Admin { token, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts }) };
+        let app = admin::Admin { token, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);
@@ -403,7 +411,7 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,pingora_cache::meta=error")).init();
+    logger::init();
     let cli = Cli::parse();
     raise_fd_limit();
     if let Err(e) = run(cli) {

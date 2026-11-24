@@ -2,16 +2,19 @@
 
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
-use log::error;
+use log::{debug, error};
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext;
 use pingora::tls::pkey::{PKey, Private};
-use pingora::tls::ssl::{ClientHello, NameType, Ssl, SslContextBuilder, SslMethod};
+use pingora::tls::ssl::{ClientHello, NameType, SelectCertError, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+use waf_security::ja4db::{self, Kind};
 use waf_security::tls_fingerprint::ClientInfo;
+use waf_shield::{Decision, Handshake, Shield};
 
 type InfoIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
 
@@ -19,10 +22,35 @@ type InfoIndex = boring::ex_data::Index<Ssl, Arc<ClientInfo>>;
 static INFO_INDEX: LazyLock<InfoIndex> =
     LazyLock::new(|| Ssl::new_ex_index().expect("allocate SSL ex_data index"));
 
-/// BoringSSL ClientHello hook: fingerprint and stash the result on the connection.
-pub fn on_client_hello(mut hello: ClientHello<'_>) {
-    if let Some(info) = ClientInfo::from_client_hello(hello.as_bytes()) {
+/// The BoringSSL ClientHello hook: fingerprints the client, and aborts the
+/// handshakes the shield refuses before the key exchange, the expensive part.
+pub struct HandshakeGuard {
+    pub shield: Option<Arc<Shield>>,
+    /// Site name by host, for the SNI.
+    pub sites: HostMap<String>,
+}
+
+impl HandshakeGuard {
+    pub fn on_client_hello(&self, mut hello: ClientHello<'_>) -> Result<(), SelectCertError> {
+        let Some(info) = ClientInfo::from_client_hello(hello.as_bytes()) else {
+            return Ok(());
+        };
+        let sni = hello.servername(NameType::HOST_NAME);
+        debug!("client hello: ja4={} ja3={} sni={}", info.ja4, info.ja3, sni.unwrap_or("-"));
+        if let Some(shield) = &self.shield {
+            let handshake = Handshake {
+                site: sni.and_then(|name| self.sites.get(name)).map(String::as_str),
+                ja4: &info.ja4,
+                browser: ja4db::db().browser_like(&info.ja4),
+                tool: info.known.is_some_and(|known| known.kind != Kind::Browser),
+            };
+            if let Decision::Drop { reason } = shield.check_handshake(&handshake, Instant::now()) {
+                debug!("handshake refused ({}): ja4={} sni={}", reason.as_str(), info.ja4, sni.unwrap_or("-"));
+                return Err(SelectCertError::ERROR);
+            }
+        }
         hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(info));
+        Ok(())
     }
 }
 

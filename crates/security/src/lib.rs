@@ -6,6 +6,7 @@ pub mod bot;
 pub mod challenge;
 pub mod h2_fingerprint;
 pub mod ipintel;
+pub mod ja4db;
 pub mod sensor;
 pub mod tls_fingerprint;
 pub mod ua;

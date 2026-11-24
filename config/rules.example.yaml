@@ -40,6 +40,8 @@
 #   ip.src.is_datacenter  ip.src.is_attacker  ip.src.is_bot  ip.src.is_verified_bot
 #   bot.score (1 = automated, 99 = human)  bot.class
 #   tls.ja3  tls.ja4  http2.fingerprint
+#   tls.client.kind (browser library tool bot unknown)  tls.client.name
+#       what the JA4 database knows the TLS stack to be, e.g. "Go crypto/tls (Go 1.27)"
 #   sensor.status (none pending clean odd suspicious inconsistent automation missing)
 #   any(sensor.findings[*] eq "webdriver")
 #   any(behaviour.findings[*] eq "scanning")

@@ -536,6 +536,57 @@ fn over_plain_http_the_missing_fingerprint_is_nobody_s_to_share() {
     assert!(crowd_during.iter().all(|d| !matches!(d, Decision::Throttle { .. } | Decision::Drop { .. })));
 }
 
+fn handshake(ja4: &'static str, browser: bool, tool: bool) -> Handshake<'static> {
+    Handshake { site: Some("example.com"), ja4, browser, tool }
+}
+
+#[test]
+fn a_tool_s_handshakes_are_limited_by_fingerprint_and_browsers_never() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let go = "t13d1312h2_f57a46bbacb6_f50d94e863eb";
+    let unknown = "t13d1312h2_123456789abc_f50d94e863eb";
+    let chrome = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    // 20 000 handshakes within one second, from anywhere
+    let mut dropped = [0; 3];
+    for i in 0..20_000u64 {
+        let now = sim.at(i / 20);
+        for (n, h) in [handshake(go, false, true), handshake(unknown, false, false), handshake(chrome, true, false)].iter().enumerate() {
+            if !s.check_handshake(h, now).is_allow() {
+                dropped[n] += 1;
+            }
+        }
+    }
+    // the burst of 5000 and 1000 a second get through
+    assert!((13_900..14_100).contains(&dropped[0]), "{dropped:?}");
+    assert_eq!(reason(s.check_handshake(&handshake(go, false, true), sim.at(999))), "handshake-rate");
+    assert_eq!(dropped[1..], [0, 0]);
+    // the bucket refills
+    assert!(s.check_handshake(&handshake(go, false, true), sim.at(10_000)).is_allow());
+}
+
+#[test]
+fn during_an_attack_the_botnet_s_fingerprint_is_cut_off_at_the_handshake() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    let mut rng = Lcg(11);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    let botnet = "t13d1011h2_botnet000000_000000000000";
+    assert!(s.check_handshake(&handshake(botnet, false, false), sim.at(600_000)).is_allow(), "nothing before the attack");
+    mixed(&s, &sim, 600, 60, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    let now = sim.at(660_500);
+    let dropped = (0..1000).filter(|_| !s.check_handshake(&handshake(botnet, false, false), now).is_allow()).count();
+    assert!(dropped >= 950, "{dropped} of 1000 botnet handshakes dropped");
+    // a stack people use is left to the requests, even when it is the botnet's
+    assert!((0..1000).all(|_| s.check_handshake(&handshake(botnet, true, false), now).is_allow()));
+    // and the crowd's own browsers are untouched
+    for ja4 in JA4S {
+        assert!((0..100).all(|_| s.check_handshake(&handshake(ja4, false, false), now).is_allow()), "{ja4}");
+    }
+}
+
 #[test]
 fn flash_crowd_is_challenged_but_nothing_is_singled_out() {
     let sim = Sim::new();
