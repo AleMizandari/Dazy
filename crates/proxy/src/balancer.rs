@@ -46,20 +46,38 @@ impl Balancer {
         })
     }
 
-    /// `None` when no backend is healthy.
+    /// A healthy backend if there is one, else any backend. Health checks fail
+    /// under the very floods the proxy is there to absorb (a backlog of
+    /// connections, a slow answer, no local port to connect from); with none
+    /// healthy, trying one anyway beats refusing every request with a 502, and
+    /// a backend that is really down still fails on its own.
     pub fn select(&self, client_ip: Option<IpAddr>) -> Option<Backend> {
-        // how many candidates to try before giving up on finding a healthy one
-        const TRIES: usize = 256;
         match self {
-            Self::RoundRobin(lb) => lb.select(b"", TRIES),
-            Self::Random(lb) => lb.select(b"", TRIES),
+            Self::RoundRobin(lb) => pick(lb, b""),
+            Self::Random(lb) => pick(lb, b""),
             Self::IpHash(lb) => match client_ip.map(|ip| ip.to_canonical()) {
-                Some(IpAddr::V4(ip)) => lb.select(&ip.octets(), TRIES),
-                Some(IpAddr::V6(ip)) => lb.select(&ip.octets(), TRIES),
-                None => lb.select(b"", TRIES),
+                Some(IpAddr::V4(ip)) => pick(lb, &ip.octets()),
+                Some(IpAddr::V6(ip)) => pick(lb, &ip.octets()),
+                None => pick(lb, b""),
             },
         }
     }
+}
+
+fn pick<S>(lb: &LoadBalancer<S>, key: &[u8]) -> Option<Backend>
+where
+    S: BackendSelection + 'static,
+    S::Iter: BackendIter,
+{
+    // how many candidates to try before giving up on finding a healthy one
+    const TRIES: usize = 256;
+    // one pass, so a fall-back pick still follows the weights
+    let first = std::cell::OnceCell::new();
+    lb.select_with(key, TRIES, |backend, healthy| {
+        first.get_or_init(|| backend.clone());
+        healthy
+    })
+    .or_else(|| first.into_inner())
 }
 
 /// Turns the configured upstreams into backends, resolving host names once at startup.
@@ -186,5 +204,19 @@ mod tests {
         let v4: IpAddr = "9.9.9.9".parse().unwrap();
         let mapped: IpAddr = "::ffff:9.9.9.9".parse().unwrap();
         assert_eq!(balancer.select(Some(v4)), balancer.select(Some(mapped)));
+    }
+
+    #[test]
+    fn with_none_healthy_any_backend_is_tried_and_otherwise_only_healthy_ones() {
+        let lb = Arc::new(build::<RoundRobin>(resolve(&upstreams(THREE_TO_ONE)).unwrap()));
+        let backends: Vec<Backend> = lb.backends().get_backend().iter().cloned().collect();
+        let balancer = Balancer::RoundRobin(lb.clone());
+        // what a failed health check does: the backend is no longer ready
+        lb.backends().set_enable(&backends[0], false);
+        let counts = spread(|_| balancer.select(None), 100);
+        assert_eq!(counts.len(), 1, "only the healthy one: {counts:?}");
+        lb.backends().set_enable(&backends[1], false);
+        let counts = spread(|_| balancer.select(None), 400);
+        assert_eq!((counts[&1001], counts[&1002]), (300, 100));
     }
 }
