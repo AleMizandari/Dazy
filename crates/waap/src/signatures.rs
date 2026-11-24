@@ -114,6 +114,44 @@ fn ignored(v: &Value, what: &str) -> Result<Ignored, String> {
     })
 }
 
+/// Not in the model, which predates them: headers browsers set by themselves,
+/// with a fixed vocabulary or a strict structure. Their values are words such
+/// as `style` or `script` that read like fragments of an attack, so scanning
+/// them blocks real browsers; a value of any other shape is still scanned.
+const BROWSER_HEADERS: &[(&str, &str)] = &[
+    ("sec-fetch-dest", r"^(audio|audioworklet|document|embed|empty|fencedframe|font|frame|iframe|image|json|manifest|object|paintworklet|report|script|serviceworker|sharedworker|style|track|video|webidentity|worker|xslt)$"),
+    ("sec-fetch-mode", r"^(cors|navigate|no-cors|same-origin|websocket)$"),
+    ("sec-fetch-site", r"^(cross-site|same-origin|same-site|none)$"),
+    ("sec-fetch-user", r"^\?[01]$"),
+    ("sec-fetch-storage-access", r"^(none|inactive|active)$"),
+    ("sec-purpose", r"^(prefetch|prerender)(;\s*(prerender|anonymous-client-ip))*$"),
+    ("purpose", r"^(prefetch|prerender)$"),
+    ("priority", r"^(u=[0-7])?(,\s*)?i?$"),
+    ("sec-ch-ua-mobile", r"^\?[01]$"),
+    ("sec-ch-ua-wow64", r"^\?[01]$"),
+    ("sec-ch-ua-platform", r#"^"[A-Za-z0-9 ._-]{0,32}"$"#),
+    ("sec-ch-ua-platform-version", r#"^"[0-9.]{0,24}"$"#),
+    ("sec-ch-ua-arch", r#"^"[A-Za-z0-9_-]{0,16}"$"#),
+    ("sec-ch-ua-bitness", r#"^"[0-9]{0,3}"$"#),
+    ("sec-ch-ua-model", r#"^"[A-Za-z0-9 ._()+-]{0,64}"$"#),
+    ("sec-ch-ua-full-version-list", r#"^("[^"<>\\]{1,64}";\s*v="[0-9.]{1,32}"(,\s*)?){1,8}$"#),
+    ("sec-ch-prefers-color-scheme", r"^(light|dark)$"),
+    ("sec-ch-prefers-reduced-motion", r"^(no-preference|reduce)$"),
+    ("upgrade-insecure-requests", r"^1$"),
+    ("dnt", r"^[01]$"),
+    ("sec-gpc", r"^1$"),
+];
+
+/// The model's header shapes, and the browser headers it has none for.
+fn with_browser_headers(mut headers: Vec<(String, Single)>) -> Result<Vec<(String, Single)>, String> {
+    for (name, shape) in BROWSER_HEADERS {
+        if !headers.iter().any(|(known, _)| known == name) {
+            headers.push((name.to_string(), Single::new(shape)?));
+        }
+    }
+    Ok(headers)
+}
+
 impl Signatures {
     /// Reads the `waap_signatures` object of the model.
     pub fn new(model: &Value) -> Result<Self, String> {
@@ -160,7 +198,8 @@ impl Signatures {
                 .ok_or("model: 'headers_re' is missing or not an object")?
                 .iter()
                 .map(|(name, pattern)| Ok((name.to_ascii_lowercase(), Single::new(pattern.as_str().ok_or("model: 'headers_re' holds a non-string")?)?)))
-                .collect::<Result<_, String>>()?,
+                .collect::<Result<Vec<_>, String>>()
+                .and_then(with_browser_headers)?,
             good_header_name: single("good_header_name_re")?,
             good_header_value: single("good_header_value_re")?,
             user_agent_prefix: single("user_agent_prefix_re")?,

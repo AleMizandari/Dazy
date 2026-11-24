@@ -1109,6 +1109,38 @@ mod tests {
     }
 
     #[test]
+    fn what_browsers_send_by_themselves_is_not_an_attack() {
+        let Some(m) = model() else { return };
+        let t = default_tuning();
+        // Chrome's headers on each kind of request it makes
+        let chrome = [
+            ("Sec-Ch-Ua", r#""Chromium";v="151", "Not)A;Brand";v="24", "Google Chrome";v="151""#),
+            ("Sec-Ch-Ua-Mobile", "?0"),
+            ("Sec-Ch-Ua-Platform", r#""macOS""#),
+            ("Sec-Ch-Ua-Full-Version-List", r#""Chromium";v="151.0.7922.174", "Not)A;Brand";v="24.0.0.0""#),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-User", "?1"),
+            ("Priority", "u=0, i"),
+        ];
+        for dest in ["document", "style", "script", "image", "font", "empty", "iframe", "worker"] {
+            let mut headers = chrome.to_vec();
+            headers.push(("Sec-Fetch-Dest", dest));
+            headers.push(("Sec-Fetch-Mode", if dest == "document" { "navigate" } else { "no-cors" }));
+            let hit = inspect(m, t, "/static/css/app.css", &headers, None);
+            assert!(hit.as_ref().is_none_or(|h| h.location != "header"), "{dest}: {hit:?}");
+        }
+        // the same headers carrying something else are still read
+        for (name, value) in [
+            ("Sec-Fetch-Dest", "<script>alert(document.cookie)</script>"),
+            ("Sec-Ch-Ua-Platform", r#""macOS" onmouseover=alert(1) <svg/onload=alert(1)>"#),
+            ("Priority", "u=1; select password from users--"),
+        ] {
+            let hit = inspect(m, t, "/", &[(name, value)], None);
+            assert!(hit.as_ref().is_some_and(|h| h.location == "header"), "{name}: {value}: {hit:?}");
+        }
+    }
+
+    #[test]
     fn ordinary_requests_pass() {
         let Some(m) = model() else { return };
         let t = default_tuning();
