@@ -88,13 +88,17 @@ pub enum Engine {
 }
 
 impl Engine {
-    /// JA4 cipher-list hash. Set by the TLS library, so it is shared by every browser
-    /// on the engine and stays put across versions. Values from FoxIO's ja4plus-mapping.
-    fn ja4_ciphers(self) -> &'static str {
+    /// JA4 cipher-list hashes. Set by the TLS library, so shared by every browser
+    /// on the engine, and changed only when the engine drops or adds a cipher
+    /// suite. Firefox has, twice: 17 suites, then 16 (seen in 153 ESR), then 15
+    /// (seen in 161), which are the very ones Chromium offers. Where two engines
+    /// share a list, HTTP/2 still tells them apart: see `h2_pseudo_orders`.
+    /// First values from FoxIO's ja4plus-mapping, the rest from our own captures.
+    fn ja4_ciphers(self) -> &'static [&'static str] {
         match self {
-            Engine::Chromium => "8daaf6152771",
-            Engine::Gecko => "5b57614c22b0",
-            Engine::WebKit => "a09f3c656075",
+            Engine::Chromium => &["8daaf6152771"],
+            Engine::Gecko => &["5b57614c22b0", "86a278354501", "8daaf6152771"],
+            Engine::WebKit => &["a09f3c656075"],
         }
     }
 
@@ -182,7 +186,7 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     // Every current browser speaks TLS 1.3 and offers HTTP/2. (Not on the
     // connections it opens for WebSockets: see `check_headers`.)
     let modern = ja4.get(1..3) == Some("13") && ja4.get(8..10) == Some("h2");
-    if !modern || ciphers != engine.ja4_ciphers() {
+    if !modern || !engine.ja4_ciphers().contains(&ciphers) {
         // A stack that verified people were seen using from several networks:
         // what an antivirus or a company's proxy puts in front of their browsers
         return if crate::ja4db::db().people_use(ja4) { CORPORATE_PROXY } else { TLS_MISMATCH };
@@ -243,7 +247,7 @@ pub fn check_headers(identity: Verdict, user_agent: Option<&str>, info: Option<&
         let ja4 = info.map_or("", |i| i.ja4.as_str());
         let browsers = ja4.get(1..3) == Some("13")
             && ja4.get(8..10) == Some("h1")
-            && claimed_engine(user_agent).is_some_and(|engine| ja4.split('_').nth(1) == Some(engine.ja4_ciphers()));
+            && claimed_engine(user_agent).is_some_and(|engine| ja4.split('_').nth(1).is_some_and(|ciphers| engine.ja4_ciphers().contains(&ciphers)));
         return if identity == TLS_MISMATCH && browsers { BROWSER } else { identity };
     }
     if !matches!(identity, TLS_MISMATCH | BROWSER) || !shape.tls || !sends_fetch_metadata(user_agent) {
@@ -433,6 +437,8 @@ mod tests {
     const CHROME_JA4: &str = "t13d1516h2_8daaf6152771_02713d6af862";
     const FIREFOX_JA4: &str = "t13d1715h2_5b57614c22b0_7121afd63204";
     const SAFARI_JA4: &str = "t13d2014h2_a09f3c656075_14788d8d241b";
+    const FIREFOX_153_JA4: &str = "t13d1617h2_86a278354501_3cbfd9057e0d";
+    const FIREFOX_161_JA4: &str = "t13d1517h2_8daaf6152771_3cbfd9057e0d";
     const GO_JA4: &str = "t13d190900_9dc949149365_97f8aa674fd9";
 
     const CHROME_H2: &str = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p";
@@ -532,8 +538,14 @@ mod tests {
         // nor is a WebSocket from another stack, or one that claims another browser
         let other = info("t13d3112h1_e8f1e7e78f70_b26ce05bbdd6", None);
         assert_eq!(check_headers(TLS_MISMATCH, Some(CHROME_UA), Some(&other), handshake, false), TLS_MISMATCH);
-        assert_eq!(check_headers(TLS_MISMATCH, Some(FIREFOX_UA), Some(&wss), handshake, false), TLS_MISMATCH);
+        assert_eq!(check_headers(TLS_MISMATCH, Some(SAFARI_UA), Some(&wss), handshake, false), TLS_MISMATCH);
         assert_eq!(check_headers(SPOOFED_BROWSER, Some(CHROME_UA), Some(&wss), handshake, false), SPOOFED_BROWSER);
+        // Firefox's, as captured from 153 ESR and 161 (it does send fetch metadata with them)
+        for firefox_wss in ["t13d1616h1_86a278354501_e6d2851837fd", "t13d1516h1_8daaf6152771_e6d2851837fd"] {
+            let hello = info(firefox_wss, None);
+            let with = RequestShape { fetch_metadata: true, ..handshake };
+            assert_eq!(check_headers(classify(Some(FIREFOX_UA), Some(&hello)), Some(FIREFOX_UA), Some(&hello), with, false), BROWSER, "{firefox_wss}");
+        }
 
         // an antivirus's stack, once verified people were seen behind it
         let antivirus = "t13d1713h2_aabbccddeeff_112233445566";
@@ -554,6 +566,12 @@ mod tests {
         for (ua, ja4, h2) in [
             (CHROME_UA, CHROME_JA4, CHROME_H2),
             (FIREFOX_UA, FIREFOX_JA4, FIREFOX_H2),
+            // captured 2026-11-25 from Firefox 153 ESR and 161 on Linux
+            (FIREFOX_UA, FIREFOX_153_JA4, FIREFOX_H2),
+            (FIREFOX_UA, FIREFOX_161_JA4, FIREFOX_H2),
+            // and Chromium 156 on Linux, Safari 27 on macOS
+            (CHROME_UA, "t13d1517h2_8daaf6152771_43736b97bd57", CHROME_H2),
+            (SAFARI_UA, "t13d2013h2_a09f3c656075_7f0f34a4126d", SAFARI_H2),
             (SAFARI_UA, SAFARI_JA4, SAFARI_H2),
             (CHROME_IOS_UA, SAFARI_JA4, SAFARI_H2),
         ] {
@@ -579,8 +597,15 @@ mod tests {
         assert_eq!(classify(Some(CHROME_UA), Some(&info(GO_JA4, Some(GO_H2)))), SPOOFED_BROWSER);
         // Chrome's TLS replayed, HTTP/2 still Go's
         assert_eq!(classify(Some(CHROME_UA), Some(&info(CHROME_JA4, Some(GO_H2)))), SPOOFED_BROWSER);
-        // Firefox User-Agent on Chrome's stack
-        assert_eq!(classify(Some(FIREFOX_UA), Some(&info(CHROME_JA4, Some(CHROME_H2)))), TLS_MISMATCH);
+        // Firefox User-Agent on Chrome's stack. Today's Firefox offers the same
+        // cipher suites as Chrome; it still does not speak HTTP/2 like Chrome
+        assert_eq!(classify(Some(FIREFOX_UA), Some(&info(CHROME_JA4, Some(CHROME_H2)))), SPOOFED_BROWSER);
+        // and the other way round, with either of Firefox's lists
+        for firefox in [FIREFOX_JA4, FIREFOX_161_JA4] {
+            assert_eq!(classify(Some(CHROME_UA), Some(&info(firefox, Some(FIREFOX_H2)))), if firefox == FIREFOX_JA4 { TLS_MISMATCH } else { SPOOFED_BROWSER });
+        }
+        // Safari's name on either
+        assert_eq!(classify(Some(SAFARI_UA), Some(&info(FIREFOX_161_JA4, Some(FIREFOX_H2)))), TLS_MISMATCH);
         // "Browser" that only speaks TLS 1.2 or does not offer HTTP/2
         let old = "t12d1516h2_8daaf6152771_02713d6af862";
         let no_h2 = "t13d1516h1_8daaf6152771_02713d6af862";

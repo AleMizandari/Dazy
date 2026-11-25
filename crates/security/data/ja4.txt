@@ -17,9 +17,18 @@
 # browser on iOS). Also used by tools that copy a browser's handshake on purpose.
 *_8daaf6152771_*                         browser  Chromium (BoringSSL)
 *_5b57614c22b0_*                         browser  Firefox (NSS)
+# Firefox has since dropped cipher suites. Observed 2026-11-25 on Linux (Debian
+# 13, in Docker): 153 ESR offers 16; 161 offers 15, the same as Chromium, so
+# its cipher hash is Chromium's and only the rest of the fingerprint is its own.
+*_86a278354501_*                         browser  Firefox (NSS, 153 ESR)
+*_8daaf6152771_3cbfd9057e0d              browser  Firefox (NSS, 161)
+*_8daaf6152771_e6d2851837fd              browser  Firefox (NSS, 161), WebSocket
 *_a09f3c656075_*                         browser  Safari / WebKit (Apple TLS)
 # observed 2026-11-24: Chrome 1xx headless, macOS
 t13d1516h2_8daaf6152771_806a8c22fdea     browser  Chrome
+# observed 2026-11-25: Chromium 156 on Linux; Safari 27 on macOS
+t13d1517h2_8daaf6152771_43736b97bd57     browser  Chromium (Linux)
+t13d2013h2_a09f3c656075_7f0f34a4126d     browser  Safari
 
 # Libraries. Observed 2026-11-24 on macOS unless noted.
 *_f57a46bbacb6_*                         library  Go crypto/tls (Go 1.27)

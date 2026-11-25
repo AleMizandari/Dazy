@@ -128,6 +128,13 @@ The score checks the `User-Agent` against the TLS and HTTP/2 layers: a client
 that says "Chrome" must also handshake and speak HTTP/2 like Chrome. Nothing is
 blocked yet; the verdict is only forwarded and logged.
 
+What each engine's handshake looks like changes when a browser drops or adds
+cipher suites: Firefox did between 153 ESR and 161, and now offers the same ones
+as Chrome, so only HTTP/2 tells the two apart. A browser the list does not know
+yet scores as `tls-mismatch`, so the list (`Engine::ja4_ciphers` in `bot.rs`,
+`crates/security/data/ja4.txt`) has to follow the browsers: check it against
+current Chrome, Firefox (release and ESR) and Safari whenever they release.
+
 A browser claim is also held against the headers browsers add by themselves
 (`Sec-Fetch-*`: Chrome from 80, Firefox from 90, Safari from 17, over HTTPS).
 An antivirus or a company's proxy changes the TLS stack and leaves them alone,
