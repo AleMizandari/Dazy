@@ -83,8 +83,11 @@ pub struct Ctx {
     cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
     cache_bypass: Option<&'static str>,
-    /// The client carries a challenge pass (as the shield was told).
+    /// The client has proven itself to the shield: by its challenge pass or,
+    /// during an attack, by what the sensor saw of it.
     verified: bool,
+    /// The client carries a challenge pass.
+    has_pass: bool,
     bot: Option<Verdict>,
     /// This request as the client's behaviour record took it.
     behaviour: Option<behaviour::Observed>,
@@ -263,7 +266,8 @@ impl WafProxy {
                     if reply.passed {
                         ctx.action = Some("challenge-passed");
                         let host = strip_port(request_host(session.req_header()).unwrap_or(""));
-                        let pass = sensor.challenge().pass_cookie(host, &view.ja4, &view.user_agent, view.ssl);
+                        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+                        let pass = sensor.challenge().pass_cookie(host, client_ip, &view.ja4, &view.user_agent, view.ssl);
                         headers.push((http::header::SET_COOKIE, pass));
                     }
                     respond(session, 200, &headers, reply.body.into()).await
@@ -501,6 +505,7 @@ impl WafProxy {
         let sensor_findings: Vec<&str> = ctx.sensor.iter().flat_map(Assessment::finding_names).collect();
         let behaviour_findings: Vec<&str> = ctx.behaviour.iter().flat_map(|o| o.findings.names()).collect();
         let waf = ctx.waf.clone();
+        let has_pass = ctx.has_pass;
         let waf_attack_types: Vec<&str> = waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
         let facts = Facts {
             host: strip_port(request_host(req).unwrap_or("")),
@@ -574,11 +579,7 @@ impl WafProxy {
                     Flow::Continue
                 }
                 Action::Challenge(mode) => {
-                    let passed = self
-                        .sensor
-                        .as_ref()
-                        .is_some_and(|s| s.challenge().has_pass(facts.cookie, facts.host, facts.ja4, facts.user_agent));
-                    if passed {
+                    if has_pass {
                         Flow::Continue
                     } else {
                         outcome = Some(Outcome::Challenge(*mode));
@@ -806,6 +807,30 @@ fn visitor(ctx: &Ctx) -> &'static str {
     }
 }
 
+/// The headers the proxy itself sets for the origin, lowercase.
+const OWN_HEADERS: [&str; 14] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-proto",
+    "x-bot-sensor",
+    "x-waf-rules",
+    "x-ip-country",
+    "x-ip-asn",
+    "x-ip-threat",
+    "x-bot-score",
+    "x-bot-class",
+    "x-bot-signals",
+    "x-ja3",
+    "x-ja4",
+    "x-h2-fingerprint",
+];
+
+/// Whether a header name (lowercase, as HTTP libraries keep them) is one of
+/// the proxy's own written with `_` for some of its `-`.
+fn spelled_like_ours(name: &str) -> bool {
+    name.contains('_') && OWN_HEADERS.iter().any(|own| own.len() == name.len() && own.bytes().zip(name.bytes()).all(|(o, n)| o == n || (o == b'-' && n == b'_')))
+}
+
 /// A page someone navigates to, as opposed to what a page loads.
 fn is_page(req: &RequestHeader) -> bool {
     let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -954,7 +979,12 @@ impl ProxyHttp for WafProxy {
             // an attack they go through if they come from a browser the script
             // ran in, such as a tab opened before it.
             let page = is_page(req);
-            ctx.verified = sensor.challenge().has_pass(&cookies, strip_port(request_host(req).unwrap_or("")), ja4, user_agent)
+            // The pass spares its holder the rules' challenge. What it spares it of
+            // the shield's measures against a flood is counted, once per request:
+            // a pass used faster than one browser would is a pass handed round.
+            let (checks, host) = (sensor.challenge(), strip_port(request_host(req).unwrap_or("")));
+            ctx.has_pass = checks.has_pass(&cookies, host, client_ip, ja4, user_agent);
+            ctx.verified = (ctx.has_pass && checks.use_pass(&cookies, host, client_ip, ja4, user_agent))
                 || (attack
                     && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, ja4, user_agent) || (!page && sensor.runs_in(sid, ja4, user_agent))));
         }
@@ -1012,7 +1042,9 @@ impl ProxyHttp for WafProxy {
         }
         // The view from inside the browser, for pages people visit
         if let (Some(sensor), Some(sid), false) = (&self.sensor, &ctx.sid, is_api) {
-            if let Some(assessment) = sensor.assess(sid) {
+            let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
+            let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if let Some(assessment) = sensor.assess(sid, ja4, user_agent) {
                 verdict = bot::apply_sensor(verdict, &assessment);
                 ctx.signals.push_str(",sensor-");
                 ctx.signals.push_str(assessment.outcome.name());
@@ -1461,6 +1493,13 @@ impl ProxyHttp for WafProxy {
                 upstream_request.remove_header(*name);
             }
         }
+        // What the proxy tells the origin under these names is overwritten or
+        // removed below. Their spellings with `_` are not, and CGI, WSGI and Rack
+        // read `X_Bot_Score` as the same variable as `X-Bot-Score`: those go.
+        let disguised: Vec<http::HeaderName> = upstream_request.headers.keys().filter(|name| spelled_like_ours(name.as_str())).cloned().collect();
+        for name in &disguised {
+            upstream_request.remove_header(name);
+        }
         // We are the edge: client-supplied forwarding headers are untrusted and get overwritten.
         if let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()) {
             let ip = ip.to_string();
@@ -1557,5 +1596,22 @@ impl ProxyHttp for WafProxy {
             info.and_then(|i| i.h2.get()).map_or("-", |s| s),
             e.map(|e| e.to_string()).unwrap_or_default(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underscore_spellings_of_our_headers_are_recognised() {
+        for name in ["x_bot_score", "x-bot_score", "x_forwarded_for", "x_real-ip", "x_ja4", "x_h2_fingerprint"] {
+            assert!(spelled_like_ours(name), "{name}");
+        }
+        // ours as we write them are overwritten or removed where they are set;
+        // anyone else's headers are theirs, underscores or not
+        for name in ["x-bot-score", "x-forwarded-for", "x_api_key", "sm_user", "x_bot_scores", "xxbot_score", "x_forwarded_host", ""] {
+            assert!(!spelled_like_ours(name), "{name}");
+        }
     }
 }

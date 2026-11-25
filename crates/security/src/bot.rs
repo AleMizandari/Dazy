@@ -154,7 +154,11 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     let Some(info) = info else {
         return UNVERIFIED;
     };
-    if is_library {
+    // A command-line tool's stack (curl, wget) is nothing a proxy or antivirus
+    // puts in front of a browser: the claim is false. What the database calls
+    // a library is not held against it here, see `LIBRARY_CIPHERS`.
+    let is_tool = info.known.is_some_and(|k| k.kind == crate::ja4db::Kind::Tool);
+    if is_library || is_tool {
         return SPOOFED_BROWSER;
     }
     // Every current browser speaks TLS 1.3 and offers HTTP/2
@@ -358,6 +362,16 @@ mod tests {
         assert_eq!(classify(Some(CHROME_UA), Some(&info(GO_127, None))), SPOOFED_BROWSER);
         // OpenSSL could be a proxy or antivirus in front of a real Chrome: not proof
         assert_eq!(classify(Some(CHROME_UA), Some(&info(OPENSSL_3, None))), TLS_MISMATCH);
+        // curl and wget with a browser's name are not a browser behind anything
+        for tool in ["t13d4907h2_0d8feac7bc37_7395dae3b2f3", "t13d4906h2_0d8feac7bc37_000000000000", "t13d761100_13e0e9e1c501_000000000000"] {
+            assert_eq!(classify(Some(CHROME_UA), Some(&info(tool, None))), SPOOFED_BROWSER, "{tool}");
+            assert_eq!(classify(Some(FIREFOX_UA), Some(&info(tool, None))), SPOOFED_BROWSER, "{tool}");
+            // saying what they are stays honest automation
+            assert_eq!(classify(Some("curl/8.7.1"), Some(&info(tool, None))), DECLARED_BOT);
+            assert_eq!(classify_api(Some("curl/8.7.1"), Some(&info(tool, None))), API_CLIENT);
+        }
+        // a stack nobody knows is still only a mismatch
+        assert_eq!(classify(Some(CHROME_UA), Some(&info("t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", None))), TLS_MISMATCH);
         // a made-up User-Agent on a known library stack is a program
         assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info(OPENSSL_3, None))), LIBRARY);
         assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info("t13d1312h2_123456789abc_f50d94e863eb", None))), UNKNOWN);

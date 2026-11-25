@@ -20,6 +20,10 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PASS_COOKIE: &str = "__waf_pass";
+/// The pass of a client that came over IPv6. A browser that reaches the site
+/// over both families holds one of each, instead of losing its only pass every
+/// time it switches.
+pub const PASS_COOKIE_V6: &str = "__waf_pass6";
 /// Puzzles per proof of work. Several small ones take a far more predictable time
 /// than one large one, so an unlucky visitor does not wait ten times longer.
 pub const PUZZLES: usize = 8;
@@ -174,7 +178,26 @@ pub struct Challenge {
     clients: Cache<u64, Client>,
     /// Scripts each client may still fetch, and when that was worked out.
     scripts: Cache<u64, (f64, Instant)>,
+    /// Requests each pass may still make, and when that was worked out.
+    passes: Cache<u64, (f64, Instant)>,
     hasher: RandomState,
+}
+
+/// Requests one pass is good for: what one browser makes, and no more than
+/// the shield lets one address make. A pass handed round within its network
+/// is worth one client, not many.
+const PASS_PER_SEC: f64 = 50.0;
+const PASS_BURST: f64 = 250.0;
+
+/// The network a pass is good in, and the cookie that carries it: an IPv4 /24,
+/// or an IPv6 /64, which is one subscriber. Wide enough for an address that
+/// changes within its provider's block, too narrow to share across a botnet.
+fn pass_network(ip: Option<IpAddr>) -> (u128, &'static str) {
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(v4)) => (u128::from(v4.to_ipv6_mapped()) & (!0u128 << 8), PASS_COOKIE),
+        Some(IpAddr::V6(v6)) => (u128::from(v6) & (!0u128 << 64), PASS_COOKIE_V6),
+        None => (0, PASS_COOKIE),
+    }
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -205,6 +228,7 @@ impl Challenge {
             cfg: cfg.clone(),
             clients: Cache::new(cfg.max_clients.max(1)),
             scripts: Cache::new(cfg.max_clients.max(1)),
+            passes: Cache::new(cfg.max_clients.max(1)),
             hasher: RandomState::new(),
         })
     }
@@ -395,10 +419,10 @@ impl Challenge {
         Some(Step::Retry)
     }
 
-    fn pass_tag(&self, expires: u64, host: &str, ja4: &str, user_agent: &str) -> [u8; 32] {
+    fn pass_tag(&self, expires: u64, host: &str, network: u128, ja4: &str, user_agent: &str) -> [u8; 32] {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.secret).expect("any key length");
         mac.update(b"pass");
-        for part in [&expires.to_be_bytes()[..], host.as_bytes(), tls_stack(ja4).as_bytes(), user_agent.as_bytes()] {
+        for part in [&expires.to_be_bytes()[..], host.as_bytes(), &network.to_be_bytes(), tls_stack(ja4).as_bytes(), user_agent.as_bytes()] {
             // length-prefixed, so two different splits can never collide
             mac.update(&(part.len() as u32).to_be_bytes());
             mac.update(part);
@@ -406,30 +430,49 @@ impl Challenge {
         mac.finalize().into_bytes().into()
     }
 
-    /// The `Set-Cookie` value for a client that passed, valid on this host only.
-    pub fn pass_cookie(&self, host: &str, ja4: &str, user_agent: &str, secure: bool) -> String {
+    /// The `Set-Cookie` value for a client that passed: valid on this host, from
+    /// this client's network, for its TLS stack and User-Agent.
+    pub fn pass_cookie(&self, host: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str, secure: bool) -> String {
         let expires = now_secs() + self.cfg.pass_secs;
-        let tag = B64.encode(&self.pass_tag(expires, &host.to_ascii_lowercase(), ja4, user_agent)[..16]);
+        let (network, name) = pass_network(ip);
+        let tag = B64.encode(&self.pass_tag(expires, &host.to_ascii_lowercase(), network, ja4, user_agent)[..16]);
         let secure = if secure { "; Secure" } else { "" };
-        format!("{PASS_COOKIE}={expires}.{tag}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", self.cfg.pass_secs)
+        format!("{name}={expires}.{tag}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}", self.cfg.pass_secs)
+    }
+
+    /// The pass in the request's cookies, if it is ours, current, and was given
+    /// to this client for this host: what tells it from every other pass.
+    fn pass(&self, cookies: &str, host: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> Option<u64> {
+        let (network, name) = pass_network(ip);
+        let value = cookies.split(';').find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))?;
+        let (expires, tag) = value.split_once('.')?;
+        let (Ok(expires), Ok(tag)) = (expires.parse::<u64>(), B64.decode(tag)) else {
+            return None;
+        };
+        let expected = self.pass_tag(expires, &host.to_ascii_lowercase(), network, ja4, user_agent);
+        // compared without stopping at the first difference
+        let same = tag.len() == 16 && tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        (same && expires > now_secs()).then(|| self.hasher.hash_one(&expected[..16]))
     }
 
     /// Whether the request's cookies hold a pass that is ours, current, and was
     /// given to this client for this host.
-    pub fn has_pass(&self, cookies: &str, host: &str, ja4: &str, user_agent: &str) -> bool {
-        let Some(value) = cookies.split(';').find_map(|c| c.trim().strip_prefix(PASS_COOKIE)?.strip_prefix('=')) else {
+    pub fn has_pass(&self, cookies: &str, host: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> bool {
+        self.pass(cookies, host, ip, ja4, user_agent).is_some()
+    }
+
+    /// [`Self::has_pass`] for a request that is to go through on its pass: it
+    /// counts against what one pass is good for, and a pass used faster than
+    /// one browser would is not honoured until it slows down. Once per request.
+    pub fn use_pass(&self, cookies: &str, host: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> bool {
+        let Some(pass) = self.pass(cookies, host, ip, ja4, user_agent) else {
             return false;
         };
-        let Some((expires, tag)) = value.split_once('.') else {
-            return false;
-        };
-        let (Ok(expires), Ok(tag)) = (expires.parse::<u64>(), B64.decode(tag)) else {
-            return false;
-        };
-        let expected = self.pass_tag(expires, &host.to_ascii_lowercase(), ja4, user_agent);
-        // compared without stopping at the first difference
-        let same = tag.len() == 16 && tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-        same && expires > now_secs()
+        let now = Instant::now();
+        let (left, at) = self.passes.get(&pass).unwrap_or((PASS_BURST, now));
+        let left = (left + now.duration_since(at).as_secs_f64() * PASS_PER_SEC).min(PASS_BURST);
+        self.passes.insert(pass, (if left < 1.0 { left } else { left - 1.0 }, now));
+        left >= 1.0
     }
 
     /// The page shown instead of the site. With the address of its script it runs
@@ -705,27 +748,74 @@ mod tests {
     }
 
     #[test]
-    fn pass_is_bound_to_client_and_host() {
+    fn pass_is_bound_to_client_network_and_host() {
         let c = challenge();
-        let set = c.pass_cookie("Example.com", JA4, UA, true);
-        assert!(set.ends_with("; Path=/; Max-Age=1800; HttpOnly; SameSite=Lax; Secure"));
+        let home: Option<IpAddr> = "203.0.113.20".parse().ok();
+        let set = c.pass_cookie("Example.com", home, JA4, UA, true);
+        assert!(set.starts_with("__waf_pass=") && set.ends_with("; Path=/; Max-Age=1800; HttpOnly; SameSite=Lax; Secure"));
         let cookies = format!("other=1; {}", set.split(';').next().unwrap());
-        assert!(c.has_pass(&cookies, "example.com", JA4, UA));
+        assert!(c.has_pass(&cookies, "example.com", home, JA4, UA));
         // same browser on a resumed connection: only the last JA4 part differs
-        assert!(c.has_pass(&cookies, "example.com", "t13d1516h2_8daaf6152771_d8a2da3f94cd", UA));
-        assert!(!c.has_pass(&cookies, "other.example", JA4, UA));
-        assert!(!c.has_pass(&cookies, "example.com", "t13d1516h2_9dc949149365_97f8aa674fd9", UA));
-        assert!(!c.has_pass(&cookies, "example.com", JA4, "curl/8.0"));
-        assert!(!c.has_pass("other=1", "example.com", JA4, UA));
+        assert!(c.has_pass(&cookies, "example.com", home, "t13d1516h2_8daaf6152771_d8a2da3f94cd", UA));
+        // its address changed within its provider's block
+        assert!(c.has_pass(&cookies, "example.com", "203.0.113.250".parse().ok(), JA4, UA));
+        // the cookie copied to a machine elsewhere
+        assert!(!c.has_pass(&cookies, "example.com", "203.0.114.20".parse().ok(), JA4, UA));
+        assert!(!c.has_pass(&cookies, "example.com", "2001:db8::1".parse().ok(), JA4, UA));
+        assert!(!c.has_pass(&cookies, "other.example", home, JA4, UA));
+        assert!(!c.has_pass(&cookies, "example.com", home, "t13d1516h2_9dc949149365_97f8aa674fd9", UA));
+        assert!(!c.has_pass(&cookies, "example.com", home, JA4, "curl/8.0"));
+        assert!(!c.has_pass("other=1", "example.com", home, JA4, UA));
 
         // a later expiry needs a new signature
         let (expires, tag) = cookies.rsplit_once('=').unwrap().1.split_once('.').unwrap();
         let forged = format!("{PASS_COOKIE}={}.{tag}", expires.parse::<u64>().unwrap() + 1);
-        assert!(!c.has_pass(&forged, "example.com", JA4, UA));
+        assert!(!c.has_pass(&forged, "example.com", home, JA4, UA));
         // and an expired one is refused
         let old = now_secs() - 1;
-        let tag = B64.encode(&c.pass_tag(old, "example.com", JA4, UA)[..16]);
-        assert!(!c.has_pass(&format!("{PASS_COOKIE}={old}.{tag}"), "example.com", JA4, UA));
+        let (network, _) = pass_network(home);
+        let tag = B64.encode(&c.pass_tag(old, "example.com", network, JA4, UA)[..16]);
+        assert!(!c.has_pass(&format!("{PASS_COOKIE}={old}.{tag}"), "example.com", home, JA4, UA));
+    }
+
+    #[test]
+    fn a_browser_on_both_address_families_keeps_a_pass_for_each() {
+        let c = challenge();
+        let v4: Option<IpAddr> = "203.0.113.20".parse().ok();
+        let v6: Option<IpAddr> = "2001:db8:1:2:aaaa::1".parse().ok();
+        let first = c.pass_cookie("example.com", v4, JA4, UA, true);
+        let second = c.pass_cookie("example.com", v6, JA4, UA, true);
+        assert!(second.starts_with("__waf_pass6="));
+        // the browser now holds both, and switching back and forth costs nothing
+        let cookies = format!("{}; {}", first.split(';').next().unwrap(), second.split(';').next().unwrap());
+        assert!(c.has_pass(&cookies, "example.com", v4, JA4, UA) && c.has_pass(&cookies, "example.com", v6, JA4, UA));
+        // IPv6: the subscriber's /64, whatever the address within it; not the next one
+        assert!(c.has_pass(&cookies, "example.com", "2001:db8:1:2:bbbb::9".parse().ok(), JA4, UA));
+        assert!(!c.has_pass(&cookies, "example.com", "2001:db8:1:3::1".parse().ok(), JA4, UA));
+        // an IPv4-mapped address is the IPv4 one
+        assert!(c.has_pass(&cookies, "example.com", "::ffff:203.0.113.99".parse().ok(), JA4, UA));
+    }
+
+    #[test]
+    fn a_pass_is_good_for_one_browser_s_worth_of_requests() {
+        let c = challenge();
+        let ip: Option<IpAddr> = "203.0.113.20".parse().ok();
+        let cookies = c.pass_cookie("example.com", ip, JA4, UA, true);
+        let cookies = cookies.split(';').next().unwrap();
+        // shared by a flood within its network: the burst, then no more
+        let honoured = (0..2000).filter(|_| c.use_pass(cookies, "example.com", ip, JA4, UA)).count();
+        assert!((PASS_BURST as usize..PASS_BURST as usize + 5).contains(&honoured), "{honoured}");
+        // it is still a pass, and is honoured again once it is used like one
+        assert!(c.has_pass(cookies, "example.com", ip, JA4, UA));
+        let pass = c.pass(cookies, "example.com", ip, JA4, UA).unwrap();
+        c.passes.insert(pass, (0.0, Instant::now() - Duration::from_secs(1)));
+        let honoured = (0..200).filter(|_| c.use_pass(cookies, "example.com", ip, JA4, UA)).count();
+        assert!((PASS_PER_SEC as usize..PASS_PER_SEC as usize + 5).contains(&honoured), "{honoured}");
+        // someone else's pass is not affected, nor is having none
+        let other: Option<IpAddr> = "198.51.100.7".parse().ok();
+        let theirs = c.pass_cookie("example.com", other, JA4, UA, true);
+        assert!(c.use_pass(theirs.split(';').next().unwrap(), "example.com", other, JA4, UA));
+        assert!(!c.use_pass("other=1", "example.com", ip, JA4, UA));
     }
 
     #[test]

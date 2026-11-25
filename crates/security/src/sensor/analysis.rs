@@ -358,11 +358,22 @@ pub struct Analysis {
     pub touch_device: bool,
 }
 
+/// What every browser can say about itself, and the script always sends: a
+/// first report without it was not written by the script.
+fn has_core_signals(s: &Value) -> bool {
+    text(s, &["userAgent"]).is_some_and(|ua| !ua.is_empty() && !missing(ua))
+        && text(s, &["platform"]).is_some()
+        && num(s, &["etsl"]).is_some()
+        && ["screen", "navigator", "languages"].iter().all(|part| s[part].is_object())
+}
+
 /// Everything a single report says. Later reports of a page carry no signals, so
-/// what the first one established about the device is passed back in.
-pub fn analyze(report: &Value, view: &ServerView, known_touch_device: bool) -> Analysis {
+/// what the first one established about the device is passed back in. `first`:
+/// this is the page's first report, the one that has to carry the signals.
+pub fn analyze(report: &Value, view: &ServerView, known_touch_device: bool, first: bool) -> Analysis {
     let mut f = Findings(Vec::new());
     let signals = &report["signals"];
+    f.add(first && !has_core_signals(signals), "signals-missing", Automation, Strong);
     if signals.is_object() {
         identity(&mut f, signals, view);
         automation(&mut f, signals);

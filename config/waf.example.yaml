@@ -58,8 +58,12 @@ sensor:
   grace_secs: 15                      # time allowed to report before silence counts
   interval_ms: 30000                  # heartbeat from an open page
   max_sessions: 500000
+  session_secs: 21600                 # what a browser reported is believed this long after
+                                      # its last report; then it is measured again
   challenge:                          # the page served by the `challenge` rule action
-    pass_secs: 1800                   # how long a passed check lasts
+    pass_secs: 1800                   # how long a passed check lasts. The pass is good for
+                                      # the browser that earned it (TLS stack, User-Agent),
+                                      # from its network (IPv4 /24, IPv6 /64), on this host
     base_bits: 19                     # proof-of-work size for an unsuspicious client:
                                       # 8 puzzles of 2^bits hashes, about 1 s on a fast
                                       # laptop. One more bit doubles the time. Low bot

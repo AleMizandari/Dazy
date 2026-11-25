@@ -30,6 +30,9 @@ pub const CONFIG_MARKER: &str = "%%WAF_SENSOR_CONFIG%%";
 pub const COOKIE_NAME: &str = "__waf_sid";
 /// Pages of one visitor that can report at the same time (open tabs).
 const MAX_PAGES: usize = 4;
+/// Clients one visitor's reports are remembered from: a browser, and the same
+/// browser after an update changed its User-Agent.
+const MAX_CLIENTS: usize = 4;
 /// Reports are a few kilobytes; anything much larger is not from the script.
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
 
@@ -46,6 +49,10 @@ pub struct SensorConfig {
     pub interval_ms: u64,
     /// Visitors tracked in memory.
     pub max_sessions: usize,
+    /// How long what a visitor's browser reported stays believed after its last
+    /// report. Open pages keep reporting; a visitor back after longer is
+    /// measured again, which takes one page load.
+    pub session_secs: u64,
     /// The check served by the `challenge` rule action.
     pub challenge: ChallengeConfig,
 }
@@ -57,6 +64,7 @@ impl Default for SensorConfig {
             grace_secs: 15,
             interval_ms: 30_000,
             max_sessions: 500_000,
+            session_secs: 6 * 3600,
             challenge: ChallengeConfig::default(),
         }
     }
@@ -147,6 +155,10 @@ struct Session {
     findings: Vec<Finding>,
     human_input: bool,
     reports: u32,
+    last_report: Option<Instant>,
+    /// The clients (TLS stack and User-Agent) whose own pages reported: what
+    /// the reports say holds for them, not for whoever else shows the cookie.
+    clients: Vec<u64>,
 }
 
 impl Session {
@@ -160,6 +172,15 @@ impl Session {
             findings: Vec::new(),
             human_input: false,
             reports: 0,
+            last_report: None,
+            clients: Vec::new(),
+        }
+    }
+
+    /// Forgets reports older than `ttl`: the visitor starts over.
+    fn expire(&mut self, ttl: Duration) {
+        if self.last_report.is_some_and(|at| at.elapsed() > ttl) {
+            *self = Session::new();
         }
     }
 }
@@ -190,6 +211,7 @@ pub struct Sensor {
     sessions: Cache<String, Arc<Mutex<Session>>>,
     hasher: RandomState,
     grace: Duration,
+    session_ttl: Duration,
     interval_ms: u64,
     variants: Vec<Variant>,
 }
@@ -270,6 +292,7 @@ impl Sensor {
             sessions: Cache::new(cfg.max_sessions.max(1)),
             hasher: RandomState::new(),
             grace: Duration::from_secs(cfg.grace_secs),
+            session_ttl: Duration::from_secs(cfg.session_secs),
             interval_ms: cfg.interval_ms,
             variants,
         })
@@ -350,7 +373,8 @@ impl Sensor {
         let Some(session) = self.sessions.get(sid) else {
             return false;
         };
-        let s = session.lock().unwrap();
+        let mut s = session.lock().unwrap();
+        s.expire(self.session_ttl);
         if s.reports == 0 || (person && !s.human_input) || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
             return false;
         }
@@ -399,6 +423,7 @@ impl Sensor {
 
         let session = self.session(sid);
         let mut s = session.lock().unwrap();
+        s.expire(self.session_ttl);
         s.scripts_served += 1;
         s.first_script.get_or_insert_with(Instant::now);
         if s.pages.len() >= MAX_PAGES {
@@ -432,6 +457,7 @@ impl Sensor {
         }
         let session = self.sessions.get(sid).ok_or(Rejected::UnknownSession)?;
         let mut s = session.lock().unwrap();
+        s.expire(self.session_ttl);
 
         // Two layers: the session's key for this report on the outside, and inside it
         // the key of the script build that page was given. The nonce is in the sealed
@@ -457,15 +483,26 @@ impl Sensor {
         if report["seq"].as_u64() != Some(seq as u64) || report["nonce"].as_str() != Some(page.nonce.as_str()) {
             return Err(Rejected::Malformed);
         }
+        // a page's first report is the one that carries what the browser is
+        let first = page.last_seq == 0;
         page.last_seq = seq;
 
-        let result = analysis::analyze(&report, view, page.touch_device);
+        let result = analysis::analyze(&report, view, page.touch_device, first);
         page.touch_device = result.touch_device;
-        let moved = page.served_to != self.served_to(view);
+        let client = page.served_to;
+        let moved = client != self.served_to(view);
         let next_key = self.report_key(sid, &page.nonce, seq + 1);
 
         s.reports += 1;
+        s.last_report = Some(Instant::now());
         s.human_input |= result.human_input;
+        // the client this page was served to and reported from is now measured
+        if !moved && !s.clients.contains(&client) {
+            if s.clients.len() >= MAX_CLIENTS {
+                s.clients.remove(0);
+            }
+            s.clients.push(client);
+        }
         for finding in result.findings {
             if !s.findings.iter().any(|f| f.name == finding.name) {
                 s.findings.push(finding);
@@ -511,13 +548,21 @@ impl Sensor {
         Ok(Reply { body: reply.to_string(), passed })
     }
 
-    /// What is known about a visitor right now. `None` while there is nothing to say:
-    /// a new visitor, or one still within the time allowed to report.
-    pub fn assess(&self, sid: &str) -> Option<Assessment> {
+    /// What is known about a visitor right now, for a request from the client
+    /// with this TLS fingerprint and User-Agent. `None` while there is nothing
+    /// to say: a new visitor, or one still within the time allowed to report.
+    ///
+    /// What the reports found wrong counts against whoever shows the visitor's
+    /// cookie. That they found nothing wrong counts only for a client whose own
+    /// pages reported: the cookie copied to another client carries no trust.
+    pub fn assess(&self, sid: &str, ja4: &str, user_agent: &str) -> Option<Assessment> {
         let session = self.sessions.get(sid)?;
-        let s = session.lock().unwrap();
+        let mut s = session.lock().unwrap();
+        s.expire(self.session_ttl);
         if s.reports > 0 {
-            return Some(Assessment::from_findings(s.findings.clone(), s.human_input));
+            let measured = s.clients.contains(&self.client(ja4, user_agent));
+            let assessment = Assessment::from_findings(s.findings.clone(), measured && s.human_input);
+            return (measured || assessment.outcome != Outcome::Clean).then_some(assessment);
         }
         // Fetching the script twice without ever running it, or loading page after page
         // without fetching it at all, is not how a browser behaves. One miss is allowed:

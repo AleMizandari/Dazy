@@ -49,6 +49,14 @@ seen using the page), `suspicious-client`, `inconsistent-client` (3),
 never runs the script. Findings reach the backend in `X-Bot-Sensor` and rules as
 `sensor.status` and `sensor.findings`. API endpoints are left alone.
 
+Trust stays with the client that earned it. A clean verdict counts only for the
+browser whose own pages reported (its TLS stack and User-Agent), for six hours
+after its last report: the visitor cookie copied to another client carries
+nothing over, while what was found wrong follows the cookie. A page's first
+report must carry what every browser can say about itself; one that does not was
+not written by the script, and counts as automation. The challenge pass is bound
+the same way, and to the client's network (IPv4 /24, IPv6 /64).
+
 ```sh
 cd sensor && npm install && npm run build
 ```
