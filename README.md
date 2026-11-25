@@ -45,8 +45,12 @@ that changes with every report. The proxy checks the report three ways:
 
 The outcome moves the bot score: `verified-browser` (90, or 95 once a person is
 seen using the page), `suspicious-client`, `inconsistent-client` (3),
-`automated-browser` (1), or `no-sensor` for a client that keeps loading pages and
-never runs the script. Findings reach the backend in `X-Bot-Sensor` and rules as
+`automated-browser` (1), or `no-sensor` (20) for a client that keeps loading pages
+and never runs the script. That is counted per visitor cookie and per client (an
+address and TLS stack), so dropping the cookie does not start it over: a browser
+whose first page went unanswered is held at 50 (`unproven-browser`), and after
+three such pages it is `no-sensor`. People who share an address all answer; a
+program among them shows once it loads ten times the pages that are answered. Findings reach the backend in `X-Bot-Sensor` and rules as
 `sensor.status` and `sensor.findings`. API endpoints are left alone.
 
 Trust stays with the client that earned it. A clean verdict counts only for the
@@ -124,9 +128,23 @@ The score checks the `User-Agent` against the TLS and HTTP/2 layers: a client
 that says "Chrome" must also handshake and speak HTTP/2 like Chrome. Nothing is
 blocked yet; the verdict is only forwarded and logged.
 
+A browser claim is also held against the headers browsers add by themselves
+(`Sec-Fetch-*`: Chrome from 80, Firefox from 90, Safari from 17, over HTTPS).
+An antivirus or a company's proxy changes the TLS stack and leaves them alone,
+so with them a foreign stack may have a browser behind it, and without them it
+has not: `no-browser-headers` (10; 25 when the TLS stack is the browser's and
+only the headers are missing). API endpoints are exempt, and so are WebSocket
+handshakes, which browsers send without them over a connection that offers
+HTTP/1.1 alone.
+
 Fingerprints and IP reputation are judged together, because each explains the
 other: a foreign TLS stack is innocent behind a corporate gateway and damning
 on a proxy, and a perfect browser fingerprint means little from a datacenter.
+On a server network or an anonymizer, a foreign stack without a browser's
+headers is a `spoofed-browser`; with them it is scored 10 (`tls-mismatch`), low
+enough to be challenged and not proof enough to refuse: people behind cloud
+gateways look like this. A stack that verified people were seen using from
+several networks counts as a browser's.
 
 ## JA4 database
 

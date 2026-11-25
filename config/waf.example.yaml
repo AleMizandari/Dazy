@@ -69,8 +69,10 @@ sensor:
                                       # laptop. One more bit doubles the time. Low bot
                                       # scores and failed attempts add to it.
     mobile_bits: 17                   # the same for phones, which hash several times slower
-    max_attempts: 3                   # failed attempts before a client is locked out
-    lockout_secs: 300
+    max_attempts: 3                   # failed attempts before a visitor is locked out.
+    lockout_secs: 300                 # Only that visitor (its cookie): others at the same
+                                      # address with the same browser are not refused, and
+                                      # do at most 4 times the work while failures there last
 
 # Content inspection: looks inside every request (URL, headers, cookies, body) for
 # attacks such as SQL injection, cross-site scripting, path traversal and command

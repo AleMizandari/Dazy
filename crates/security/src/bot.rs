@@ -28,6 +28,17 @@ pub const SPOOFED_BROWSER: Verdict = verdict(2, "spoofed-browser");
 /// Claims to be a browser with someone else's TLS stack. Bots do this, but so do
 /// corporate proxies and antivirus that intercept TLS, so it is not proof.
 pub const TLS_MISMATCH: Verdict = verdict(20, "tls-mismatch");
+/// The same, but the request carries the headers the browser it claims sends
+/// by itself: there may well be that browser behind the foreign TLS stack.
+/// Told apart from [`TLS_MISMATCH`] only until the address is weighed in.
+pub const TLS_MISMATCH_BROWSER_HEADERS: Verdict = verdict(21, "tls-mismatch");
+/// Claims to be a browser, with someone else's TLS stack and without the headers
+/// that browser sends by itself: two layers say otherwise. Short of
+/// [`SPOOFED_BROWSER`] because download managers and the like do this for people.
+pub const NO_BROWSER_HEADERS: Verdict = verdict(10, "no-browser-headers");
+/// The TLS stack is the claimed browser's, the headers it sends by itself are
+/// missing: a browser's handshake copied, the rest left as the program's own.
+pub const BROWSER_TLS_ONLY: Verdict = verdict(25, "no-browser-headers");
 pub const UNKNOWN: Verdict = verdict(30, "unknown");
 /// Claims to be a browser over plain HTTP: nothing to check it against.
 pub const UNVERIFIED: Verdict = verdict(50, "unverified");
@@ -55,6 +66,13 @@ pub const VPN_BROWSER: Verdict = verdict(60, "vpn-browser");
 pub const CORPORATE_PROXY: Verdict = verdict(60, "corporate-proxy");
 /// Foreign TLS stack from an ordinary home or mobile line: most likely antivirus.
 pub const TLS_MISMATCH_RESIDENTIAL: Verdict = verdict(35, "tls-mismatch");
+/// Foreign TLS stack on a server network or an anonymizer, with a browser's own
+/// headers: a bot dressed up with care, or a person behind a cloud gateway or a
+/// VPN that inspects TLS. Low enough to be checked, not proof enough to refuse.
+pub const TLS_MISMATCH_HOSTED: Verdict = verdict(10, "tls-mismatch");
+/// The browser the sensor's script was served to did not answer yet, on its
+/// first page: nothing against it, nothing for it beyond its fingerprints.
+pub const UNPROVEN_BROWSER: Verdict = verdict(50, "unproven-browser");
 /// Browser fingerprints match and the address is an ordinary, clean one.
 pub const TRUSTED_BROWSER: Verdict = verdict(90, "browser");
 
@@ -161,10 +179,13 @@ pub fn classify(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verdict 
     if is_library || is_tool {
         return SPOOFED_BROWSER;
     }
-    // Every current browser speaks TLS 1.3 and offers HTTP/2
+    // Every current browser speaks TLS 1.3 and offers HTTP/2. (Not on the
+    // connections it opens for WebSockets: see `check_headers`.)
     let modern = ja4.get(1..3) == Some("13") && ja4.get(8..10) == Some("h2");
     if !modern || ciphers != engine.ja4_ciphers() {
-        return TLS_MISMATCH;
+        // A stack that verified people were seen using from several networks:
+        // what an antivirus or a company's proxy puts in front of their browsers
+        return if crate::ja4db::db().people_use(ja4) { CORPORATE_PROXY } else { TLS_MISMATCH };
     }
     match info.h2.get().and_then(|fp| fp.rsplit('|').next()) {
         // The usual slip: TLS copied from a browser, HTTP/2 left as the library's own
@@ -181,6 +202,78 @@ pub fn classify_api(user_agent: Option<&str>, info: Option<&ClientInfo>) -> Verd
         DECLARED_BOT | NO_USER_AGENT | LIBRARY | UNKNOWN => API_CLIENT,
         browser_claim => browser_claim,
     }
+}
+
+/// What a request shows of the headers browsers add by themselves, which a
+/// page's script cannot set and a TLS-inspecting proxy leaves alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestShape {
+    /// Came over TLS. Browsers send fetch metadata to secure origins only.
+    pub tls: bool,
+    /// Any of `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` is there.
+    pub fetch_metadata: bool,
+    /// A WebSocket handshake: left out of the check.
+    pub websocket: bool,
+}
+
+/// Whether the browser the User-Agent claims sends fetch metadata with every
+/// request: Chrome from 80, Firefox from 90, Safari from 17 (it began in 16.4).
+/// `false` for anything older or not recognised: nothing can be expected of it.
+fn sends_fetch_metadata(user_agent: &str) -> bool {
+    let ua = crate::ua::parse(user_agent);
+    match (ua.engine, ua.major) {
+        (Some(Engine::Chromium), Some(major)) => major >= 80,
+        (Some(Engine::Gecko), Some(major)) => major >= 90,
+        (Some(Engine::WebKit), Some(major)) => major >= 17,
+        _ => false,
+    }
+}
+
+/// Holds a browser claim against the headers that browser sends by itself.
+/// Present, they speak for a real browser behind a foreign TLS stack; missing,
+/// against one. On API endpoints, where apps call with a browser's name and
+/// their own HTTP library, their absence is not held against the client.
+///
+/// WebSocket handshakes are judged apart. Browsers send no fetch metadata with
+/// them, and open their connections offering HTTP/1.1 alone, which on any
+/// other request is not what a browser does.
+pub fn check_headers(identity: Verdict, user_agent: Option<&str>, info: Option<&ClientInfo>, shape: RequestShape, is_api: bool) -> Verdict {
+    let user_agent = user_agent.unwrap_or("");
+    if shape.websocket {
+        let ja4 = info.map_or("", |i| i.ja4.as_str());
+        let browsers = ja4.get(1..3) == Some("13")
+            && ja4.get(8..10) == Some("h1")
+            && claimed_engine(user_agent).is_some_and(|engine| ja4.split('_').nth(1) == Some(engine.ja4_ciphers()));
+        return if identity == TLS_MISMATCH && browsers { BROWSER } else { identity };
+    }
+    if !matches!(identity, TLS_MISMATCH | BROWSER) || !shape.tls || !sends_fetch_metadata(user_agent) {
+        return identity;
+    }
+    match (identity, shape.fetch_metadata) {
+        (TLS_MISMATCH, true) => TLS_MISMATCH_BROWSER_HEADERS,
+        (TLS_MISMATCH, false) if !is_api => NO_BROWSER_HEADERS,
+        (BROWSER, false) if !is_api => BROWSER_TLS_ONLY,
+        _ => identity,
+    }
+}
+
+/// The verdict for a client whose address nothing is known about: what
+/// [`combine`] would say of a neutral one.
+pub fn without_ip(identity: Verdict) -> Verdict {
+    if identity == TLS_MISMATCH_BROWSER_HEADERS { TLS_MISMATCH } else { identity }
+}
+
+/// Whether the client presented itself as a browser, truthfully or not, as far
+/// as [`classify`] and [`check_headers`] could tell: what the sensor's script is
+/// expected to run in.
+pub fn claims_browser(identity: Verdict) -> bool {
+    matches!(identity, BROWSER | UNVERIFIED | TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS | CORPORATE_PROXY | NO_BROWSER_HEADERS | BROWSER_TLS_ONLY)
+}
+
+/// A browser that was served the sensor's script on a page and has not
+/// answered: its fingerprints alone do not earn it more than a neutral score.
+pub fn cap_unproven(base: Verdict) -> Verdict {
+    lower(base, UNPROVEN_BROWSER)
 }
 
 /// The sensor script caught the browser being driven by a program.
@@ -302,10 +395,15 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
         // Already known to be automated; the address adds nothing
         (DECLARED_BOT | NO_USER_AGENT | LIBRARY | SPOOFED_BROWSER, _) => identity,
 
-        (TLS_MISMATCH, Corporate) => CORPORATE_PROXY,
-        (TLS_MISMATCH, Bot | Anonymizer | Datacenter) => SPOOFED_BROWSER,
-        (TLS_MISMATCH, Clean) => TLS_MISMATCH_RESIDENTIAL,
-        (TLS_MISMATCH, _) => TLS_MISMATCH,
+        (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, Corporate) => CORPORATE_PROXY,
+        // Nothing of a browser but the name, on a network where browsers are rare
+        (TLS_MISMATCH | NO_BROWSER_HEADERS, Bot | Anonymizer | Datacenter) => SPOOFED_BROWSER,
+        (TLS_MISMATCH_BROWSER_HEADERS, Bot | Anonymizer | Datacenter) => TLS_MISMATCH_HOSTED,
+        (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, Clean) => TLS_MISMATCH_RESIDENTIAL,
+        (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, _) => TLS_MISMATCH,
+
+        // A stack people's browsers are known to sit behind is as good as theirs
+        (CORPORATE_PROXY, Datacenter) => DATACENTER_BROWSER,
 
         (BROWSER, Clean) => TRUSTED_BROWSER,
         (BROWSER, Datacenter) => DATACENTER_BROWSER,
@@ -375,6 +473,80 @@ mod tests {
         // a made-up User-Agent on a known library stack is a program
         assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info(OPENSSL_3, None))), LIBRARY);
         assert_eq!(classify(Some("AcmeSync 2.0"), Some(&info("t13d1312h2_123456789abc_f50d94e863eb", None))), UNKNOWN);
+    }
+
+    #[test]
+    fn a_browser_claim_is_held_against_the_headers_browsers_send() {
+        const UNKNOWN_STACK: &str = "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6";
+        let https = RequestShape { tls: true, fetch_metadata: false, websocket: false };
+        let with = RequestShape { fetch_metadata: true, ..https };
+        let check = |ua: &str, ja4: &str, h2: Option<&str>, shape, api| {
+            let info = info(ja4, h2);
+            check_headers(classify(Some(ua), Some(&info)), Some(ua), Some(&info), shape, api)
+        };
+
+        // curl with Chrome's name, on a stack nobody knows
+        assert_eq!(check(CHROME_UA, UNKNOWN_STACK, None, https, false), NO_BROWSER_HEADERS);
+        // Chrome behind an antivirus: the same stack, Chrome's own headers
+        assert_eq!(check(CHROME_UA, UNKNOWN_STACK, None, with, false), TLS_MISMATCH_BROWSER_HEADERS);
+        // Chrome's handshake copied, the headers forgotten
+        assert_eq!(check(CHROME_UA, CHROME_JA4, Some(CHROME_H2), https, false), BROWSER_TLS_ONLY);
+        for (ua, ja4, h2) in [(CHROME_UA, CHROME_JA4, CHROME_H2), (FIREFOX_UA, FIREFOX_JA4, FIREFOX_H2), (SAFARI_UA, SAFARI_JA4, SAFARI_H2)] {
+            assert_eq!(check(ua, ja4, Some(h2), with, false), BROWSER, "{ua}");
+        }
+
+        // nothing is expected where browsers send nothing: plain HTTP, WebSocket
+        // handshakes, browsers from before fetch metadata, unknown versions
+        let plain = RequestShape { tls: false, ..https };
+        assert_eq!(check_headers(UNVERIFIED, Some(CHROME_UA), None, plain, false), UNVERIFIED);
+        assert_eq!(check_headers(BROWSER, Some(CHROME_UA), None, plain, false), BROWSER);
+        assert_eq!(check(CHROME_UA, CHROME_JA4, Some(CHROME_H2), RequestShape { websocket: true, ..https }, false), BROWSER);
+        let old_chrome = CHROME_UA.replace("Chrome/131", "Chrome/79");
+        let old_safari = SAFARI_UA.replace("Version/17.4", "Version/15.6");
+        assert_eq!(check(&old_chrome, CHROME_JA4, Some(CHROME_H2), https, false), BROWSER);
+        assert_eq!(check(&old_safari, SAFARI_JA4, Some(SAFARI_H2), https, false), BROWSER);
+        assert_eq!(check(&old_safari, UNKNOWN_STACK, None, https, false), TLS_MISMATCH);
+        // Chrome on iOS carries no version of the engine it runs on
+        assert_eq!(check(CHROME_IOS_UA, SAFARI_JA4, Some(SAFARI_H2), https, false), BROWSER);
+
+        // an app calling an API with a browser's name and its own HTTP library
+        assert_eq!(check(CHROME_UA, UNKNOWN_STACK, None, https, true), TLS_MISMATCH);
+        assert_eq!(check(CHROME_UA, CHROME_JA4, Some(CHROME_H2), https, true), BROWSER);
+        // what is already known to be a program stays what it was
+        assert_eq!(check("curl/8.7.1", UNKNOWN_STACK, None, https, false), DECLARED_BOT);
+        assert_eq!(check(CHROME_UA, GO_JA4, None, https, false), SPOOFED_BROWSER);
+        assert!(claims_browser(NO_BROWSER_HEADERS) && claims_browser(BROWSER) && !claims_browser(DECLARED_BOT) && !claims_browser(API_CLIENT));
+    }
+
+    #[test]
+    fn a_browser_s_websocket_connection_and_a_learned_stack_are_not_mismatches() {
+        // Chrome opens WebSocket connections offering HTTP/1.1 alone, and sends
+        // no fetch metadata with the handshake (seen from Chrome 151)
+        let wss = info("t13d1516h1_8daaf6152771_3bf25d69fb96", None);
+        let handshake = RequestShape { tls: true, fetch_metadata: false, websocket: true };
+        assert_eq!(classify(Some(CHROME_UA), Some(&wss)), TLS_MISMATCH);
+        assert_eq!(check_headers(TLS_MISMATCH, Some(CHROME_UA), Some(&wss), handshake, false), BROWSER);
+        // the same connection used for anything else is not a browser's
+        let page = RequestShape { websocket: false, ..handshake };
+        assert_eq!(check_headers(TLS_MISMATCH, Some(CHROME_UA), Some(&wss), page, false), NO_BROWSER_HEADERS);
+        // nor is a WebSocket from another stack, or one that claims another browser
+        let other = info("t13d3112h1_e8f1e7e78f70_b26ce05bbdd6", None);
+        assert_eq!(check_headers(TLS_MISMATCH, Some(CHROME_UA), Some(&other), handshake, false), TLS_MISMATCH);
+        assert_eq!(check_headers(TLS_MISMATCH, Some(FIREFOX_UA), Some(&wss), handshake, false), TLS_MISMATCH);
+        assert_eq!(check_headers(SPOOFED_BROWSER, Some(CHROME_UA), Some(&wss), handshake, false), SPOOFED_BROWSER);
+
+        // an antivirus's stack, once verified people were seen behind it
+        let antivirus = "t13d1713h2_aabbccddeeff_112233445566";
+        assert_eq!(classify(Some(CHROME_UA), Some(&info(antivirus, None))), TLS_MISMATCH);
+        for n in 1..=5 {
+            crate::ja4db::db().seen_with_people(antivirus, format!("198.51.{n}.9").parse().unwrap());
+        }
+        assert_eq!(classify(Some(CHROME_UA), Some(&info(antivirus, None))), CORPORATE_PROXY);
+        // a library stack is never learned into a browser
+        for n in 1..=5 {
+            crate::ja4db::db().seen_with_people(GO_JA4, format!("198.51.{n}.9").parse().unwrap());
+        }
+        assert_eq!(classify(Some(CHROME_UA), Some(&info(GO_JA4, None))), SPOOFED_BROWSER);
     }
 
     #[test]
@@ -458,6 +630,29 @@ mod tests {
         assert_eq!(combine(TLS_MISMATCH, &datacenter), SPOOFED_BROWSER);
         assert_eq!(combine(TLS_MISMATCH, &res_proxy), SPOOFED_BROWSER);
         assert_eq!(combine(TLS_MISMATCH, &vpn), TLS_MISMATCH);
+
+        // ...and a fourth: with the browser's own headers there may be a person
+        // behind a gateway, who is checked, not refused
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &datacenter), TLS_MISMATCH_HOSTED);
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &res_proxy), TLS_MISMATCH_HOSTED);
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &corporate), CORPORATE_PROXY);
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &clean), TLS_MISMATCH_RESIDENTIAL);
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &vpn), TLS_MISMATCH);
+        // without them, only the name is a browser's
+        assert_eq!(combine(NO_BROWSER_HEADERS, &datacenter), SPOOFED_BROWSER);
+        assert_eq!(combine(NO_BROWSER_HEADERS, &res_proxy), SPOOFED_BROWSER);
+        assert_eq!(combine(NO_BROWSER_HEADERS, &clean), NO_BROWSER_HEADERS);
+        assert_eq!(combine(NO_BROWSER_HEADERS, &vpn), NO_BROWSER_HEADERS);
+        assert_eq!(combine(BROWSER_TLS_ONLY, &clean), BROWSER_TLS_ONLY);
+        assert_eq!(combine(BROWSER_TLS_ONLY, &datacenter), DATACENTER_IP);
+        // nothing known of the address: the plain mismatch
+        assert_eq!(without_ip(TLS_MISMATCH_BROWSER_HEADERS), TLS_MISMATCH);
+        assert_eq!(combine(TLS_MISMATCH_BROWSER_HEADERS, &ip(flag::RELAY, 40)), TLS_MISMATCH);
+        assert_eq!(without_ip(BROWSER), BROWSER);
+        // a stack learned from people: a browser's, wherever it is
+        assert_eq!(combine(CORPORATE_PROXY, &clean), CORPORATE_PROXY);
+        assert_eq!(combine(CORPORATE_PROXY, &datacenter), DATACENTER_BROWSER);
+        assert_eq!(combine(CORPORATE_PROXY, &res_proxy), ANONYMIZER);
 
         // Unbacked browser claims
         assert_eq!(combine(UNVERIFIED, &datacenter), DATACENTER_IP);

@@ -21,6 +21,7 @@ use quick_cache::sync::Cache;
 use serde::Deserialize;
 use sha2::Sha256;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,37 @@ impl Session {
     }
 }
 
+/// What the pages served to one client came to: an address (an IPv6 /64) and
+/// TLS stack, whatever cookies it shows. A client that drops the visitor cookie
+/// is a new visitor every time, and still the same client here.
+#[derive(Clone, Copy)]
+struct Audience {
+    since: Instant,
+    /// HTML pages that went out with the script tag.
+    tagged: u32,
+    /// Reports that came back.
+    reports: u32,
+}
+
+/// Counts are halved this often, so a client is judged on what it does lately.
+const AUDIENCE_WINDOW: Duration = Duration::from_secs(3600);
+/// Tagged pages without one report after which a client is not running the script.
+const SILENT_PAGES: u32 = 3;
+/// With reports among them: pages after which fewer than one report in
+/// `SILENT_RATIO` pages means the same. People behind one address all report;
+/// a program among them that loads far more pages than all of them does not.
+const SILENT_PAGES_AMONG_REPORTS: u32 = 30;
+const SILENT_RATIO: u32 = 10;
+
+/// How a client that was served the script stands, by what came back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Silence {
+    /// Its first page went unanswered. Could be a tab closed early.
+    Unproven,
+    /// It keeps loading pages and does not run the script.
+    Missing,
+}
+
 /// Why a report was turned away. Deliberately not sent to the client.
 #[derive(Debug, PartialEq)]
 pub enum Rejected {
@@ -209,6 +241,7 @@ pub struct Sensor {
     secret: [u8; 32],
     challenge: Challenge,
     sessions: Cache<String, Arc<Mutex<Session>>>,
+    audiences: Cache<u64, Audience>,
     hasher: RandomState,
     grace: Duration,
     session_ttl: Duration,
@@ -290,6 +323,7 @@ impl Sensor {
             secret,
             challenge: Challenge::new(&cfg.challenge, challenge_key.finalize().into_bytes().into())?,
             sessions: Cache::new(cfg.max_sessions.max(1)),
+            audiences: Cache::new(cfg.max_sessions.max(1)),
             hasher: RandomState::new(),
             grace: Duration::from_secs(cfg.grace_secs),
             session_ttl: Duration::from_secs(cfg.session_secs),
@@ -337,9 +371,53 @@ impl Sensor {
         (tag == expected).then_some(sid)
     }
 
-    /// An HTML page went out with the script tag in it.
-    pub fn page_tagged(&self, sid: &str) {
+    /// An HTML page went out with the script tag in it, to this visitor at
+    /// this address and TLS fingerprint.
+    pub fn page_tagged(&self, sid: &str, ip: Option<IpAddr>, ja4: &str) {
         self.session(sid).lock().unwrap().pages_tagged += 1;
+        self.audience(ip, ja4, |a| a.tagged += 1);
+    }
+
+    /// A report was accepted from this address and TLS fingerprint.
+    pub fn reported_from(&self, ip: Option<IpAddr>, ja4: &str) {
+        self.audience(ip, ja4, |a| a.reports += 1);
+    }
+
+    fn audience_key(&self, ip: IpAddr, ja4: &str) -> u64 {
+        let address = match ip.to_canonical() {
+            IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
+            IpAddr::V6(v6) => u128::from(v6) & (!0u128 << 64),
+        };
+        self.hasher.hash_one((address, ja4.split('_').nth(1).unwrap_or("")))
+    }
+
+    fn audience(&self, ip: Option<IpAddr>, ja4: &str, change: impl FnOnce(&mut Audience)) {
+        let Some(ip) = ip else { return };
+        let key = self.audience_key(ip, ja4);
+        let mut a = self.audiences.get(&key).unwrap_or(Audience { since: Instant::now(), tagged: 0, reports: 0 });
+        if a.since.elapsed() > AUDIENCE_WINDOW {
+            a = Audience { since: Instant::now(), tagged: a.tagged / 2, reports: a.reports / 2 };
+        }
+        change(&mut a);
+        self.audiences.insert(key, a);
+    }
+
+    /// Whether the client at this address and TLS fingerprint is served the
+    /// script and does not answer. `None`: it answers, or was not asked yet,
+    /// or is still within the time allowed.
+    pub fn silence(&self, ip: IpAddr, ja4: &str) -> Option<Silence> {
+        let a = self.audiences.get(&self.audience_key(ip, ja4))?;
+        if a.reports == 0 {
+            if a.since.elapsed() <= self.grace {
+                return None;
+            }
+            return match a.tagged {
+                0 => None,
+                n if n < SILENT_PAGES => Some(Silence::Unproven),
+                _ => Some(Silence::Missing),
+            };
+        }
+        (a.tagged >= SILENT_PAGES_AMONG_REPORTS && a.reports.saturating_mul(SILENT_RATIO) < a.tagged).then_some(Silence::Missing)
     }
 
     fn served_to(&self, view: &ServerView) -> u64 {

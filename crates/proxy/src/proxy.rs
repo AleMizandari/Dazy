@@ -262,11 +262,12 @@ impl WafProxy {
             });
             return match reply {
                 Some(reply) => {
+                    let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+                    sensor.reported_from(client_ip, &view.ja4);
                     let mut headers = vec![(http::header::CONTENT_TYPE, "application/json".to_string()), no_store];
                     if reply.passed {
                         ctx.action = Some("challenge-passed");
                         let host = strip_port(request_host(session.req_header()).unwrap_or(""));
-                        let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
                         let pass = sensor.challenge().pass_cookie(host, client_ip, &view.ja4, &view.user_agent, view.ssl);
                         headers.push((http::header::SET_COOKIE, pass));
                     }
@@ -359,20 +360,22 @@ impl WafProxy {
             (http::header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
             (http::header::CACHE_CONTROL, "no-store".to_string()),
         ];
-        let (page, id) = if checks.locked(client) {
+        // Who is asking: the visitor the cookie names, or a new one
+        let sid = match ctx.sid.take() {
+            Some(sid) => sid,
+            None => {
+                let (sid, cookie) = sensor.new_visitor();
+                headers.push((http::header::SET_COOKIE, sensor_cookie(&cookie, view.ssl)));
+                sid
+            }
+        };
+        let visitor = checks.visitor_key(client, &sid);
+        let (page, id) = if checks.locked(visitor) {
             ctx.action = Some("challenge-denied");
             checks.page(&host, client_ip, None)
         } else {
             ctx.action = Some("challenge");
-            let sid = match ctx.sid.take() {
-                Some(sid) => sid,
-                None => {
-                    let (sid, cookie) = sensor.new_visitor();
-                    headers.push((http::header::SET_COOKIE, sensor_cookie(&cookie, view.ssl)));
-                    sid
-                }
-            };
-            let link = format!("{}?g={}", inject::CHECK_PATH, checks.script_link(&sid, GateRequest { client, score, mode }));
+            let link = format!("{}?g={}", inject::CHECK_PATH, checks.script_link(&sid, GateRequest { client, visitor, score, mode }));
             checks.page(&host, client_ip, Some(&link))
         };
         ctx.challenge_id = Some(id);
@@ -956,6 +959,15 @@ impl ProxyHttp for WafProxy {
         } else {
             bot::classify(user_agent, client_info(session))
         };
+        // A browser claim, against the headers browsers add by themselves
+        let has = |name: &str| req.headers.contains_key(name);
+        let shape = bot::RequestShape {
+            tls: is_tls(session),
+            fetch_metadata: has("sec-fetch-site") || has("sec-fetch-mode") || has("sec-fetch-dest"),
+            websocket: req.headers.get(http::header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket")),
+        };
+        verdict = bot::check_headers(verdict, user_agent, client_info(session), shape, is_api);
+        let claims_browser = bot::claims_browser(verdict);
         let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
         // Memory read only; an unknown IP is queued and scored from its next request on
         ctx.ip = self.ip_intel.as_ref().zip(client_ip).and_then(|(intel, ip)| intel.lookup(ip));
@@ -1039,6 +1051,8 @@ impl ProxyHttp for WafProxy {
             ctx.signals.push(',');
             ctx.signals.push_str(bot::IpKind::of(ip).name());
             verdict = bot::combine(verdict, ip);
+        } else {
+            verdict = bot::without_ip(verdict);
         }
         // The view from inside the browser, for pages people visit
         if let (Some(sensor), Some(sid), false) = (&self.sensor, &ctx.sid, is_api) {
@@ -1053,6 +1067,26 @@ impl ProxyHttp for WafProxy {
                     waf_security::ja4db::db().seen_with_people(&info.ja4, ip);
                 }
                 ctx.sensor = Some(assessment);
+            }
+        }
+        // Nothing known of this visitor: then what is known of its client, the
+        // address and TLS stack, which stay the same when the cookie is dropped.
+        // It was served the script on pages; did anything come back? Crawlers
+        // and other declared programs are not expected to run it.
+        if let (Some(sensor), None, Some(ip), true, false, false) = (&self.sensor, &ctx.sensor, client_ip, claims_browser, is_api, good_bot) {
+            use waf_security::sensor::{Outcome, Silence};
+            match sensor.silence(ip, client_info(session).map_or("", |info| info.ja4.as_str())) {
+                Some(Silence::Missing) => {
+                    let missing = Assessment { outcome: Outcome::Missing, findings: Vec::new(), human_input: false };
+                    verdict = bot::apply_sensor(verdict, &missing);
+                    ctx.signals.push_str(",sensor-missing");
+                    ctx.sensor = Some(missing);
+                }
+                Some(Silence::Unproven) => {
+                    verdict = bot::cap_unproven(verdict);
+                    ctx.signals.push_str(",sensor-unanswered");
+                }
+                None => {}
             }
         }
         if let Some(found) = ctx.behaviour.map(|o| o.findings).filter(|f| !f.is_empty()) {
@@ -1320,7 +1354,7 @@ impl ProxyHttp for WafProxy {
 
     fn response_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut Ctx,
@@ -1330,7 +1364,8 @@ impl ProxyHttp for WafProxy {
             injector.feed(body, end_of_stream);
             if !already && injector.injected() {
                 if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
-                    sensor.page_tagged(sid);
+                    let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+                    sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()));
                 }
             }
         }

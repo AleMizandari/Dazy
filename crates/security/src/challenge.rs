@@ -74,7 +74,10 @@ pub enum Mode {
 /// What a page needs to be given a check.
 #[derive(Debug, Clone, Copy)]
 pub struct GateRequest {
+    /// The client's network and TLS stack: [`Challenge::client_key`].
     pub client: u64,
+    /// The one visitor among those who share them: [`Challenge::visitor_key`].
+    pub visitor: u64,
     /// Bot score of the request that was challenged.
     pub score: u8,
     pub mode: Mode,
@@ -85,6 +88,7 @@ pub(crate) struct Gate {
     pub salt: [u8; 16],
     pub bits: u8,
     client: u64,
+    visitor: u64,
     score: u8,
     mobile: bool,
     mode: Mode,
@@ -164,13 +168,25 @@ struct Client {
     locked_until: Option<Instant>,
 }
 
+/// What the check page does when its script does not arrive (the client's share
+/// of scripts is used up for the moment, or the network failed): tries again a
+/// few times, then says the check could not be finished.
+const SCRIPT_RETRY: &str = "(function(s){var n=window.__r=(window.__r||0)+1;if(n>8){document.documentElement.setAttribute('data-s','error');return}setTimeout(function(){var e=document.createElement('script');e.src=s.src;e.onerror=s.onerror;document.body.appendChild(e)},4000)})(this)";
+
 /// How long the link to a check's script stays good after its page was given.
 const SCRIPT_LINK_SECS: u64 = 120;
-/// Scripts one client may fetch: this many at once, then one every
-/// `SCRIPT_EVERY_SECS`. A person needs one per check; the script is the large
-/// part of a check, so this is what keeps checks from being farmed for it.
-const SCRIPT_BURST: f64 = 10.0;
-const SCRIPT_EVERY_SECS: f64 = 6.0;
+/// Scripts one client (a network and TLS stack) may fetch: this many at once,
+/// then `SCRIPT_PER_SEC`. The script is the large part of a check, so this
+/// bounds what one address can draw out of the proxy; a person needs one per
+/// check, and an office or a carrier's shared address holds many people, who
+/// may all be checked in the same minute.
+const SCRIPT_BURST: f64 = 300.0;
+const SCRIPT_PER_SEC: f64 = 5.0;
+/// Failed checks from one network and TLS stack per extra bit of work asked of
+/// everyone on it, and the most bits that adds. Nobody is locked out for what
+/// a neighbour did.
+const CLIENT_FAILS_PER_BIT: u32 = 10;
+const CLIENT_MAX_EXTRA_BITS: u32 = 2;
 
 pub struct Challenge {
     secret: [u8; 32],
@@ -274,14 +290,15 @@ impl Challenge {
             "i" => Mode::Interactive,
             _ => return None,
         };
-        Some((sid.to_string(), GateRequest { client: client.parse().ok()?, score: score.parse().ok()?, mode }))
+        let client = client.parse().ok()?;
+        Some((sid.to_string(), GateRequest { client, visitor: self.visitor_key(client, sid), score: score.parse().ok()?, mode }))
     }
 
     /// Takes one script from what `client` may fetch; false when it has had its share.
     pub fn may_fetch_script(&self, client: u64) -> bool {
         let now = Instant::now();
         let (left, at) = self.scripts.get(&client).unwrap_or((SCRIPT_BURST, now));
-        let left = (left + now.duration_since(at).as_secs_f64() / SCRIPT_EVERY_SECS).min(SCRIPT_BURST);
+        let left = (left + now.duration_since(at).as_secs_f64() * SCRIPT_PER_SEC).min(SCRIPT_BURST);
         if left < 1.0 {
             self.scripts.insert(client, (left, now));
             return false;
@@ -290,8 +307,9 @@ impl Challenge {
         true
     }
 
-    /// Who failures are counted against. IPv6 clients are grouped per /64, since one
-    /// subscriber owns the whole block.
+    /// A client as far as the network shows it: its address (IPv6: its /64, since
+    /// one subscriber owns the whole block) and TLS stack. Many people can share
+    /// one: everyone with the same browser behind an office's or a carrier's address.
     pub fn client_key(&self, ip: Option<IpAddr>, ja4: &str) -> u64 {
         let network = match ip.map(|ip| ip.to_canonical()) {
             Some(IpAddr::V4(v4)) => u128::from(v4.to_ipv6_mapped()),
@@ -301,27 +319,36 @@ impl Challenge {
         self.hasher.hash_one((network, tls_stack(ja4)))
     }
 
-    pub fn locked(&self, client: u64) -> bool {
-        self.clients.get(&client).is_some_and(|c| c.locked_until.is_some_and(|until| until > Instant::now()))
+    /// One visitor of a client: who failed attempts are held against.
+    pub fn visitor_key(&self, client: u64, sid: &str) -> u64 {
+        self.hasher.hash_one((client, sid))
     }
 
-    fn fails(&self, client: u64) -> u32 {
+    /// Whether this visitor failed too often and is refused for now.
+    pub fn locked(&self, visitor: u64) -> bool {
+        self.clients.get(&visitor).is_some_and(|c| c.locked_until.is_some_and(|until| until > Instant::now()))
+    }
+
+    fn fails(&self, key: u64) -> u32 {
         let window = Duration::from_secs(self.cfg.lockout_secs);
-        self.clients.get(&client).filter(|c| c.last_fail.elapsed() <= window).map_or(0, |c| c.fails)
+        self.clients.get(&key).filter(|c| c.last_fail.elapsed() <= window).map_or(0, |c| c.fails)
     }
 
-    /// Records a failed attempt. True if the client is now locked out.
-    fn fail(&self, client: u64) -> bool {
+    /// Records a failed attempt. True if the visitor is now locked out. The
+    /// visitor's client is only counted: a visitor who starts over as a new
+    /// one after every failure still meets more work each time.
+    fn fail(&self, client: u64, visitor: u64) -> bool {
         let now = Instant::now();
-        let fails = self.fails(client) + 1;
+        let fails = self.fails(visitor) + 1;
         let locked = fails >= self.cfg.max_attempts;
         let locked_until = locked.then(|| now + Duration::from_secs(self.cfg.lockout_secs));
-        self.clients.insert(client, Client { fails, last_fail: now, locked_until });
+        self.clients.insert(visitor, Client { fails, last_fail: now, locked_until });
+        self.clients.insert(client, Client { fails: self.fails(client) + 1, last_fail: now, locked_until: None });
         locked
     }
 
-    /// Work asked of a client: more the worse it looks and the more often it failed.
-    fn bits(&self, client: u64, score: u8, mobile: bool) -> u8 {
+    /// Work asked of a visitor: more the worse it looks and the more often it failed.
+    fn bits(&self, client: u64, visitor: u64, score: u8, mobile: bool) -> u8 {
         let base = if mobile { self.cfg.mobile_bits } else { self.cfg.base_bits };
         // each bit doubles the work
         let suspicion = match score {
@@ -329,8 +356,8 @@ impl Challenge {
             30..=49 => 1,
             _ => 0,
         };
-        let fails = self.fails(client).min(8) as u8;
-        (base + suspicion + fails).min(MAX_BITS)
+        let fails = self.fails(visitor).min(8) + (self.fails(client) / CLIENT_FAILS_PER_BIT).min(CLIENT_MAX_EXTRA_BITS);
+        (base + suspicion + fails as u8).min(MAX_BITS)
     }
 
     /// `mobile` is what the client says it is. A desktop claiming to be a phone
@@ -338,9 +365,10 @@ impl Challenge {
     pub(crate) fn gate(&self, request: GateRequest, mobile: bool, drawing: Drawing) -> Gate {
         Gate {
             salt: random(),
-            bits: self.bits(request.client, request.score, mobile),
+            bits: self.bits(request.client, request.visitor, request.score, mobile),
             mobile,
             client: request.client,
+            visitor: request.visitor,
             score: request.score,
             mode: request.mode,
             stage: Stage::Init,
@@ -353,7 +381,7 @@ impl Challenge {
 
     fn renew(&self, gate: &mut Gate) {
         gate.salt = random();
-        gate.bits = self.bits(gate.client, gate.score, gate.mobile);
+        gate.bits = self.bits(gate.client, gate.visitor, gate.score, gate.mobile);
         gate.stage = Stage::Interactive;
         gate.issued = Instant::now();
     }
@@ -369,7 +397,7 @@ impl Challenge {
         if report["kind"].as_str() != Some(expected) {
             return None;
         }
-        if self.locked(gate.client) {
+        if self.locked(gate.visitor) {
             return Some(Step::Denied);
         }
         let solved = || {
@@ -409,10 +437,10 @@ impl Challenge {
         };
 
         if passed {
-            self.clients.remove(&gate.client);
+            self.clients.remove(&gate.visitor);
             return Some(Step::Pass);
         }
-        if self.fail(gate.client) {
+        if self.fail(gate.client, gate.visitor) {
             return Some(Step::Denied);
         }
         self.renew(gate);
@@ -484,7 +512,7 @@ impl Challenge {
         let host = escape(host);
         let ip = ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
         let time = utc(now_secs());
-        let script = script.map(|src| format!(r#"<script src="{}"></script>"#, escape(src))).unwrap_or_default();
+        let script = script.map(|src| format!(r#"<script src="{}" onerror="{SCRIPT_RETRY}"></script>"#, escape(src))).unwrap_or_default();
         let state = if script.is_empty() { "denied" } else { "checking" };
 
         let mut html = String::with_capacity(PAGE.len() + script.len() + 256);
@@ -608,7 +636,13 @@ mod tests {
     }
 
     fn request(c: &Challenge, mode: Mode) -> GateRequest {
-        GateRequest { client: c.client_key("203.0.113.9".parse().ok(), JA4), score: 60, mode }
+        visitor(c, "visitor-1", mode)
+    }
+
+    /// A visitor of the one client these tests use: an office's address and Chrome.
+    fn visitor(c: &Challenge, sid: &str, mode: Mode) -> GateRequest {
+        let client = c.client_key("203.0.113.9".parse().ok(), JA4);
+        GateRequest { client, visitor: c.visitor_key(client, sid), score: 60, mode }
     }
 
     fn click() -> Value {
@@ -710,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_lock_the_client_out() {
+    fn repeated_failures_lock_the_visitor_out_and_nobody_else() {
         let c = challenge();
         let mut gate = shown(&c, Mode::Managed);
         let first_bits = gate.bits;
@@ -722,13 +756,38 @@ mod tests {
         }
         // each failure made the next attempt more expensive
         assert_eq!(gate.bits, first_bits + 2);
-        let client = request(&c, Mode::Managed).client;
-        assert!(c.locked(client));
+        assert!(c.locked(request(&c, Mode::Managed).visitor));
         // a new page, even a clean one, is refused while locked
         let mut gate = c.gate(request(&c, Mode::Managed), false, drawing());
         assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Denied));
-        // someone else is not affected
-        assert!(!c.locked(c.client_key("203.0.113.10".parse().ok(), JA4)));
+
+        // the next person at the same address with the same browser is let in,
+        // with no more work than anyone
+        let colleague = visitor(&c, "visitor-2", Mode::Managed);
+        assert!(!c.locked(colleague.visitor));
+        let mut gate = c.gate(colleague, false, drawing());
+        assert_eq!(gate.bits, first_bits);
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Pass));
+    }
+
+    #[test]
+    fn a_client_that_keeps_failing_as_new_visitors_meets_more_work_but_no_lock() {
+        let c = challenge();
+        let first_bits = c.gate(request(&c, Mode::Managed), false, drawing()).bits;
+        // a bot that drops its cookie after every failed click
+        for n in 0..(CLIENT_FAILS_PER_BIT * 5) {
+            let mut gate = c.gate(visitor(&c, &format!("bot-{n}"), Mode::Managed), false, drawing());
+            auto(&c, &mut gate, Outcome::Automation);
+            gate.issued -= Duration::from_secs(2);
+            let report = answer(&gate, "gate", click());
+            assert_eq!(c.judge(&mut gate, &report, Outcome::Automation, false), Some(Step::Retry), "{n}");
+        }
+        // everyone there now does a little more work, bounded, and is not refused
+        let neighbour = visitor(&c, "neighbour", Mode::Managed);
+        assert!(!c.locked(neighbour.visitor));
+        let mut gate = c.gate(neighbour, false, drawing());
+        assert_eq!(gate.bits, first_bits + CLIENT_MAX_EXTRA_BITS as u8);
+        assert_eq!(auto(&c, &mut gate, Outcome::Clean), Some(Step::Pass));
     }
 
     #[test]
@@ -742,9 +801,9 @@ mod tests {
     #[test]
     fn suspicion_costs_work() {
         let c = challenge();
-        let client = 1;
-        assert_eq!((c.bits(client, 90, false), c.bits(client, 40, false), c.bits(client, 5, false)), (9, 10, 11));
-        assert_eq!(c.bits(client, 90, true), 8);
+        let (client, visitor) = (1, 2);
+        assert_eq!((c.bits(client, visitor, 90, false), c.bits(client, visitor, 40, false), c.bits(client, visitor, 5, false)), (9, 10, 11));
+        assert_eq!(c.bits(client, visitor, 90, true), 8);
     }
 
     #[test]
@@ -827,7 +886,8 @@ mod tests {
         assert!(html.contains(r#"data-s="checking""#));
         // the script's address cannot break out of its attribute, and text in it
         // that looks like a placeholder is left alone
-        assert!(html.contains(r#"<script src="/__waf/c.js?g=1.2&quot;&gt;&lt;x&gt;{{host}}"></script>"#), "{html}");
+        assert!(html.contains(r#"<script src="/__waf/c.js?g=1.2&quot;&gt;&lt;x&gt;{{host}}" onerror="#), "{html}");
+        assert_eq!(html.matches("<script").count(), 1);
         let (html, _) = c.page("example.com", None, None);
         assert!(html.contains(r#"data-s="denied""#) && !html.contains("<script"));
     }
@@ -835,12 +895,13 @@ mod tests {
     #[test]
     fn a_script_link_opens_only_as_it_was_given() {
         let c = challenge();
-        let request = GateRequest { client: 12345678901234567890, score: 30, mode: Mode::Interactive };
+        let request = GateRequest { client: 12345678901234567890, visitor: 0, score: 30, mode: Mode::Interactive };
         let link = c.script_link("sid.with-dots_and-dashes", request);
         assert!(link.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)), "{link}");
         let (sid, opened) = c.open_script_link(&link).unwrap();
         assert_eq!(sid, "sid.with-dots_and-dashes");
         assert_eq!((opened.client, opened.score, opened.mode), (request.client, 30, Mode::Interactive));
+        assert_eq!(opened.visitor, c.visitor_key(request.client, "sid.with-dots_and-dashes"));
         // altered, cut, from another secret, or expired
         assert!(c.open_script_link(&link.replacen(".30.", ".99.", 1)).is_none());
         assert!(c.open_script_link(&link[..link.len() - 2]).is_none());
@@ -854,12 +915,12 @@ mod tests {
     #[test]
     fn scripts_are_handed_out_a_few_at_a_time_per_client() {
         let c = challenge();
-        let given = (0..50).filter(|_| c.may_fetch_script(1)).count();
-        assert_eq!(given, SCRIPT_BURST as usize);
+        let given = (0..1000).filter(|_| c.may_fetch_script(1)).count();
+        assert!((SCRIPT_BURST as usize..SCRIPT_BURST as usize + 3).contains(&given), "{given}");
         // another client has its own share
         assert!(c.may_fetch_script(2));
         // and the share comes back with time
-        c.scripts.insert(1, (0.0, Instant::now() - Duration::from_secs_f64(SCRIPT_EVERY_SECS * 2.0)));
+        c.scripts.insert(1, (0.0, Instant::now() - Duration::from_secs_f64(2.0 / SCRIPT_PER_SEC)));
         assert_eq!((0..5).filter(|_| c.may_fetch_script(1)).count(), 2);
     }
 

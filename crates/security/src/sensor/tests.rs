@@ -142,6 +142,11 @@ fn each_open_tab_reports_under_its_own_key() {
     }
 }
 
+fn gate_request(s: &Sensor, sid: &str) -> crate::challenge::GateRequest {
+    let client = s.challenge().client_key(None, view().ja4);
+    crate::challenge::GateRequest { client, visitor: s.challenge().visitor_key(client, sid), score: 60, mode: crate::challenge::Mode::Managed }
+}
+
 /// A visitor whose page, served to `served`, sent `report` as its first.
 fn reported(s: &Sensor, served: &ServerView, report: &Value) -> String {
     let (sid, _) = s.new_visitor();
@@ -230,6 +235,57 @@ fn a_first_report_must_say_what_the_browser_is() {
 }
 
 #[test]
+fn a_client_that_never_answers_is_noticed_whatever_its_cookies() {
+    let s = sensor();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    let ja4 = view().ja4;
+    assert_eq!(s.silence(ip, ja4), None);
+    // a new visitor id with every page, as a client without a cookie jar gets
+    let page = |ip: IpAddr, ja4: &str| s.page_tagged(&s.new_visitor().0, Some(ip), ja4);
+    page(ip, ja4);
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(s.silence(ip, ja4), Some(Silence::Unproven));
+    page(ip, ja4);
+    page(ip, ja4);
+    assert_eq!(s.silence(ip, ja4), Some(Silence::Missing));
+    // the same stack on a resumed connection is the same client; another
+    // browser at that address, or the same browser elsewhere, is not
+    assert_eq!(s.silence(ip, "t13d1517h2_8daaf6152771_b0da82dd1658"), Some(Silence::Missing));
+    assert_eq!(s.silence(ip, "t13d1715h2_5b57614c22b0_7121afd63204"), None);
+    assert_eq!(s.silence("203.0.113.6".parse().unwrap(), ja4), None);
+    // IPv6: the subscriber's /64 is one client
+    let v6 = |host: &str| -> IpAddr { format!("2001:db8:1:2::{host}").parse().unwrap() };
+    (1..=3).for_each(|n| page(v6(&n.to_string()), ja4));
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(s.silence(v6("ffff"), ja4), Some(Silence::Missing));
+
+    // an office: people's browsers answer, so nobody there is silent
+    let office: IpAddr = "198.51.100.1".parse().unwrap();
+    for _ in 0..40 {
+        page(office, ja4);
+        s.reported_from(Some(office), ja4);
+    }
+    assert_eq!(s.silence(office, ja4), None);
+    // until a program among them loads far more pages than all of them
+    (0..400).for_each(|_| page(office, ja4));
+    assert_eq!(s.silence(office, ja4), Some(Silence::Missing));
+}
+
+#[test]
+fn a_client_gets_time_to_answer() {
+    let patient = Sensor::with(&SensorConfig { grace_secs: 60, ..Default::default() }, &scripts(), [7; 32]).unwrap();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    (0..5).for_each(|_| patient.page_tagged(&patient.new_visitor().0, Some(ip), view().ja4));
+    assert_eq!(patient.silence(ip, view().ja4), None);
+    // and one that answered on its first page is never unproven
+    let s = sensor();
+    s.page_tagged(&s.new_visitor().0, Some(ip), view().ja4);
+    s.reported_from(Some(ip), view().ja4);
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(s.silence(ip, view().ja4), None);
+}
+
+#[test]
 fn a_report_from_another_client_is_flagged() {
     let s = sensor();
     let (sid, _) = s.new_visitor();
@@ -268,9 +324,9 @@ fn silence_is_noticed() {
 
     // pages loaded, script never even fetched
     let (scraper, _) = s.new_visitor();
-    (0..2).for_each(|_| s.page_tagged(&scraper));
+    (0..2).for_each(|_| s.page_tagged(&scraper, None, ""));
     assert_eq!(s.assess(&scraper, view().ja4, CHROME_UA), None);
-    s.page_tagged(&scraper);
+    s.page_tagged(&scraper, None, "");
     assert_eq!(s.assess(&scraper, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
 
     // within the grace period nothing is concluded
@@ -461,10 +517,9 @@ fn play_challenge(s: &Sensor, sid: &str, view: &ServerView, cfg: &Value, mut rep
 
 #[test]
 fn challenge_page_round_trip() {
-    use crate::challenge::{GateRequest, Mode};
     let s = sensor();
     let (sid, _) = s.new_visitor();
-    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let request = gate_request(&s, &sid);
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
     assert_eq!((cfg["gate"]["bits"].as_u64(), cfg["gate"]["n"].as_u64()), (Some(10), Some(8)));
 
@@ -504,10 +559,10 @@ fn challenge_page_round_trip() {
 
 #[test]
 fn probes_decide_a_challenge() {
-    use crate::challenge::{solve_pow, GateRequest, Mode};
+    use crate::challenge::solve_pow;
     let s = sensor();
     let (sid, _) = s.new_visitor();
-    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let request = gate_request(&s, &sid);
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
     let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
     let mut report = chrome_report();
@@ -532,10 +587,10 @@ fn probes_decide_a_challenge() {
 
 #[test]
 fn open_devtools_cost_a_click_not_the_score() {
-    use crate::challenge::{solve_pow, GateRequest, Mode};
+    use crate::challenge::solve_pow;
     let s = sensor();
     let (sid, _) = s.new_visitor();
-    let request = GateRequest { client: s.challenge().client_key(None, view().ja4), score: 60, mode: Mode::Managed };
+    let request = gate_request(&s, &sid);
     let cfg = config_of(&s.challenge_script(&sid, &view(), request));
     let salt: [u8; 16] = B64.decode(cfg["gate"]["salt"].as_str().unwrap()).unwrap().try_into().unwrap();
     let mut report = chrome_report();
