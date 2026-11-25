@@ -11,6 +11,7 @@ mod logger;
 mod proxy;
 mod services;
 mod tls;
+mod uploads;
 mod waap;
 
 use clap::Parser;
@@ -334,6 +335,17 @@ fn run(cli: Cli) -> Result<(), String> {
         (Some(_), None) => return Err("firewall: needs the shield, whose bans it applies".into()),
         (None, _) => {}
     }
+    let l = &cfg.limits;
+    let uploads = Arc::new(uploads::Uploads::new(uploads::Caps {
+        per_ip: l.uploads_per_ip,
+        total: l.uploads_total,
+        hold_per_ip: l.body_hold_per_ip_bytes,
+        hold_total: l.body_hold_total_bytes,
+    }));
+    if l.client_read_timeout_secs > 0 {
+        let watch = services::UploadWatch { uploads: uploads.clone(), shield: shield.clone(), idle: Duration::from_secs(l.client_read_timeout_secs) };
+        server.add_service(background_service("uploads", watch));
+    }
     let stats = match &cfg.stats {
         Some(sc) => {
             sc.validate()?;
@@ -384,6 +396,7 @@ fn run(cli: Cli) -> Result<(), String> {
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
         stats: stats.clone(),
+        uploads,
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
@@ -393,7 +406,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut http = pingora::proxy::http_proxy(&server.configuration, waf);
     http.server_options = Some(server_options);
     http.h2_options = Some(h2_limits());
-    let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone() };
+    let first_request = (limits.header_timeout_secs > 0).then(|| Duration::from_secs(limits.header_timeout_secs));
+    let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone(), first_request };
     let mut service = Service::new("waf-proxy".to_string(), app);
 
     let mut sock_opt = TcpSocketOptions::default();

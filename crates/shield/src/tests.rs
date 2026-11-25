@@ -250,6 +250,35 @@ fn open_connections_are_capped_per_address() {
 }
 
 #[test]
+fn open_connections_are_capped_per_network_and_for_everyone() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig { allow: vec!["192.0.2.200".into()], ..ShieldConfig::default() };
+    cfg.connections.max_open_per_ip = 2;
+    cfg.connections.max_open_per_network = 5;
+    cfg.connections.max_open = 8;
+    let s = sim.shield(cfg);
+    // a botnet in one /24, two connections each: the block may hold five
+    let block: Vec<_> = (1..=10u8).flat_map(|h| [h, h]).filter_map(|h| s.open_connection(ip(&format!("198.51.100.{h}")))).collect();
+    assert_eq!(block.len(), 5);
+    assert!((s.connection_pressure() - 5.0 / 8.0).abs() < 1e-6);
+    // other networks fill what is left for everyone
+    let others: Vec<_> = (1..=10u8).filter_map(|n| s.open_connection(ip(&format!("203.0.{n}.1")))).collect();
+    assert_eq!(others.len(), 3);
+    assert!(s.open_connection(ip("192.0.2.1")).is_none());
+    assert_eq!(s.connection_pressure(), 1.0);
+    // the allow list is neither limited nor counted
+    let _own = (0..20).map(|_| s.open_connection(ip("192.0.2.200")).unwrap()).collect::<Vec<_>>();
+    assert_eq!(s.connection_pressure(), 1.0);
+    // a refusal took nothing, and a connection that ends gives everything back
+    drop(block);
+    assert!((s.connection_pressure() - 3.0 / 8.0).abs() < 1e-6);
+    let again: Vec<_> = (1..=3u8).filter_map(|h| s.open_connection(ip(&format!("198.51.100.{h}")))).collect();
+    assert_eq!(again.len(), 3);
+    drop((again, others));
+    assert_eq!(s.connection_pressure(), 0.0);
+}
+
+#[test]
 fn network_limits_group_neighbours() {
     let sim = Sim::new();
     let mut cfg = ShieldConfig::default();
@@ -269,20 +298,64 @@ fn network_limits_group_neighbours() {
     assert_eq!(reason(decisions[99]), "net-rate");
     // the next network is not affected
     assert!(s.check(&get(ip("198.51.101.1")), sim.at(0)).is_allow());
-    // a second second of excess bans the whole network, at accept time too
-    let d = (1..=60u8)
-        .map(|h| s.check(&get(ip(&format!("198.51.100.{h}"))), sim.at(1000)))
-        .find(|d| matches!(d, Decision::Drop { .. }));
-    assert_eq!(d, Some(Decision::Drop { reason: Reason::NetworkBanned }));
-    assert!(!s.should_accept(ip("198.51.100.200"), sim.at(2000)));
-    assert!(s.client_status(ip("198.51.100.200"), sim.at(2000)).network_banned_for.is_some());
+    // a second second of excess bans the whole network
+    let banned = (1..=60u8).any(|h| matches!(s.check(&get(ip(&format!("198.51.100.{h}"))), sim.at(1000)), Decision::Drop { reason: Reason::NetworkBanned }));
+    assert!(banned);
+    let neighbour = ip("198.51.100.200");
+    assert!(s.client_status(neighbour, sim.at(2000)).network_banned_for.is_some());
+    // The network holds people too: the office, the carrier's shared range. Its
+    // connections are still taken, and whoever has not proven itself is asked to
+    assert!(s.should_accept(neighbour, sim.at(2000)));
+    assert_eq!(s.check(&get(neighbour), sim.at(2000)), Decision::Challenge { reason: Reason::NetworkBanned });
+    assert!(s.check(&Request { verified: true, ..get(neighbour) }, sim.at(2000)).is_allow());
+    // an address in it that goes over its own limit is still throttled, struck
+    // and banned for itself, proven or not
+    let greedy = ip("198.51.100.201");
+    let own: Vec<Decision> = (0..80).map(|n| s.check(&Request { verified: true, ..get(greedy) }, sim.at(3000 + (n / 20) * 1000))).collect();
+    assert!(own.iter().any(|d| matches!(d, Decision::Throttle { reason: Reason::IpRate, .. })), "{own:?}");
+    assert!(own.iter().any(|d| matches!(d, Decision::Drop { reason: Reason::Banned })), "{own:?}");
+    assert!(!s.should_accept(greedy, sim.at(7000)));
+    // the next network never noticed
     assert!(s.should_accept(ip("198.51.101.200"), sim.at(2000)));
+    assert!(s.check(&get(ip("198.51.101.200")), sim.at(2000)).is_allow());
 
     // IPv6: one /48
     s.ban(ip("2001:db8:aaaa:1::1"), true, None, sim.at(0));
-    assert!(!s.should_accept(ip("2001:db8:aaaa:ffff::99"), sim.at(0)));
-    assert!(s.should_accept(ip("2001:db8:aaab::1"), sim.at(0)));
+    assert_eq!(reason(s.check(&get(ip("2001:db8:aaaa:ffff::99")), sim.at(0))), "net-banned");
+    assert!(s.check(&get(ip("2001:db8:aaab::1")), sim.at(0)).is_allow());
     assert!(s.should_accept(IpAddr::V6(Ipv6Addr::LOCALHOST), sim.at(0)));
+}
+
+#[test]
+fn an_ipv6_client_is_its_64_whatever_address_it_takes() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_ip = Rate::new(10.0, 10.0);
+    cfg.connections.max_open_per_ip = 3;
+    let s = sim.shield(cfg);
+    // a host walking through its own /64, a new address for every request
+    let walk = |n: u32| ip(&format!("2001:db8:1:2:{:x}:{:x}::1", n >> 16, n & 0xffff));
+    let decisions: Vec<Decision> = (0..100).map(|n| s.check(&get(walk(n)), sim.at(0))).collect();
+    assert_eq!(decisions.iter().filter(|d| d.is_allow()).count(), 10);
+    assert_eq!(reason(decisions[99]), "ip-rate");
+    // the subscriber next door has its own allowance
+    assert!(s.check(&get(ip("2001:db8:1:3::1")), sim.at(0)).is_allow());
+    // one entry for all those addresses, not a hundred
+    assert_eq!(s.tracked().0, 2);
+    // connections held open count together too
+    let held: Vec<_> = (0..3).map(|n| s.open_connection(walk(1000 + n)).unwrap()).collect();
+    assert!(s.open_connection(walk(2000)).is_none());
+    drop(held);
+    // a ban is the /64's, and that is what a firewall is told
+    s.take_ban_changes();
+    s.ban(walk(5), false, Some(Duration::from_secs(60)), sim.at(0));
+    assert_eq!(reason(s.check(&get(walk(77777)), sim.at(1000))), "banned");
+    assert!(!s.should_accept(walk(88888), sim.at(1000)));
+    assert_eq!(s.take_ban_changes(), [BanChange::Imposed { addr: ip("2001:db8:1:2::"), prefix: 64, secs: 60 }]);
+    // IPv4 addresses stay apart
+    assert!(s.check(&get(ip("192.0.2.1")), sim.at(0)).is_allow());
+    s.ban(ip("192.0.2.1"), false, Some(Duration::from_secs(60)), sim.at(0));
+    assert!(s.check(&get(ip("192.0.2.2")), sim.at(1000)).is_allow());
 }
 
 /// Sends `rate` requests per second, from many addresses, for `secs` seconds, ticking
@@ -386,22 +459,39 @@ fn a_firewall_is_told_of_bans_once_it_asks() {
         now += 1;
     }
     let changes = s.take_ban_changes();
+    // the network's ban is not among them: a banned network is still served,
+    // through the challenge, so it is not the firewall's to drop
     assert_eq!(
-        changes[..4],
+        changes[..3],
         [
             BanChange::Imposed { addr: ip("192.0.2.1"), prefix: 32, secs: 61 },
-            BanChange::Imposed { addr: ip("2001:db8:1::"), prefix: 48, secs: 60 },
-            BanChange::Imposed { addr: ip("2001:db8:1:2::9"), prefix: 128, secs: 5 },
+            BanChange::Imposed { addr: ip("2001:db8:1:2::"), prefix: 64, secs: 5 },
             BanChange::Lifted { addr: ip("192.0.2.1"), prefix: 32 },
         ]
     );
-    assert!(matches!(changes[4], BanChange::Imposed { addr, prefix: 32, .. } if addr == struck));
+    assert!(matches!(changes[3], BanChange::Imposed { addr, prefix: 32, .. } if addr == struck));
     assert!(s.take_ban_changes().is_empty());
     // a firewall that stops taking them costs a bounded list
     for n in 0..(MAX_BAN_CHANGES as u32 + 10) {
         s.ban(v4(0x0a00_0000 + n), false, Some(Duration::from_secs(60)), sim.at(now));
     }
     assert_eq!(s.take_ban_changes().len(), MAX_BAN_CHANGES);
+}
+
+#[test]
+fn strikes_from_outside_lead_to_a_ban_like_any_other() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig { allow: vec!["192.0.2.200".into()], ..ShieldConfig::default() });
+    let slow = ip("192.0.2.9");
+    // one strike a second: the fifth within the window is the ban
+    let decisions: Vec<Decision> = (0..5).map(|n| s.strike(slow, Reason::SlowBody, sim.at(n * 1000))).collect();
+    assert!(decisions[..4].iter().all(|d| matches!(d, Decision::Throttle { reason: Reason::SlowBody, .. })), "{decisions:?}");
+    assert_eq!(reason(decisions[4]), "banned");
+    assert_eq!(reason(s.check(&get(slow), sim.at(5000))), "banned");
+    // a single one is forgotten, and the allow list is never struck
+    assert!(matches!(s.strike(ip("192.0.2.10"), Reason::SlowBody, sim.at(0)), Decision::Throttle { .. }));
+    assert!(s.check(&get(ip("192.0.2.10")), sim.at(100_000)).is_allow());
+    assert!((0..20).all(|n| s.strike(ip("192.0.2.200"), Reason::SlowBody, sim.at(n * 1000)).is_allow()));
 }
 
 #[test]

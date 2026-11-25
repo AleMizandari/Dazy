@@ -198,6 +198,19 @@ little:
 - The proxy's own answers (refusals, challenges) get at most 10 seconds to be
   read, and errors from clients that left are summed up once a minute instead of
   logged one by one.
+- Slow uploads: a request body must keep up a minimum rate, an address may
+  have only so many uploads under way and so much held for inspection, and on
+  HTTP/2 (where Pingora has no read timeout) a body that does not start, or
+  stops while it is held, ends its connection. Each is a strike towards a ban.
+- Slowloris: a new TLS connection has 15 seconds to send its first request, and
+  on HTTP/1 every header 15 seconds from its first byte. Connections held open
+  are capped per address, per network and in all; as the proxy fills up, idle
+  ones are kept for less and less, so holding them takes a stream of new ones.
+- An IPv6 client is its /64: rates, strikes, open connections and bans count
+  for the subscriber, whatever address in its block it takes.
+- A banned network (a /24, an IPv6 /48) is not cut off: offices and carriers'
+  shared ranges are networks too. Each address in it keeps its own limits and
+  bans, which the firewall drops; everyone else in it has to pass the challenge.
 
 ## IP reputation
 

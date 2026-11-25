@@ -47,6 +47,8 @@ pub struct ServerView<'a> {
     pub ja4: &'a str,
     pub ssl: bool,
     pub ip: Option<&'a IpInfo>,
+    /// The address itself.
+    pub addr: Option<std::net::IpAddr>,
 }
 
 /// Values the sensor writes when it could not collect something.

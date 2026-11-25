@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 pub enum Reason {
     /// The address is banned.
     Banned,
-    /// Its network is banned.
+    /// Its network is banned: whoever in it has not proven itself is challenged.
     NetworkBanned,
     /// Too many new connections from the address.
     ConnectionRate,
@@ -81,6 +81,8 @@ pub enum Reason {
     CacheMissRate,
     /// The path is being cache-busted and the client has not proven itself.
     CacheBusting,
+    /// The address sent a request body too slowly, or stopped sending it.
+    SlowBody,
 }
 
 impl Reason {
@@ -104,6 +106,7 @@ impl Reason {
             Self::HandshakeRate => "handshake-rate",
             Self::CacheMissRate => "cache-miss-rate",
             Self::CacheBusting => "cache-busting",
+            Self::SlowBody => "slow-body",
         }
     }
 
@@ -234,10 +237,11 @@ pub struct ScopeStatus {
 /// some, and the shield still refuses them itself.
 const MAX_BAN_CHANGES: usize = 100_000;
 
-/// A ban imposed or lifted, as a firewall is told of it.
+/// A ban imposed or lifted, as a firewall is told of it. Bans of clients only:
+/// an IPv4 address (prefix 32) or an IPv6 /64.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BanChange {
-    /// An address (prefix 32 or 128) or a network, banned for `secs`.
+    /// Banned for `secs`.
     Imposed { addr: IpAddr, prefix: u8, secs: u64 },
     Lifted { addr: IpAddr, prefix: u8 },
 }
@@ -273,18 +277,30 @@ pub struct ClientStatus {
     pub open_connections: u32,
 }
 
-/// Holds one slot of the address's open-connection count; dropping it frees the slot.
-pub struct ConnectionGuard(Option<Arc<Entry>>);
+/// Holds one slot of the open-connection counts (the address's, its network's
+/// and everyone's); dropping it frees them.
+pub struct ConnectionGuard(Option<(Arc<Entry>, Arc<Entry>, Arc<AtomicU32>)>);
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        if let Some(e) = &self.0 {
-            e.open.fetch_sub(1, Relaxed);
+        if let Some((client, network, all)) = &self.0 {
+            client.open.fetch_sub(1, Relaxed);
+            network.open.fetch_sub(1, Relaxed);
+            all.fetch_sub(1, Relaxed);
         }
     }
 }
 
-/// Everything kept per address (and, minus `open`, per network).
+/// Takes one of at most `max` slots (0: no limit).
+fn take_slot(open: &AtomicU32, max: u32) -> bool {
+    if open.fetch_add(1, Relaxed) >= max && max > 0 {
+        open.fetch_sub(1, Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Everything kept per address and per network.
 #[derive(Default)]
 struct Entry {
     conn: Bucket,
@@ -456,6 +472,8 @@ pub struct Shield {
     networks: Cache<u128, Arc<Entry>>,
     bans: Cache<BanKey, Ban>,
     ban_filter: BanFilter,
+    /// Connections open now, from everyone not on the allow list.
+    open: Arc<AtomicU32>,
     /// Serialises changes to `bans` with the sweep that rebuilds `ban_filter`.
     ban_lock: Mutex<()>,
     /// Bans imposed and lifted since they were last taken, for a firewall to
@@ -504,6 +522,7 @@ impl Shield {
             networks: Cache::new(cap.networks),
             bans: Cache::new(cap.bans),
             ban_filter: BanFilter::new(),
+            open: Arc::default(),
             ban_lock: Mutex::new(()),
             ban_changes: Mutex::new(None),
             accepts: Bucket::default(),
@@ -543,8 +562,12 @@ impl Shield {
             return Decision::Allow;
         }
         let net = self.prefixes.network(addr);
-        if let Some(reason) = self.banned(addr, net, now_ms) {
-            return Decision::Drop { reason };
+        let addr = net::client(addr);
+        // A banned network's connections are taken: its people are let in
+        // through the challenge, which needs one (see `check`)
+        let banned = self.banned(addr, net, now_ms);
+        if banned == Some(Reason::Banned) {
+            return Decision::Drop { reason: Reason::Banned };
         }
         let f = if self.any_attack.load(Relaxed) { self.cfg.attack.tighten_factor } else { 1.0 };
         let c = &self.cfg.connections;
@@ -553,7 +576,7 @@ impl Shield {
             return self.refuse(&client, (addr, false), now_ms, Duration::ZERO, Reason::ConnectionRate).dropped();
         }
         let network = self.network(net);
-        if network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
+        if banned.is_none() && network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
             return self
                 .refuse(&network, (net, true), now_ms, Duration::ZERO, Reason::NetworkConnectionRate)
                 .dropped();
@@ -573,16 +596,34 @@ impl Shield {
     /// connection close, so this belongs around the per-connection handler.
     pub fn open_connection(&self, ip: IpAddr) -> Option<ConnectionGuard> {
         let addr = net::canonical(ip);
-        let max = self.cfg.connections.max_open_per_ip;
-        if max == 0 || self.allow.contains(addr) {
+        let c = &self.cfg.connections;
+        if self.allow.contains(addr) || (c.max_open_per_ip == 0 && c.max_open_per_network == 0 && c.max_open == 0) {
             return Some(ConnectionGuard(None));
         }
-        let client = self.client(addr);
-        if client.open.fetch_add(1, Relaxed) >= max {
-            client.open.fetch_sub(1, Relaxed);
+        if !take_slot(&self.open, c.max_open) {
             return None;
         }
-        Some(ConnectionGuard(Some(client)))
+        let network = self.network(self.prefixes.network(addr));
+        if !take_slot(&network.open, c.max_open_per_network) {
+            self.open.fetch_sub(1, Relaxed);
+            return None;
+        }
+        let client = self.client(net::client(addr));
+        if !take_slot(&client.open, c.max_open_per_ip) {
+            network.open.fetch_sub(1, Relaxed);
+            self.open.fetch_sub(1, Relaxed);
+            return None;
+        }
+        Some(ConnectionGuard(Some((client, network, self.open.clone()))))
+    }
+
+    /// How full the proxy is with open connections: 0 when few or uncapped, 1 at
+    /// `connections.max_open`. An atomic load.
+    pub fn connection_pressure(&self) -> f32 {
+        match self.cfg.connections.max_open {
+            0 => 0.0,
+            max => self.open.load(Relaxed) as f32 / max as f32,
+        }
     }
 
     /// A request, before anything else looks at it.
@@ -593,6 +634,7 @@ impl Shield {
             return Decision::Allow;
         }
         let net = self.prefixes.network(addr);
+        let addr = net::client(addr);
 
         let sites = self.sites.load();
         let added;
@@ -606,8 +648,9 @@ impl Shield {
         // Banned clients are turned away for next to nothing, whatever the
         // attack state: they are not load, and must not keep an attack going.
         // Everything else that arrives is, refused or not.
-        if let Some(reason) = self.banned(addr, net, now_ms) {
-            return Decision::Drop { reason };
+        let banned = self.banned(addr, net, now_ms);
+        if banned == Some(Reason::Banned) {
+            return Decision::Drop { reason: Reason::Banned };
         }
         self.global.hits.add();
         if let Some(s) = site {
@@ -628,9 +671,19 @@ impl Shield {
         if let Err(wait) = client.req.take(now_ms, r.per_ip.per_sec / f, r.per_ip.burst / f, cost) {
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::IpRate);
         }
-        let network = self.network(net);
-        if let Err(wait) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
-            return self.refuse(&network, (net, true), now_ms, wait, Reason::NetworkRate);
+        // A banned network is an office, a carrier's shared address range, a
+        // hosting block: the flood came from it, and so do people. Each address
+        // in it keeps its own limits and bans, above; beyond that, whoever has
+        // not proven itself is asked to, and whoever has goes on.
+        if banned == Some(Reason::NetworkBanned) {
+            if !req.verified {
+                return Decision::Challenge { reason: Reason::NetworkBanned };
+            }
+        } else {
+            let network = self.network(net);
+            if let Err(wait) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
+                return self.refuse(&network, (net, true), now_ms, wait, Reason::NetworkRate);
+            }
         }
         if !attack || req.verified {
             return Decision::Allow;
@@ -695,6 +748,7 @@ impl Shield {
         if self.allow.contains(addr) {
             return Decision::Allow;
         }
+        let addr = net::client(addr);
         let m = &self.cfg.cache_misses;
         let client = self.client(addr);
         if let Err(wait) = client.miss.take(now_ms, m.per_ip.per_sec, m.per_ip.burst, 1.0) {
@@ -714,6 +768,19 @@ impl Shield {
             return Decision::Challenge { reason: Reason::CacheBusting };
         }
         Decision::Allow
+    }
+
+    /// A strike against an address for something the proxy caught it at, such
+    /// as holding a request body back: enough of them within the strike window
+    /// and it is banned, like an address that keeps going over its rates.
+    /// `Drop` when this one made the ban.
+    pub fn strike(&self, ip: IpAddr, reason: Reason, now: Instant) -> Decision {
+        let addr = net::canonical(ip);
+        if self.allow.contains(addr) {
+            return Decision::Allow;
+        }
+        let addr = net::client(addr);
+        self.refuse(&self.client(addr), (addr, false), self.ms(now), Duration::ZERO, reason)
     }
 
     fn client(&self, addr: u128) -> Arc<Entry> {
@@ -797,15 +864,20 @@ impl Shield {
             },
         );
         self.ban_filter.set(key);
-        let (addr, prefix) = self.ban_target(key);
-        self.ban_changed(BanChange::Imposed { addr, prefix, secs: ms.div_ceil(1000) });
+        // Only a banned address is the firewall's to drop: a banned network
+        // is still served, through the challenge
+        if !key.1 {
+            let (addr, prefix) = self.ban_target(key);
+            self.ban_changed(BanChange::Imposed { addr, prefix, secs: ms.div_ceil(1000) });
+        }
     }
 
     fn ban_target(&self, (addr, network): BanKey) -> (IpAddr, u8) {
         let prefix = match (network, net::is_v4(addr)) {
             (true, _) => self.prefixes.prefix_len(addr),
             (false, true) => 32,
-            (false, false) => 128,
+            // an IPv6 client is its /64
+            (false, false) => 64,
         };
         (net::to_ip(addr), prefix)
     }
@@ -827,20 +899,22 @@ impl Shield {
     /// Bans an address, or its whole network. `None` escalates like an automatic ban.
     pub fn ban(&self, ip: IpAddr, network: bool, duration: Option<Duration>, now: Instant) {
         let addr = net::canonical(ip);
-        let key = if network { (self.prefixes.network(addr), true) } else { (addr, false) };
+        let key = if network { (self.prefixes.network(addr), true) } else { (net::client(addr), false) };
         self.impose(key, self.ms(now), duration);
     }
 
     /// Lifts a ban and forgets the offences behind it.
     pub fn unban(&self, ip: IpAddr, network: bool) {
         let addr = net::canonical(ip);
-        let key = if network { (self.prefixes.network(addr), true) } else { (addr, false) };
+        let key = if network { (self.prefixes.network(addr), true) } else { (net::client(addr), false) };
         {
             let _lock = self.ban_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.bans.remove(&key);
         }
-        let (addr, prefix) = self.ban_target(key);
-        self.ban_changed(BanChange::Lifted { addr, prefix });
+        if !network {
+            let (addr, prefix) = self.ban_target(key);
+            self.ban_changed(BanChange::Lifted { addr, prefix });
+        }
         let entry = if network { self.networks.peek(&key.0) } else { self.clients.peek(&key.0) };
         if let Some(e) = entry {
             e.strikes.clear();
@@ -1049,6 +1123,8 @@ impl Shield {
             b.filter(|b| now_ms < b.until_ms)
                 .map(|b| Duration::from_millis(b.until_ms - now_ms))
         };
+        let network = self.prefixes.network(addr);
+        let addr = net::client(addr);
         let ban = self.bans.peek(&(addr, false));
         let memory_ms = self.cfg.bans.memory_secs * 1000;
         let client = self.clients.peek(&addr);
@@ -1059,7 +1135,7 @@ impl Shield {
             }),
             banned_for: left(ban),
             bans: ban.filter(|b| now_ms < b.until_ms + memory_ms).map_or(0, |b| b.level + 1),
-            network_banned_for: left(self.bans.peek(&(self.prefixes.network(addr), true))),
+            network_banned_for: left(self.bans.peek(&(network, true))),
             open_connections: client.map_or(0, |c| c.open.load(Relaxed)),
         }
     }

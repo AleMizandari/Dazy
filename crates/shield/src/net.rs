@@ -13,6 +13,18 @@ pub(crate) fn canonical(ip: IpAddr) -> u128 {
     }
 }
 
+/// The address a client is counted by: an IPv4 address, or the /64 of an IPv6
+/// one. A /64 is what one subscriber is given, and a host can take any address
+/// in its own at will, so counting each apart would give it a fresh allowance
+/// with every address.
+pub(crate) fn client(addr: u128) -> u128 {
+    if is_v4(addr) {
+        addr
+    } else {
+        addr & (!0u128 << 64)
+    }
+}
+
 pub(crate) fn is_v4(addr: u128) -> bool {
     addr >> 32 == 0xffff
 }

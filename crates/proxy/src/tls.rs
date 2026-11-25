@@ -10,9 +10,10 @@ use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::ssl::{ClientHello, NameType, SelectCertError, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::Waker;
+use std::time::{Duration, Instant};
 use waf_security::ja4db::{self, Kind};
 use waf_security::tls_fingerprint::ClientInfo;
 use waf_shield::{Decision, Handshake, Shield};
@@ -20,31 +21,132 @@ use waf_stats::Stats;
 
 type InfoIndex = boring::ex_data::Index<Ssl, Arc<Connection>>;
 
+/// What connections measure time from.
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 /// Refusals on one connection after which it is closed: a client that keeps
 /// being refused is made to connect again, through the connection limits.
 const REFUSALS_BEFORE_CLOSE: u32 = 50;
+
+#[derive(Default)]
+struct Closing {
+    closing: AtomicBool,
+    /// A request has arrived on the connection.
+    served: AtomicBool,
+    /// A request is being served: what the client sends now is its body.
+    in_request: AtomicBool,
+    /// When the header of the next request began to arrive, in milliseconds
+    /// since the process started; 0 while none has.
+    header_since: AtomicU64,
+    /// Whoever is waiting to read from the connection, to be told.
+    reader: Mutex<Option<Waker>>,
+}
+
+/// Ends a connection from outside its own requests: HTTP/2 on its next read,
+/// every stream with it (see `h2_capture`). A reader waiting for the client is
+/// woken, so a connection the client has gone quiet on ends as well.
+#[derive(Clone, Default)]
+pub struct Closer(Arc<Closing>);
+
+impl Closer {
+    pub fn close(&self) {
+        self.0.closing.store(true, Relaxed);
+        let reader = self.0.reader.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
+    pub fn closing(&self) -> bool {
+        self.0.closing.load(Relaxed)
+    }
+
+    /// Whether a request has arrived on the connection.
+    pub fn served(&self) -> bool {
+        self.0.served.load(Relaxed)
+    }
+
+    /// Bytes arrived on an HTTP/1 connection. Between requests they are the
+    /// next request's header, which has `limit` from its first byte to be
+    /// complete: sent a byte at a time it would otherwise never time out,
+    /// since every byte is in time for the next read.
+    pub fn bytes_arrived(&self, limit: Duration) {
+        if self.0.in_request.load(Relaxed) {
+            return;
+        }
+        let now = (STARTED.elapsed().as_millis() as u64).max(1);
+        match self.0.header_since.load(Relaxed) {
+            0 => self.0.header_since.store(now, Relaxed),
+            since if now - since > limit.as_millis() as u64 => self.close(),
+            _ => {}
+        }
+    }
+
+    /// The connection's reader is about to wait for the client.
+    pub fn waiting(&self, reader: &Waker) {
+        let mut slot = self.0.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.as_ref().is_some_and(|known| known.will_wake(reader)) {
+            *slot = Some(reader.clone());
+        }
+        drop(slot);
+        // closed between the reader's check and its going to wait
+        if self.closing() {
+            reader.wake_by_ref();
+        }
+    }
+}
 
 /// One TLS connection as the proxy keeps it: what the client's handshake gave
 /// away, and whether the connection is to end.
 pub struct Connection {
     pub client: ClientInfo,
-    closing: AtomicBool,
+    closer: Closer,
     refused: AtomicU32,
 }
 
 impl Connection {
     pub fn new(client: ClientInfo) -> Self {
-        Self { client, closing: AtomicBool::new(false), refused: AtomicU32::new(0) }
+        Self { client, closer: Closer::default(), refused: AtomicU32::new(0) }
     }
 
     /// Ends the connection: HTTP/2 on its next read, every stream with it
     /// (see `h2_capture`); HTTP/1 is ended by not keeping it alive.
     pub fn close(&self) {
-        self.closing.store(true, Relaxed);
+        self.closer.close();
     }
 
     pub fn closing(&self) -> bool {
-        self.closing.load(Relaxed)
+        self.closer.closing()
+    }
+
+    /// A request's header is complete and the request is being served.
+    pub fn request_began(&self) {
+        let state = &self.closer.0;
+        if !state.served.load(Relaxed) {
+            state.served.store(true, Relaxed);
+        }
+        state.in_request.store(true, Relaxed);
+        state.header_since.store(0, Relaxed);
+    }
+
+    /// Bytes arrived on the connection, which is HTTP/1: see [`Closer::bytes_arrived`].
+    pub fn bytes_arrived(&self, limit: Duration) {
+        self.closer.bytes_arrived(limit);
+    }
+
+    /// The request is over: what arrives next is the next one's header.
+    pub fn request_ended(&self) {
+        self.closer.0.in_request.store(false, Relaxed);
+    }
+
+    /// The connection's reader is about to wait for the client.
+    pub fn reader_waiting(&self, reader: &Waker) {
+        self.closer.waiting(reader);
+    }
+
+    /// For ending the connection later, from somewhere else.
+    pub fn closer(&self) -> Closer {
+        self.closer.clone()
     }
 
     /// Counts a request refused on this connection; true once there were

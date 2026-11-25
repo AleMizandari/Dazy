@@ -138,6 +138,8 @@ struct Page {
     last_seq: u32,
     /// Hash of the TLS fingerprint and User-Agent the script was served to.
     served_to: u64,
+    /// The network it was served to: see [`network`].
+    network: u128,
     touch_device: bool,
     /// Which build of the script this page was given.
     variant: usize,
@@ -435,19 +437,19 @@ impl Sensor {
     /// reports were clean, a person was seen using a page, and the request comes
     /// from the browser the script was served to (its TLS stack and User-Agent),
     /// so the cookie copied to another client does not carry it over.
-    pub fn vouches_for(&self, sid: &str, ja4: &str, user_agent: &str) -> bool {
-        self.seen_running(sid, ja4, user_agent, true)
+    pub fn vouches_for(&self, sid: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> bool {
+        self.seen_running(sid, ip, ja4, user_agent, true)
     }
 
     /// Whether the request comes from a browser the script ran in, with clean
     /// reports, on a page it was served: what a page's own calls to the site
     /// (fetch, XHR) carry. A person need not have been seen yet: the tab may
     /// just have opened.
-    pub fn runs_in(&self, sid: &str, ja4: &str, user_agent: &str) -> bool {
-        self.seen_running(sid, ja4, user_agent, false)
+    pub fn runs_in(&self, sid: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> bool {
+        self.seen_running(sid, ip, ja4, user_agent, false)
     }
 
-    fn seen_running(&self, sid: &str, ja4: &str, user_agent: &str, person: bool) -> bool {
+    fn seen_running(&self, sid: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str, person: bool) -> bool {
         let Some(session) = self.sessions.get(sid) else {
             return false;
         };
@@ -456,8 +458,11 @@ impl Sensor {
         if s.reports == 0 || (person && !s.human_input) || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
             return false;
         }
-        let client = self.client(ja4, user_agent);
-        s.pages.iter().any(|page| page.served_to == client)
+        // From the same network too: what spares a client an attack's measures
+        // must not be a cookie that works from every machine of a botnet that
+        // runs the same browser build.
+        let (client, network) = (self.client(ja4, user_agent), network(ip));
+        s.pages.iter().any(|page| page.served_to == client && page.network == network)
     }
 
     pub fn challenge(&self) -> &Challenge {
@@ -511,6 +516,7 @@ impl Sensor {
             nonce,
             last_seq: 0,
             served_to: self.served_to(view),
+            network: network(view.addr),
             touch_device: false,
             variant,
             gate,
@@ -652,6 +658,17 @@ impl Sensor {
             findings: Vec::new(),
             human_input: false,
         })
+    }
+}
+
+/// The network a visitor's word is good in: an IPv4 /24 or an IPv6 /64, as for
+/// the challenge pass. Wide enough for an address that changes within its
+/// provider's block.
+fn network(ip: Option<IpAddr>) -> u128 {
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(v4)) => u128::from(v4.to_ipv6_mapped()) & (!0u128 << 8),
+        Some(IpAddr::V6(v6)) => u128::from(v6) & (!0u128 << 64),
+        None => 0,
     }
 }
 

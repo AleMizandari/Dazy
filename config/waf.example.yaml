@@ -20,7 +20,25 @@ limits:
   keepalive_timeout_secs: 60
   keepalive_requests: 10000
   h2_idle_timeout_secs: 120
+  header_timeout_secs: 15          # a new TLS connection has this long to send its first
+                                   # request, and on HTTP/1 every request header this
+                                   # long from its first byte: a header sent a byte at a
+                                   # time would otherwise never time out
+  keepalive_under_pressure_secs: 5 # idle connections are kept only this long once the
+                                   # proxy holds 3/4 of shield.connections.max_open, and
+                                   # are closed when answered above 9/10
   max_request_body_bytes: 0        # 0 = unlimited
+  # Request bodies still arriving. Each holds a connection to the origin, and
+  # content inspection holds what has arrived of the first megabyte in memory.
+  body_min_rate: 500               # bytes a second on average, after the grace: a body
+  body_grace_secs: 20              # of N bytes may take 20 s + N/500 s. 0 = no minimum
+  uploads_per_ip: 64               # under way at once, per address (an IPv6 /64)...
+  uploads_total: 4096              # ...and in all; past that, 429 and 503
+  body_hold_per_ip_bytes: 16777216     # held for inspection, per address...
+  body_hold_total_bytes: 536870912     # ...and in all
+  # On HTTP/2, where Pingora has no timeout for reading a body, a body that has
+  # not begun to arrive, or is held and stops arriving, for client_read_timeout_secs
+  # ends its connection. Each of these counts as a strike against the address.
 
 upstream:
   connect_timeout_ms: 2000
@@ -151,7 +169,9 @@ shield:
   connections:
     per_ip: { per_sec: 20, burst: 60 }   # new connections per second, refused before TLS
     per_network: { per_sec: 200, burst: 600 }   # per /24 (IPv4) or /48 (IPv6)
-    max_open_per_ip: 256
+    max_open_per_ip: 256               # held open at once, per address (an IPv6 /64)
+    max_open_per_network: 8192         # per network
+    max_open: 100000                   # by everyone: what the machine has memory for
   handshakes:                         # judged at the ClientHello, before the key exchange
     per_tool_fingerprint: { per_sec: 1000, burst: 5000 }   # handshakes of one JA4 the
                                       # database knows is not a browser (library, tool,

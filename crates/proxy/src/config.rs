@@ -222,8 +222,28 @@ pub struct Limits {
     /// Requests served per connection before it is closed. 0 = unlimited.
     pub keepalive_requests: u32,
     pub h2_idle_timeout_secs: u64,
+    /// A new TLS connection must send its first request within this long, and
+    /// on HTTP/1 every later request header must arrive within this long of
+    /// its first byte, or the connection is closed. 0 = no limit.
+    pub header_timeout_secs: u64,
+    /// When the proxy is at three quarters of `shield.connections.max_open`,
+    /// idle connections are kept only this long; above nine tenths, not at all.
+    pub keepalive_under_pressure_secs: u64,
     /// 0 = unlimited.
     pub max_request_body_bytes: u64,
+    /// A request body must arrive at this many bytes a second on average,
+    /// after `body_grace_secs` to get going: a body of N bytes may take the
+    /// grace plus N / rate seconds. 0 = no minimum.
+    pub body_min_rate: u64,
+    pub body_grace_secs: u64,
+    /// Requests whose body is still arriving, per address (an IPv6 /64) and
+    /// in all. Each holds a connection to the origin. 0 = unlimited.
+    pub uploads_per_ip: usize,
+    pub uploads_total: usize,
+    /// Bytes of request bodies held in memory until content inspection has
+    /// read them, per address and in all. 0 = unlimited.
+    pub body_hold_per_ip_bytes: usize,
+    pub body_hold_total_bytes: usize,
 }
 
 impl Default for Limits {
@@ -234,7 +254,15 @@ impl Default for Limits {
             keepalive_timeout_secs: 60,
             keepalive_requests: 10_000,
             h2_idle_timeout_secs: 120,
+            header_timeout_secs: 15,
+            keepalive_under_pressure_secs: 5,
             max_request_body_bytes: 0,
+            body_min_rate: 500,
+            body_grace_secs: 20,
+            uploads_per_ip: 64,
+            uploads_total: 4096,
+            body_hold_per_ip_bytes: 16 << 20,
+            body_hold_total_bytes: 512 << 20,
         }
     }
 }

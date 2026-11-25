@@ -1,7 +1,8 @@
 //! The h2 library hides what the HTTP/2 fingerprint needs, so we watch the first
 //! decrypted bytes of the connection as they pass through to it. Being in the
-//! way of every read, this is also where an HTTP/2 connection the proxy wants
-//! closed is ended: Pingora cannot close one from a request.
+//! way of every read, this is also where a connection the proxy wants closed
+//! is ended: Pingora cannot close an HTTP/2 connection from a request, nor
+//! any connection that has not sent one.
 
 use async_trait::async_trait;
 use pingora::apps::ServerApp;
@@ -30,6 +31,8 @@ struct H2Capture {
     /// Still taking the fingerprint.
     capturing: bool,
     buf: Vec<u8>,
+    /// On HTTP/1: how long a request header has to arrive, from its first byte.
+    header_limit: Option<Duration>,
 }
 
 impl H2Capture {
@@ -71,6 +74,17 @@ impl AsyncRead for H2Capture {
         }
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if res.is_pending() {
+            // waiting for the client: to be woken if the connection is closed meanwhile
+            if let Some(connection) = self.connection() {
+                connection.reader_waiting(cx.waker());
+            }
+        }
+        if let (Some(limit), Poll::Ready(Ok(())), true) = (self.header_limit, &res, buf.filled().len() > before) {
+            if let Some(connection) = self.connection() {
+                connection.bytes_arrived(limit);
+            }
+        }
         if self.capturing && matches!(res, Poll::Ready(Ok(()))) {
             let this = &mut *self;
             this.observe(&buf.filled()[before..]);
@@ -185,6 +199,11 @@ pub struct FingerprintApp<A> {
     /// Counts each connection as open for as long as it lasts, so one address
     /// cannot hold more than the shield allows.
     pub shield: Option<Arc<waf_shield::Shield>>,
+    /// How long a new TLS connection has to send its first request, and on
+    /// HTTP/1 every request header to arrive from its first byte. Pingora
+    /// waits a minute for every piece of a header, so one sent a byte at a
+    /// time, or never, holds its connection for as long as it likes.
+    pub first_request: Option<Duration>,
 }
 
 #[async_trait]
@@ -195,19 +214,34 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
             (Some(shield), Some(ip)) => Some(shield.open_connection(ip)?),
             _ => None,
         };
-        let digest = stream
-            .get_ssl_digest()
-            .filter(|_| matches!(stream.selected_alpn_proto(), Some(ALPN::H2)));
+        let capturing = matches!(stream.selected_alpn_proto(), Some(ALPN::H2));
+        let digest = stream.get_ssl_digest();
+        let closer = digest.as_ref().and_then(|d| d.extension.get::<Connection>()).map(Connection::closer);
         let stream: Stream = match digest {
             Some(digest) => Box::new(H2Capture {
                 inner: stream,
                 digest,
-                capturing: true,
+                capturing,
                 buf: Vec::new(),
+                // HTTP/2 has no header that could be told from the rest
+                header_limit: self.first_request.filter(|_| !capturing),
             }),
             None => stream,
         };
-        self.app.process_new(stream, shutdown).await
+        let app = self.app.process_new(stream, shutdown);
+        let (Some(closer), Some(first_request)) = (closer, self.first_request) else {
+            return app.await;
+        };
+        tokio::pin!(app);
+        tokio::select! {
+            biased;
+            done = &mut app => return done,
+            _ = tokio::time::sleep(first_request) => {}
+        }
+        if !closer.served() {
+            closer.close();
+        }
+        app.await
     }
 
     async fn cleanup(&self) {

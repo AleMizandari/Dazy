@@ -1,4 +1,5 @@
-//! The shield's bans in the kernel's firewall (nftables): a banned client's
+//! The shield's bans of clients (an IPv4 address, an IPv6 /64) in the kernel's
+//! firewall (nftables): a banned client's
 //! packets to the proxy's ports are dropped as they arrive, before connection
 //! tracking and the TCP handshake, instead of the shield refusing each
 //! connection after the kernel has set it up. The shield stays the authority:
@@ -47,14 +48,16 @@ impl FirewallConfig {
     }
 }
 
-/// The set an address or network goes in: addresses and networks apart, so
-/// that a network never overlaps an address in a set that holds intervals.
-fn set_of(addr: IpAddr, prefix: u8) -> (&'static str, String) {
+/// The set a banned client goes in, and the element that stands for it. The
+/// shield bans IPv4 addresses and IPv6 /64s: a /64 is kept as its first
+/// address and matched under a mask, which needs no interval set (those refuse
+/// an element that overlaps one already there). Anything else is not a client's
+/// ban and is left to the shield.
+fn set_of(addr: IpAddr, prefix: u8) -> Option<(&'static str, String)> {
     match (addr, prefix) {
-        (IpAddr::V4(a), 32) => ("a4", a.to_string()),
-        (IpAddr::V4(a), p) => ("n4", format!("{a}/{p}")),
-        (IpAddr::V6(a), 128) => ("a6", a.to_string()),
-        (IpAddr::V6(a), p) => ("n6", format!("{a}/{p}")),
+        (IpAddr::V4(a), 32) => Some(("a4", a.to_string())),
+        (IpAddr::V6(a), 64) => Some(("c6", a.to_string())),
+        _ => None,
     }
 }
 
@@ -67,16 +70,12 @@ fn setup_script(table: &str, ports: &[u16]) -> String {
          delete table inet {table}\n\
          table inet {table} {{\n\
          \tset a4 {{ type ipv4_addr; flags timeout; }}\n\
-         \tset n4 {{ type ipv4_addr; flags interval, timeout; }}\n\
-         \tset a6 {{ type ipv6_addr; flags timeout; }}\n\
-         \tset n6 {{ type ipv6_addr; flags interval, timeout; }}\n\
+         \tset c6 {{ type ipv6_addr; flags timeout; }}\n\
          \tchain banned {{\n\
          \t\ttype filter hook prerouting priority raw; policy accept;\n\
          \t\ttcp dport != {{ {ports} }} accept\n\
          \t\tip saddr @a4 counter drop\n\
-         \t\tip saddr @n4 counter drop\n\
-         \t\tip6 saddr @a6 counter drop\n\
-         \t\tip6 saddr @n6 counter drop\n\
+         \t\tip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop\n\
          \t}}\n\
          }}\n"
     )
@@ -87,15 +86,11 @@ fn setup_script(table: &str, ports: &[u16]) -> String {
 fn changes_script(table: &str, changes: &[BanChange]) -> String {
     let mut out = String::new();
     for change in changes {
+        let (BanChange::Imposed { addr, prefix, .. } | BanChange::Lifted { addr, prefix }) = *change;
+        let Some((set, elem)) = set_of(addr, prefix) else { continue };
         let _ = match *change {
-            BanChange::Imposed { addr, prefix, secs } => {
-                let (set, elem) = set_of(addr, prefix);
-                writeln!(out, "add element inet {table} {set} {{ {elem} timeout {}s }}", secs.max(1))
-            }
-            BanChange::Lifted { addr, prefix } => {
-                let (set, elem) = set_of(addr, prefix);
-                writeln!(out, "destroy element inet {table} {set} {{ {elem} }}")
-            }
+            BanChange::Imposed { secs, .. } => writeln!(out, "add element inet {table} {set} {{ {elem} timeout {}s }}", secs.max(1)),
+            BanChange::Lifted { .. } => writeln!(out, "destroy element inet {table} {set} {{ {elem} }}"),
         };
     }
     out
@@ -196,9 +191,9 @@ mod tests {
         assert!(script.starts_with("add table inet waf\ndelete table inet waf\ntable inet waf {"));
         assert!(script.contains("tcp dport != { 80, 443 } accept"));
         assert!(script.contains("type filter hook prerouting priority raw; policy accept;"));
-        for set in ["a4", "n4", "a6", "n6"] {
-            assert!(script.contains(&format!("set {set} {{")) && script.contains(&format!("saddr @{set} counter drop")), "{set}");
-        }
+        assert!(script.contains("set a4 {") && script.contains("ip saddr @a4 counter drop"));
+        assert!(script.contains("set c6 {") && script.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop"));
+        assert!(!script.contains("interval"));
     }
 
     #[test]
@@ -207,21 +202,20 @@ mod tests {
             "waf",
             &[
                 BanChange::Imposed { addr: ip("192.0.2.1"), prefix: 32, secs: 60 },
+                BanChange::Imposed { addr: ip("2001:db8:1:2::"), prefix: 64, secs: 0 },
+                // not a client's ban: left to the shield
                 BanChange::Imposed { addr: ip("198.51.100.0"), prefix: 24, secs: 120 },
-                BanChange::Imposed { addr: ip("2001:db8::9"), prefix: 128, secs: 0 },
                 BanChange::Imposed { addr: ip("2001:db8:1::"), prefix: 48, secs: 21600 },
                 BanChange::Lifted { addr: ip("192.0.2.1"), prefix: 32 },
-                BanChange::Lifted { addr: ip("2001:db8:1::"), prefix: 48 },
+                BanChange::Lifted { addr: ip("2001:db8:1:2::"), prefix: 64 },
             ],
         );
         assert_eq!(
             script,
             "add element inet waf a4 { 192.0.2.1 timeout 60s }\n\
-             add element inet waf n4 { 198.51.100.0/24 timeout 120s }\n\
-             add element inet waf a6 { 2001:db8::9 timeout 1s }\n\
-             add element inet waf n6 { 2001:db8:1::/48 timeout 21600s }\n\
+             add element inet waf c6 { 2001:db8:1:2:: timeout 1s }\n\
              destroy element inet waf a4 { 192.0.2.1 }\n\
-             destroy element inet waf n6 { 2001:db8:1::/48 }\n"
+             destroy element inet waf c6 { 2001:db8:1:2:: }\n"
         );
     }
 

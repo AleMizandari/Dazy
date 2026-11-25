@@ -28,6 +28,7 @@ fn view() -> ServerView<'static> {
         ja4: "t13d1516h2_8daaf6152771_02713d6af862",
         ssl: true,
         ip: None,
+        addr: "203.0.113.20".parse().ok(),
     }
 }
 
@@ -207,7 +208,7 @@ fn old_reports_are_forgotten() {
     let sid = reported(&s, &view(), &chrome_report());
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!(s.assess(&sid, view().ja4, CHROME_UA), None);
-    assert!(!s.vouches_for(&sid, view().ja4, CHROME_UA));
+    assert!(!s.vouches_for(&sid, view().addr, view().ja4, CHROME_UA));
     // and the visitor is measured afresh
     let fresh = sensor();
     let sid = reported(&fresh, &view(), &chrome_report());
@@ -630,22 +631,28 @@ fn vouches_only_for_a_person_on_the_browser_it_saw() {
     };
     let ja4 = view().ja4;
     let person = report_from(&s, &chrome_report());
-    assert!(s.vouches_for(&person, ja4, CHROME_UA));
+    assert!(s.vouches_for(&person, view().addr, ja4, CHROME_UA));
     // the cookie on another client: another User-Agent, or another TLS stack
-    assert!(!s.vouches_for(&person, ja4, "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"));
-    assert!(!s.vouches_for(&person, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
+    assert!(!s.vouches_for(&person, view().addr, ja4, "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"));
+    assert!(!s.vouches_for(&person, view().addr, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
     // a clean browser nobody was seen using, and a visitor never seen at all
     let mut idle = chrome_report();
     idle["behaviour"]["counts"] = json!({ "mousemove": 0, "click": 0, "keydown": 0, "wheel": 0, "touchstart": 0, "untrusted": 0 });
     idle["behaviour"]["clicks"] = json!([]);
     let idle = report_from(&s, &idle);
-    assert!(!s.vouches_for(&idle, ja4, CHROME_UA));
-    assert!(!s.vouches_for("nobody", ja4, CHROME_UA));
+    assert!(!s.vouches_for(&idle, view().addr, ja4, CHROME_UA));
+    assert!(!s.vouches_for("nobody", view().addr, ja4, CHROME_UA));
+    // the cookie on the same browser build elsewhere: another network, or the
+    // other address family; an address that moved within its block is the same
+    assert!(!s.vouches_for(&person, "198.51.100.7".parse().ok(), ja4, CHROME_UA));
+    assert!(!s.vouches_for(&person, "2001:db8::1".parse().ok(), ja4, CHROME_UA));
+    assert!(!s.runs_in(&person, "198.51.100.7".parse().ok(), ja4, CHROME_UA));
+    assert!(s.vouches_for(&person, "203.0.113.250".parse().ok(), ja4, CHROME_UA));
     // the script did run in that browser, though: its page's own calls count
-    assert!(s.runs_in(&idle, ja4, CHROME_UA) && s.runs_in(&person, ja4, CHROME_UA));
-    assert!(!s.runs_in(&idle, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
+    assert!(s.runs_in(&idle, view().addr, ja4, CHROME_UA) && s.runs_in(&person, view().addr, ja4, CHROME_UA));
+    assert!(!s.runs_in(&idle, view().addr, "t13d1312h2_f57a46bbacb6_f50d94e863eb", CHROME_UA));
     // a visitor given a script that never reported
     let (silent, _) = s.new_visitor();
     s.script_for(&silent, &view());
-    assert!(!s.runs_in(&silent, ja4, CHROME_UA) && !s.runs_in("nobody", ja4, CHROME_UA));
+    assert!(!s.runs_in(&silent, view().addr, ja4, CHROME_UA) && !s.runs_in("nobody", view().addr, ja4, CHROME_UA));
 }

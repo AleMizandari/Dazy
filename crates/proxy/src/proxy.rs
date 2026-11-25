@@ -4,6 +4,7 @@ use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::{strip_port, HostMap};
 use crate::inject::{self, Csp, Injector};
 use crate::tls::Connection;
+use crate::uploads::{Refused, Upload, Uploads};
 use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -63,6 +64,8 @@ pub struct WafProxy {
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
     pub stats: Option<Arc<Stats>>,
+    /// Request bodies on their way in: how many, and how much is held.
+    pub uploads: Arc<Uploads>,
 }
 
 /// The response cache, as the proxy uses it.
@@ -140,6 +143,12 @@ pub struct Ctx {
     /// how much of the body it has been given.
     waf_spent: Duration,
     waf_bytes: usize,
+    /// The request's body is still arriving: its place among the uploads under
+    /// way, and what is held of it.
+    upload: Option<Upload>,
+    /// When the body began to be waited for, and when some of it last arrived.
+    body_started: Option<Instant>,
+    body_last: Option<Instant>,
     /// When the request started, and when it went to the origin.
     started: Option<Instant>,
     origin_started: Option<Instant>,
@@ -158,6 +167,7 @@ struct ClientView {
     ja4: String,
     ssl: bool,
     ip: Option<IpInfo>,
+    addr: Option<std::net::IpAddr>,
 }
 
 impl ClientView {
@@ -173,6 +183,7 @@ impl ClientView {
             ja4: client_info(session).map(|i| i.ja4.clone()).unwrap_or_default(),
             ssl: is_tls(session),
             ip,
+            addr: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
         }
     }
 
@@ -186,6 +197,7 @@ impl ClientView {
             ja4: &self.ja4,
             ssl: self.ssl,
             ip: self.ip.as_ref(),
+            addr: self.addr,
         }
     }
 }
@@ -248,7 +260,14 @@ impl WafProxy {
                 return respond(session, 405, &[], Bytes::new()).await;
             }
             let mut body = Vec::new();
-            while let Some(chunk) = session.read_request_body().await? {
+            // a report is small and comes at once; HTTP/2 has no read timeout of its own
+            let patience = Duration::from_secs(self.limits.client_read_timeout_secs.max(1));
+            loop {
+                let Ok(chunk) = tokio::time::timeout(patience, session.read_request_body()).await else {
+                    close_connection(session);
+                    return respond(session, 408, &[], Bytes::new()).await;
+                };
+                let Some(chunk) = chunk? else { break };
                 if body.len() + chunk.len() > MAX_REPORT_BYTES {
                     return respond(session, 413, &[], Bytes::new()).await;
                 }
@@ -391,6 +410,126 @@ impl WafProxy {
 }
 
 impl WafProxy {
+    /// Content inspection's part in a piece of the request body.
+    async fn inspect_body_piece(&self, session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<()> {
+        // The body is held back until it has been inspected: a backend that has
+        // already read an attack cannot be protected from it any more.
+        let Some(waap) = &self.waap else {
+            return Ok(());
+        };
+        if let Some(mut held) = ctx.waf_body.take() {
+            if let Some(chunk) = body.take() {
+                // what is kept in memory for one address, and for all, has a limit
+                if let Some(Err(refused)) = ctx.upload.as_mut().map(|upload| upload.hold(chunk.len())) {
+                    ctx.action = Some("upload-limit");
+                    let status = if refused == Refused::Address { 429 } else { 503 };
+                    return Error::e_explain(ErrorType::HTTPStatus(status), "too much request body held for inspection");
+                }
+                held.extend_from_slice(&chunk);
+            }
+            let full = held.len() >= waap.max_body_bytes;
+            if !end_of_stream && !full {
+                ctx.waf_body = Some(held);
+                // an empty piece means "nothing yet"; no piece at all would end the body
+                *body = Some(Bytes::new());
+                return Ok(());
+            }
+            // read now, and on its way out
+            if let Some(upload) = &mut ctx.upload {
+                upload.release_held();
+            }
+            if held.is_empty() {
+                return Ok(());
+            }
+            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Block {
+                ctx.action = Some("waf-too-large");
+                return Error::e_explain(ErrorType::HTTPStatus(413), "request body larger than content inspection allows");
+            }
+            let req = session.req_header();
+            let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
+            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
+                // Too large to hold back whole: read as a stream from here on,
+                // each piece forwarded once it has been read
+                let mut stream = waap.body_stream(req.uri.path(), content_type);
+                let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
+                    let complete = stream.push(&held, deadline);
+                    (stream.worst(), complete)
+                });
+                self.judge_stream(session, ctx, waap, found)?;
+                if !complete {
+                    self.out_of_time(ctx, waap)?;
+                } else {
+                    ctx.waf_stream = Some(stream);
+                }
+                *body = Some(Bytes::from(held));
+                return Ok(());
+            }
+            let (found, complete) = timed_inspection(ctx, waap, held.len(), |ctx, deadline| {
+                let cookies = cookies(req);
+                let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
+                waap.inspect_body(&origin, content_type, &held)
+            });
+            self.judge_body(session, ctx, waap, found)?;
+            if !complete {
+                self.out_of_time(ctx, waap)?;
+                *body = Some(Bytes::from(held));
+                return Ok(());
+            }
+            *body = Some(Bytes::from(held));
+        } else if let Some(mut stream) = ctx.waf_stream.take() {
+            let chunk = body.as_ref().filter(|chunk| !chunk.is_empty());
+            let len = chunk.map_or(0, |chunk| chunk.len());
+            let (found, complete) = timed_inspection(ctx, waap, len, |_, deadline| {
+                let mut complete = chunk.is_none_or(|chunk| stream.push(chunk, deadline));
+                if end_of_stream && complete {
+                    complete = stream.finish(deadline);
+                }
+                (stream.worst(), complete)
+            });
+            self.judge_stream(session, ctx, waap, found)?;
+            if !complete {
+                return self.out_of_time(ctx, waap);
+            }
+            if !end_of_stream {
+                ctx.waf_stream = Some(stream);
+            }
+        }
+        Ok(())
+    }
+
+    /// A strike for the client whose request body came too slowly or stopped.
+    fn slow_body(&self, session: &Session, ctx: &mut Ctx) {
+        ctx.shield = Some(Reason::SlowBody.as_str());
+        if let (Some(shield), Some(ip)) = (&self.shield, session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip())) {
+            shield.strike(ip, Reason::SlowBody, Instant::now());
+        }
+    }
+
+    /// Takes on a request whose body is still to come: its address, and all
+    /// addresses together, may have only so many under way. True if it may go on.
+    async fn admit_upload(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        if ctx.upload.is_some() || session.is_body_empty() {
+            return Ok(true);
+        }
+        let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
+            return Ok(true);
+        };
+        match self.uploads.begin(ip) {
+            Ok(upload) => {
+                ctx.upload = Some(upload);
+                ctx.body_started = Some(Instant::now());
+                Ok(true)
+            }
+            Err(refused) => {
+                ctx.action = Some("upload-limit");
+                count_refusal(session);
+                let status = if refused == Refused::Address { 429 } else { 503 };
+                respond(session, status, &[(http::header::RETRY_AFTER, "5".to_string())], Bytes::from_static(b"Too many uploads under way\n")).await?;
+                Ok(false)
+            }
+        }
+    }
+
     /// Adds the request, as it ended, to the traffic counters.
     fn count(&self, session: &Session, ctx: &Ctx, stats: &Stats) {
         let req = session.req_header();
@@ -669,9 +808,20 @@ impl WafProxy {
         match decision {
             ShieldDecision::Allow => Ok(false),
             ShieldDecision::Throttle { reason, .. } if own && shared(reason) && self.sensor.is_some() => Ok(false),
-            ShieldDecision::Challenge { .. } => {
-                if own || self.sensor.is_none() {
+            ShieldDecision::Challenge { reason } => {
+                if own {
                     return Ok(false);
+                }
+                if self.sensor.is_none() {
+                    // No way to ask a client to prove itself. An attack is then
+                    // left to the rate limits; a banned network stays refused.
+                    if reason != Reason::NetworkBanned {
+                        return Ok(false);
+                    }
+                    ctx.action = Some("shield-throttled");
+                    count_refusal(session);
+                    respond(session, 429, &[(http::header::RETRY_AFTER, "60".to_string())], Bytes::from_static(b"Too many requests\n")).await?;
+                    return Ok(true);
                 }
                 let score = ctx.bot.map_or(0, |b| b.score);
                 let is_api = ctx.is_api;
@@ -940,7 +1090,19 @@ impl ProxyHttp for WafProxy {
         let limits = &self.limits;
         session.set_read_timeout(Some(Duration::from_secs(limits.client_read_timeout_secs)));
         session.set_write_timeout(Some(Duration::from_secs(limits.client_write_timeout_secs)));
-        session.set_keepalive(Some(limits.keepalive_timeout_secs));
+        // An idle connection costs memory and a file descriptor. With room to
+        // spare it is kept; as the proxy fills up it is kept for less, and
+        // near the limit closed once answered: whoever holds connections open
+        // to use them up then has to keep making new ones, under the rate limits.
+        let pressure = self.shield.as_ref().map_or(0.0, |shield| shield.connection_pressure());
+        session.set_keepalive(match pressure {
+            p if p >= 0.9 => None,
+            p if p >= 0.75 => Some(limits.keepalive_under_pressure_secs.min(limits.keepalive_timeout_secs)),
+            _ => Some(limits.keepalive_timeout_secs),
+        });
+        if let Some(connection) = connection(session) {
+            connection.request_began();
+        }
 
         let req = session.req_header();
         let host = request_host(req).map(str::to_string);
@@ -998,7 +1160,7 @@ impl ProxyHttp for WafProxy {
             ctx.has_pass = checks.has_pass(&cookies, host, client_ip, ja4, user_agent);
             ctx.verified = (ctx.has_pass && checks.use_pass(&cookies, host, client_ip, ja4, user_agent))
                 || (attack
-                    && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, ja4, user_agent) || (!page && sensor.runs_in(sid, ja4, user_agent))));
+                    && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, client_ip, ja4, user_agent) || (!page && sensor.runs_in(sid, client_ip, ja4, user_agent))));
         }
 
         // 1. The shield: floods and abusive clients are turned away before
@@ -1258,6 +1420,9 @@ impl ProxyHttp for WafProxy {
     /// should have answered counts towards the client's miss limit and the
     /// path's busting guard. Pingora calls this only once the cache has missed.
     async fn proxy_upstream_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        if !self.admit_upload(session, ctx).await? {
+            return Ok(false);
+        }
         let (Some(shield), Some(site)) = (&self.shield, &ctx.site) else {
             return Ok(true);
         };
@@ -1382,90 +1547,44 @@ impl ProxyHttp for WafProxy {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        let arrived = body.as_ref().map_or(0, |b| b.len());
+        ctx.body_bytes += arrived as u64;
+        if arrived > 0 {
+            ctx.body_last = Some(Instant::now());
+            if let Some(upload) = &ctx.upload {
+                upload.arrived();
+            }
+        }
         // Enforces the limit for chunked / HTTP/2 bodies that declare no length
         let max = self.limits.max_request_body_bytes;
-        if max > 0 {
-            ctx.body_bytes += body.as_ref().map_or(0, |b| b.len() as u64);
-            if ctx.body_bytes > max {
-                return Error::e_explain(ErrorType::HTTPStatus(413), "request body too large");
+        if max > 0 && ctx.body_bytes > max {
+            ctx.upload = None;
+            return Error::e_explain(ErrorType::HTTPStatus(413), "request body too large");
+        }
+        // A body that trickles in holds its place, and the origin's connection,
+        // for as long as it likes: it gets a time to get going, and from then
+        // on has to keep up a minimum rate
+        let rate = self.limits.body_min_rate;
+        if let (Some(started), true, false) = (ctx.body_started, rate > 0, end_of_stream) {
+            let allowed = Duration::from_secs(self.limits.body_grace_secs) + Duration::from_secs_f64(ctx.body_bytes as f64 / rate as f64);
+            if started.elapsed() > allowed {
+                ctx.action = Some("body-too-slow");
+                self.slow_body(session, ctx);
+                // on HTTP/2, with every other request the client has open
+                close_connection(session);
+                return Error::e_explain(ErrorType::HTTPStatus(408), "request body too slow");
             }
         }
-
-        // The body is held back until it has been inspected: a backend that has
-        // already read an attack cannot be protected from it any more.
-        let Some(waap) = &self.waap else {
-            return Ok(());
-        };
-        if let Some(mut held) = ctx.waf_body.take() {
-            if let Some(chunk) = body.take() {
-                held.extend_from_slice(&chunk);
-            }
-            let full = held.len() >= waap.max_body_bytes;
-            if !end_of_stream && !full {
-                ctx.waf_body = Some(held);
-                // an empty piece means "nothing yet"; no piece at all would end the body
-                *body = Some(Bytes::new());
-                return Ok(());
-            }
-            if held.is_empty() {
-                return Ok(());
-            }
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Block {
-                ctx.action = Some("waf-too-large");
-                return Error::e_explain(ErrorType::HTTPStatus(413), "request body larger than content inspection allows");
-            }
-            let req = session.req_header();
-            let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
-                // Too large to hold back whole: read as a stream from here on,
-                // each piece forwarded once it has been read
-                let mut stream = waap.body_stream(req.uri.path(), content_type);
-                let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
-                    let complete = stream.push(&held, deadline);
-                    (stream.worst(), complete)
-                });
-                self.judge_stream(session, ctx, waap, found)?;
-                if !complete {
-                    self.out_of_time(ctx, waap)?;
-                } else {
-                    ctx.waf_stream = Some(stream);
-                }
-                *body = Some(Bytes::from(held));
-                return Ok(());
-            }
-            let (found, complete) = timed_inspection(ctx, waap, held.len(), |ctx, deadline| {
-                let cookies = cookies(req);
-                let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
-                waap.inspect_body(&origin, content_type, &held)
-            });
-            self.judge_body(session, ctx, waap, found)?;
-            if !complete {
-                self.out_of_time(ctx, waap)?;
-                *body = Some(Bytes::from(held));
-                return Ok(());
-            }
-            *body = Some(Bytes::from(held));
-        } else if let Some(mut stream) = ctx.waf_stream.take() {
-            let chunk = body.as_ref().filter(|chunk| !chunk.is_empty());
-            let len = chunk.map_or(0, |chunk| chunk.len());
-            let (found, complete) = timed_inspection(ctx, waap, len, |_, deadline| {
-                let mut complete = chunk.is_none_or(|chunk| stream.push(chunk, deadline));
-                if end_of_stream && complete {
-                    complete = stream.finish(deadline);
-                }
-                (stream.worst(), complete)
-            });
-            self.judge_stream(session, ctx, waap, found)?;
-            if !complete {
-                return self.out_of_time(ctx, waap);
-            }
-            if !end_of_stream {
-                ctx.waf_stream = Some(stream);
-            }
+        let result = self.inspect_body_piece(session, body, end_of_stream, ctx).await;
+        match &mut ctx.upload {
+            _ if end_of_stream || result.is_err() => ctx.upload = None,
+            // Past the part that is held: from here the origin sets the pace
+            // as much as the client, so the body is no longer watched
+            Some(upload) if arrived > 0 && ctx.waf_body.is_none() => upload.unwatch(),
+            _ => {}
         }
-        Ok(())
+        result
     }
-
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let site = ctx.site.as_ref().expect("site is set by request_filter");
@@ -1504,7 +1623,7 @@ impl ProxyHttp for WafProxy {
 
     fn suppress_error_log(&self, _session: &Session, _ctx: &Ctx, error: &Error) -> bool {
         // Our own body-limit rejections; an attacker must not be able to flood the error log
-        matches!(error.etype(), ErrorType::HTTPStatus(413 | 403))
+        matches!(error.etype(), ErrorType::HTTPStatus(413 | 403 | 408 | 429 | 503))
     }
 
     async fn upstream_request_filter(
@@ -1514,6 +1633,16 @@ impl ProxyHttp for WafProxy {
         ctx: &mut Ctx,
     ) -> Result<()> {
         ctx.origin_started = Some(Instant::now());
+        // The proxy now reads the body. HTTP/1 gives each read a timeout; on
+        // HTTP/2 Pingora has none, so until the first of the body is here, and
+        // for as long as it is held for inspection, the upload is watched and
+        // its connection ended if the body stops arriving. (Later, the origin
+        // sets the pace too, and its read timeout ends a body that stalls.)
+        if session.is_http2() {
+            if let (Some(upload), Some(connection)) = (&mut ctx.upload, connection(session)) {
+                upload.watch(connection.closer());
+            }
+        }
         if ctx.may_inject {
             upstream_request.remove_header(&http::header::ACCEPT_ENCODING);
         } else if session.cache.enabled() || ctx.site.as_ref().is_some_and(|site| site.compression.enabled) {
@@ -1584,6 +1713,24 @@ impl ProxyHttp for WafProxy {
                 (resp.status.as_u16(), behaviour::sets_cookie(set_cookies, tls))
             });
             behaviour.answered(observed, status, sets_cookie);
+        }
+        if let Some(connection) = connection(session) {
+            connection.request_ended();
+        }
+        // A request that ended with its body still on the way: was it the
+        // client that stopped sending? Either the watch ended its connection, or
+        // the origin gave up waiting while nothing had come from the client.
+        if let Some(upload) = ctx.upload.take() {
+            let quiet = Duration::from_secs(self.limits.client_read_timeout_secs);
+            let origin_gave_up = e.is_some_and(|e| e.etype() == &ErrorType::ReadTimedout && e.esource() == &pingora::ErrorSource::Upstream)
+                && ctx.body_last.or(ctx.body_started).is_some_and(|at| at.elapsed() >= quiet);
+            if upload.stalled() {
+                ctx.action = Some("body-stalled");
+                ctx.shield = Some(Reason::SlowBody.as_str());
+            } else if origin_gave_up {
+                ctx.action = Some("body-stalled");
+                self.slow_body(session, ctx);
+            }
         }
         if let Some(stats) = &self.stats {
             self.count(session, ctx, stats);

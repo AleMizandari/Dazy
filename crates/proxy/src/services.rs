@@ -139,6 +139,43 @@ impl BackgroundService for ShieldTicker {
     }
 }
 
+/// Ends the HTTP/2 connections of uploads whose body is held for inspection
+/// and has stopped arriving, and gives their addresses a strike. HTTP/1 has a
+/// read timeout for this; Pingora's HTTP/2 has none.
+pub struct UploadWatch {
+    pub uploads: Arc<crate::uploads::Uploads>,
+    pub shield: Option<Arc<waf_shield::Shield>>,
+    /// How long a body may not arrive.
+    pub idle: Duration,
+}
+
+#[async_trait]
+impl BackgroundService for UploadWatch {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let (mut ended, mut summed) = (0usize, std::time::Instant::now());
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => return,
+            }
+            let stalled = self.uploads.stalled(self.idle);
+            ended += stalled.len();
+            if let Some(shield) = &self.shield {
+                for ip in stalled {
+                    shield.strike(ip, waf_shield::Reason::SlowBody, std::time::Instant::now());
+                }
+            }
+            if summed.elapsed() >= Duration::from_secs(60) {
+                if ended > 0 {
+                    let (uploads, held) = self.uploads.in_flight();
+                    warn!("{ended} uploads ended in the last {}s because their body stopped arriving; now {uploads} under way, {held} bytes held", summed.elapsed().as_secs());
+                }
+                (ended, summed) = (0, std::time::Instant::now());
+            }
+        }
+    }
+}
+
 /// Drains the IP lookup queue.
 pub struct IpIntelService(pub waf_security::ipintel::Worker);
 

@@ -115,6 +115,15 @@ pub struct ConnectionConfig {
     /// slowloris, which holds many connections and sends almost nothing on each.
     /// Generous because a NAT gateway carries many users.
     pub max_open_per_ip: u32,
+    /// The same for one network (0 = no limit): what a botnet in one block can
+    /// hold together. A carrier's shared range carries thousands of people, each
+    /// with a connection or a few.
+    pub max_open_per_network: u32,
+    /// Connections held open by everyone together (0 = no limit): what the
+    /// machine has memory and file descriptors for. As this fills up, idle
+    /// connections are kept for a shorter time, so that holding them costs the
+    /// holder a steady stream of new ones.
+    pub max_open: u32,
 }
 
 impl Default for ConnectionConfig {
@@ -124,6 +133,8 @@ impl Default for ConnectionConfig {
             per_network: Rate::new(200.0, 600.0),
             global: None,
             max_open_per_ip: 256,
+            max_open_per_network: 8192,
+            max_open: 100_000,
         }
     }
 }
