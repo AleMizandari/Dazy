@@ -15,6 +15,7 @@ crates/security/   who is the client: fingerprints, IP reputation, sensor report
 crates/rules/      rule engine: Cloudflare-style expressions over request facts
 crates/ratelimit/  sliding-window rate limiter
 crates/stats/      traffic counters per site, fixed memory, read as a snapshot
+crates/events/     the event log: each request as it ended, written off the request path; `waf-events` reads it
 sensor/            browser script: raw client signals, sealed and reported to the proxy
 config/            waf.example.yaml, rules.example.yaml — copy and edit
 ```
@@ -178,6 +179,29 @@ once a second, so counting costs no lock contention; each breakdown keeps its
 largest values and counts the rest as "(other)", so memory stays fixed under any
 flood. `stats.file` gets a JSON snapshot every second, with the shield's attack
 state. The snapshot is the interface an API will be built on.
+
+## Event log
+
+`events` in the config keeps a record of each request as it ended: who sent it
+(address, country, ASN, fingerprints, user agent), what it asked for, what the
+WAF knew of it (bot score and its layers, sensor, behaviour, content inspection)
+and what it did and why. It replaces `access_log` for anything but debugging.
+
+A request's thread only copies the record's bytes into a buffer of its own:
+nothing is formatted, nothing allocated, no lock is shared between threads. One
+writer thread compresses the full buffers and appends them to files in
+`events.dir`. If it cannot keep up, buffers are let go and counted (a line in
+the log once a minute), and no request waits. A new file is begun at
+`file_bytes` and the oldest removed at `max_bytes`, so disk use is fixed. With
+`sample: N` one in N ordinary requests is kept, standing for N (its `weight`);
+requests the WAF acted on are always kept. Up to a second of events is lost if
+the process is killed.
+
+`waf-events DIR` prints them as JSON lines, oldest first: `--site`, `--ip`,
+`--action`, `--status`, `--path`, `--acted`, `--since 10m`, `--limit`,
+`--count`, and `--follow` to wait for new ones. Each file carries its format
+version and the server's name (`events.node`); fields are only added at a
+record's end, so files of different versions read together.
 
 ## Under attack
 

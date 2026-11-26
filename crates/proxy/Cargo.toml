@@ -18,6 +18,7 @@ arc-swap = "1"
 pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }
 async-trait = "0.1"
 waf-cache = { path = "../cache" }
+waf-events = { path = "../events" }
 pingora-cache = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

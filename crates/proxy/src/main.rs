@@ -357,6 +357,17 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         None => None,
     };
+    let events = match &cfg.events {
+        Some(ec) => {
+            ec.validate()?;
+            let events = Arc::new(waf_events::Events::start(ec.clone()).map_err(|e| format!("events: {}: {e}", ec.dir))?);
+            let kept = if ec.sample > 1 { format!(", one in {} ordinary requests kept", ec.sample) } else { String::new() };
+            info!("events: written to {}, at most {} MB{kept}", ec.dir, ec.max_bytes >> 20);
+            server.add_service(background_service("events", services::EventsWatch { events: events.clone() }));
+            Some(events)
+        }
+        None => None,
+    };
     if let Some(waap) = waap.as_ref().filter(|w| w.learns()) {
         server.add_service(background_service("waap-learning", services::WaapLearning(waap)));
     }
@@ -396,6 +407,7 @@ fn run(cli: Cli) -> Result<(), String> {
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
         stats: stats.clone(),
+        events,
         uploads,
     };
     let limits = &cfg.limits;

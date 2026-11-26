@@ -64,6 +64,7 @@ pub struct WafProxy {
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
     pub stats: Option<Arc<Stats>>,
+    pub events: Option<Arc<waf_events::Events>>,
     /// Request bodies on their way in: how many, and how much is held.
     pub uploads: Arc<Uploads>,
 }
@@ -574,6 +575,67 @@ impl WafProxy {
             behaviour: behaviour.as_deref().unwrap_or(""),
             sensor: ctx.sensor.as_ref().map_or("", |a| a.outcome.name()),
             cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
+            took: ctx.started.map(|at| at.elapsed()),
+            origin: ctx.origin_took,
+        });
+    }
+
+    /// Puts the request, as it ended, into the event log.
+    fn record(&self, session: &Session, e: Option<&Error>, ctx: &Ctx, events: &waf_events::Events) {
+        let req = session.req_header();
+        let host = request_host(req).unwrap_or("");
+        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let info = client_info(session);
+        let header = |name: http::HeaderName| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        // put together only for the few requests that have them
+        let behaviour = ctx
+            .behaviour
+            .as_ref()
+            .filter(|o| !o.findings.is_empty())
+            .map(|o| o.findings.names().collect::<Vec<_>>().join("+"));
+        let sensor_findings = ctx.sensor.as_ref().filter(|a| !a.findings.is_empty()).map(|a| a.finding_names().collect::<Vec<_>>().join("+"));
+        let error = e.map(|e| e.to_string());
+        events.record(&waf_events::Event {
+            site: site.map_or("", |s| s.name.as_str()),
+            host: strip_port(host),
+            method: req.method.as_str(),
+            path: req.uri.path(),
+            status: session.response_written().map_or(0, |r| r.status.as_u16()),
+            tls: is_tls(session),
+            http2: session.is_http2(),
+            page: is_page(req),
+            received: ctx.body_bytes,
+            sent: session.body_bytes_sent() as u64,
+            ip: session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip().to_canonical()),
+            country: ctx.ip.as_ref().and_then(|i| i.country()).unwrap_or(""),
+            asn: ctx.ip.as_ref().map_or(0, |i| i.asn),
+            threat: ctx.ip.as_ref().map_or(0, |i| i.threat),
+            ja3: info.map_or("", |i| i.ja3.as_str()),
+            ja4: info.map_or("", |i| i.ja4.as_str()),
+            h2: info.and_then(|i| i.h2.get()).map_or("", String::as_str),
+            client: match info {
+                Some(i) => i.known.map_or("unknown", |k| &k.name),
+                None => "",
+            },
+            user_agent: header(http::header::USER_AGENT),
+            referer: header(http::header::REFERER),
+            visitor: visitor(ctx),
+            bot_score: ctx.bot.map(|b| b.score),
+            bot: ctx.bot.map_or("", |b| b.class),
+            signals: &ctx.signals,
+            action: ctx.action.unwrap_or("passed"),
+            shield: ctx.shield.unwrap_or(""),
+            rules: &ctx.matched_rules,
+            attacks: ctx.waf.as_ref().map_or(&[][..], |w| &w.attack_types[..]),
+            waf_score: ctx.waf.as_ref().map_or(0, |w| w.score),
+            waf_location: ctx.waf.as_ref().map_or("", |w| &w.location),
+            waf_param: ctx.waf.as_ref().map_or("", |w| &w.param),
+            behaviour: behaviour.as_deref().unwrap_or(""),
+            sensor: ctx.sensor.as_ref().map_or("", |a| a.outcome.name()),
+            sensor_findings: sensor_findings.as_deref().unwrap_or(""),
+            cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
+            challenge: ctx.challenge_id.as_deref().unwrap_or(""),
+            error: error.as_deref().unwrap_or(""),
             took: ctx.started.map(|at| at.elapsed()),
             origin: ctx.origin_took,
         });
@@ -1734,6 +1796,9 @@ impl ProxyHttp for WafProxy {
         }
         if let Some(stats) = &self.stats {
             self.count(session, ctx, stats);
+        }
+        if let Some(events) = &self.events {
+            self.record(session, e, ctx, events);
         }
         if !self.access_log {
             return;

@@ -56,6 +56,11 @@ pub struct Config {
     /// country, path, client and more. Off unless set.
     #[serde(default)]
     pub stats: Option<waf_stats::StatsConfig>,
+    /// The event log: a record of each request as it ended, written to files
+    /// by a thread of its own so that no request waits for the disk. Off
+    /// unless set.
+    #[serde(default)]
+    pub events: Option<waf_events::EventsConfig>,
     /// The shield's bans applied in the kernel's firewall (nftables), so that
     /// banned clients' packets are dropped before any connection is made.
     /// Needs the `nft` command and CAP_NET_ADMIN. Off unless set.

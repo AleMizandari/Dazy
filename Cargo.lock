@@ -2959,6 +2959,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "waf-events"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "waf-proxy"
 version = "0.1.0"
 dependencies = [
@@ -2980,6 +2989,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "waf-cache",
+ "waf-events",
  "waf-ratelimit",
  "waf-rules",
  "waf-security",

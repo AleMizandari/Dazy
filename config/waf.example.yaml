@@ -4,7 +4,7 @@ server:
   threads: 0                # 0 = one worker per CPU core
   work_stealing: true
   upstream_keepalive_pool_size: 4096
-  access_log: false         # per-request logging; expensive under load
+  access_log: false         # a text line per request in the process log; slow, for debugging (see `events`)
   # user: nobody            # drop privileges after binding :80/:443 (with --daemon)
   # group: nogroup
 
@@ -249,6 +249,20 @@ cache:
 #   file: /run/waf/stats.json
 #   minutes: 60
 #   top: 100
+
+# The event log: a record of each request as it ended (client, fingerprints,
+# scores, what the WAF did and why), written to compressed files by a thread of
+# its own. A request never waits for the disk: if the writer cannot keep up,
+# events are let go and counted. A new file is begun at `file_bytes`, the
+# oldest are removed at `max_bytes`. With `sample: N` one in N ordinary
+# requests is kept; requests the WAF acted on always are. `node` names this
+# server in its events (the host's name if left out). Read with
+# `waf-events DIR`. Off unless set.
+# events:
+#   dir: /var/lib/waf/events
+#   max_bytes: 1073741824             # 1 GiB
+#   file_bytes: 67108864              # 64 MiB
+#   sample: 1
 
 # The shield's bans applied in the kernel's firewall (nftables): a banned
 # client's packets to the proxy's listening ports are dropped on arrival, before

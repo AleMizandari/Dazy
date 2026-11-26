@@ -186,6 +186,37 @@ impl BackgroundService for IpIntelService {
     }
 }
 
+/// Says once a minute what the event log could not keep, and has what is
+/// held written out when the proxy stops.
+pub struct EventsWatch {
+    pub events: Arc<waf_events::Events>,
+}
+
+#[async_trait]
+impl BackgroundService for EventsWatch {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut before = self.events.counts();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = shutdown.changed() => break,
+            }
+            let now = self.events.counts();
+            let (dropped, failed) = (now.dropped - before.dropped, now.failed - before.failed);
+            if dropped > 0 {
+                warn!("events: {dropped} not kept in the last minute, the writer could not keep up ({} written)", now.written - before.written);
+            }
+            if failed > 0 {
+                warn!("events: {failed} not written in the last minute: {}", self.events.take_error().unwrap_or_default());
+            }
+            before = now;
+        }
+        // waits for the disk, so not on a thread that serves requests
+        let events = self.events.clone();
+        let _ = tokio::task::spawn_blocking(move || events.flush()).await;
+    }
+}
+
 /// Closes each second of the traffic counters and, when a file is set, writes
 /// what they hold there with the shield's attack state: the live view.
 pub struct StatsWriter {
