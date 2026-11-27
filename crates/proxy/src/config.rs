@@ -231,6 +231,12 @@ pub struct Limits {
     /// on HTTP/1 every later request header must arrive within this long of
     /// its first byte, or the connection is closed. 0 = no limit.
     pub header_timeout_secs: u64,
+    /// A TLS handshake must be done within this long of the connection being
+    /// accepted, or the connection is reset. 0 = Pingora's minute.
+    pub handshake_timeout_secs: u64,
+    /// TLS handshakes that may be under way at once; one more, and the one
+    /// waiting longest is reset to make room. 0 = any number.
+    pub handshakes_max: usize,
     /// When the proxy is at three quarters of `shield.connections.max_open`,
     /// idle connections are kept only this long; above nine tenths, not at all.
     pub keepalive_under_pressure_secs: u64,
@@ -260,6 +266,8 @@ impl Default for Limits {
             keepalive_requests: 10_000,
             h2_idle_timeout_secs: 120,
             header_timeout_secs: 15,
+            handshake_timeout_secs: 10,
+            handshakes_max: 20_000,
             keepalive_under_pressure_secs: 5,
             max_request_body_bytes: 0,
             body_min_rate: 500,

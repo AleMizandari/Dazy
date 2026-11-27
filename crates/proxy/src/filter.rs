@@ -1,9 +1,8 @@
-//! L4 admission control: runs right after accept(), before any TLS or HTTP work is spent.
+//! L4 admission control: what is asked of a connection right after it is
+//! accepted, before any TLS or HTTP work is spent on it.
 
-use async_trait::async_trait;
-use pingora::listeners::ConnectionFilter;
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use waf_shield::Shield;
 use waf_stats::Stats;
@@ -17,22 +16,22 @@ pub struct Admission {
     pub stats: Option<Arc<Stats>>,
 }
 
-#[async_trait]
-impl ConnectionFilter for Admission {
-    async fn should_accept(&self, addr: Option<&SocketAddr>) -> bool {
-        let Some(ip) = addr.map(|a| a.ip().to_canonical()) else {
-            return true;
-        };
+impl Admission {
+    /// Why the connection is not taken, if it is not. Whoever asks resets it:
+    /// Pingora's own filter can only close, and a closed connection waits in
+    /// the kernel for an answer that a flood's clients never send.
+    pub fn refuses(&self, ip: IpAddr) -> Option<&'static str> {
+        let ip = ip.to_canonical();
         let refused = if self.blocked.contains(&ip) {
             "blocked-ip"
         } else if self.shield.as_ref().is_some_and(|shield| !shield.should_accept(ip, std::time::Instant::now())) {
             "shield"
         } else {
-            return true;
+            return None;
         };
         if let Some(stats) = &self.stats {
             stats.connection_refused(refused);
         }
-        false
+        Some(refused)
     }
 }

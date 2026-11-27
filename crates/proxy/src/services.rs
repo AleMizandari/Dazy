@@ -186,6 +186,47 @@ impl BackgroundService for IpIntelService {
     }
 }
 
+/// Ends the TLS handshakes that take too long, and says once a minute how
+/// many it ended.
+pub struct HandshakeWatch {
+    pub handshakes: Arc<crate::handshakes::Handshakes>,
+    pub stats: Option<Arc<waf_stats::Stats>>,
+}
+
+#[async_trait]
+impl BackgroundService for HandshakeWatch {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut before = self.handshakes.counts();
+        let mut said = before;
+        let mut summed = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = shutdown.changed() => return,
+            }
+            self.handshakes.sweep(std::time::Instant::now());
+            let now = self.handshakes.counts();
+            if let Some(stats) = &self.stats {
+                for _ in before.timed_out..now.timed_out {
+                    stats.connection_refused("handshake-timeout");
+                }
+                for _ in before.pushed_out..now.pushed_out {
+                    stats.connection_refused("handshakes-full");
+                }
+            }
+            before = now;
+            if summed.elapsed() >= Duration::from_secs(60) {
+                let (late, pushed) = (now.timed_out - said.timed_out, now.pushed_out - said.pushed_out);
+                if late + pushed > 0 {
+                    warn!("handshakes: {late} connections reset for not finishing their TLS handshake in time, {pushed} to make room for newer ones, in the last 60s; {} under way", self.handshakes.waiting());
+                }
+                said = now;
+                summed = std::time::Instant::now();
+            }
+        }
+    }
+}
+
 /// Says once a minute what the event log could not keep, and has what is
 /// held written out when the proxy stops.
 pub struct EventsWatch {

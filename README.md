@@ -222,6 +222,17 @@ little:
 - The proxy's own answers (refusals, challenges) get at most 10 seconds to be
   read, and errors from clients that left are summed up once a minute instead of
   logged one by one.
+- Connections that do not finish their TLS handshake: one counts towards the
+  open-connection limits from the moment it is accepted, has to send a whole
+  TLS record before any TLS state is made for it, and is reset after
+  `limits.handshake_timeout_secs` (Pingora alone waits a minute, and counts
+  nothing until the handshake is done). At most `limits.handshakes_max` wait at
+  once; one more, and the one waiting longest is reset, so a flood of idle
+  connections takes fixed memory and a visitor's handshake, done in a moment,
+  still gets through. What is not TLS on a TLS port is reset at its first bytes.
+- Connections the proxy turns away or cuts are reset, not closed: a close
+  waits in the kernel for an answer that a flood's clients never send, until
+  the kernel runs out of room for such sockets.
 - Slow uploads: a request body must keep up a minimum rate, an address may
   have only so many uploads under way and so much held for inspection, and on
   HTTP/2 (where Pingora has no read timeout) a body that does not start, or

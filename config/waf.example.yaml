@@ -24,6 +24,10 @@ limits:
                                    # request, and on HTTP/1 every request header this
                                    # long from its first byte: a header sent a byte at a
                                    # time would otherwise never time out
+  handshake_timeout_secs: 10       # a TLS handshake has this long from the connection
+                                   # being accepted, then the connection is reset
+  handshakes_max: 20000            # TLS handshakes under way at once; one more, and
+                                   # the one waiting longest is reset to make room
   keepalive_under_pressure_secs: 5 # idle connections are kept only this long once the
                                    # proxy holds 3/4 of shield.connections.max_open, and
                                    # are closed when answered above 9/10

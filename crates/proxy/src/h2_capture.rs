@@ -193,12 +193,21 @@ impl Peek for H2Capture {
     }
 }
 
+/// Marks a connection without TLS that has been let in.
+struct Admitted;
+
 /// Wraps the HTTP app so HTTP/2 connections get fingerprinted on their way in.
 pub struct FingerprintApp<A> {
     pub app: Arc<A>,
     /// Counts each connection as open for as long as it lasts, so one address
-    /// cannot hold more than the shield allows.
+    /// cannot hold more than the shield allows. A TLS connection has been
+    /// counted since it was accepted (see `handshakes`).
     pub shield: Option<Arc<waf_shield::Shield>>,
+    /// What a connection without TLS is asked on its way in; one with TLS
+    /// was asked before its handshake.
+    pub admission: Arc<crate::filter::Admission>,
+    /// The TLS handshakes under way, to be told of each one that is done.
+    pub handshakes: Arc<crate::handshakes::Handshakes>,
     /// How long a new TLS connection has to send its first request, and on
     /// HTTP/1 every request header to arrive from its first byte. Pingora
     /// waits a minute for every piece of a header, so one sent a byte at a
@@ -208,11 +217,33 @@ pub struct FingerprintApp<A> {
 
 #[async_trait]
 impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
-    async fn process_new(self: &Arc<Self>, stream: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
+    async fn process_new(self: &Arc<Self>, mut stream: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
         let peer = stream.get_socket_digest().and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).map(|a| a.ip()));
-        let _open = match (&self.shield, peer) {
-            (Some(shield), Some(ip)) => Some(shield.open_connection(ip)?),
-            _ => None,
+        let _open = match crate::handshakes::Handshakes::of(&*stream) {
+            Some(handshake) => {
+                self.handshakes.finished(&handshake);
+                None
+            }
+            None => {
+                // asked once: a connection kept alive comes by here for each request
+                let known = stream.get_proxy_digest().is_some_and(|d| d.user_data.as_ref().is_some_and(|u| u.is::<Admitted>()));
+                let admitted = match (peer, &self.shield) {
+                    (Some(ip), _) if !known && self.admission.refuses(ip).is_some() => None,
+                    (Some(ip), Some(shield)) => shield.open_connection(ip).map(Some),
+                    _ => Some(None),
+                };
+                let Some(open) = admitted else {
+                    #[cfg(unix)]
+                    crate::handshakes::reset_on_close(stream.id());
+                    return None;
+                };
+                if !known {
+                    if let Ok(unused) = pingora::http::ResponseHeader::build(200, Some(0)) {
+                        stream.set_proxy_digest(ProxyDigest::new(Box::new(unused), Some(Box::new(Admitted))));
+                    }
+                }
+                open
+            }
         };
         let capturing = matches!(stream.selected_alpn_proto(), Some(ALPN::H2));
         let digest = stream.get_ssl_digest();

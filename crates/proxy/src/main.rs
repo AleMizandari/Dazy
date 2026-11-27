@@ -5,6 +5,7 @@ mod config;
 mod filter;
 mod firewall;
 mod h2_capture;
+mod handshakes;
 mod inject;
 mod hostmap;
 mod logger;
@@ -419,8 +420,17 @@ fn run(cli: Cli) -> Result<(), String> {
     http.server_options = Some(server_options);
     http.h2_options = Some(h2_limits());
     let first_request = (limits.header_timeout_secs > 0).then(|| Duration::from_secs(limits.header_timeout_secs));
-    let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone(), first_request };
+    let handshake_timeout = (limits.handshake_timeout_secs > 0).then(|| Duration::from_secs(limits.handshake_timeout_secs));
+    let handshakes = Arc::new(handshakes::Handshakes::new(handshake_timeout, limits.handshakes_max));
+    let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
+    let admission = Arc::new(filter::Admission { blocked, shield: shield.clone(), stats: stats.clone() });
+    let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone(), admission: admission.clone(), handshakes: handshakes.clone(), first_request };
     let mut service = Service::new("waf-proxy".to_string(), app);
+    if !cfg.listeners.https.is_empty() {
+        let gate = handshakes::Gate { handshakes: handshakes.clone(), admission, shield: shield.clone(), stats: stats.clone() };
+        service.endpoints().set_pre_tls_callback(Arc::new(gate));
+        server.add_service(background_service("handshakes", services::HandshakeWatch { handshakes, stats: stats.clone() }));
+    }
 
     let mut sock_opt = TcpSocketOptions::default();
     sock_opt.so_reuseport = Some(cfg.listeners.reuseport);
@@ -438,10 +448,6 @@ fn run(cli: Cli) -> Result<(), String> {
         let guard = guard.clone();
         settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
         service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
-    }
-    if !cfg.blocked_ips.is_empty() || shield.is_some() {
-        let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
-        service.set_connection_filter(Arc::new(filter::Admission { blocked, shield: shield.clone(), stats: stats.clone() }));
     }
 
     info!(
