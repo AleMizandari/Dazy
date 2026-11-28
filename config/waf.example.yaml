@@ -112,6 +112,13 @@ waap:
                                       # scan  = read on as it passes through, by the same
                                       #         parsers, so padding hides nothing
                                       # pass  = not read    block = refuse such bodies (413)
+  # Monitoring products the sites use. Their browser scripts report to the site
+  # itself in formats that look like attacks from end to end; a report is let be
+  # when both its address and its form are the product's (Log4Shell is still
+  # looked for). Name only what is in use: on other sites those addresses are
+  # the application's own.
+  #   dynatrace: beacons to /rb_<id>     tealeaf: recorded pages to TealeafTarget.jsp
+  # monitoring: [dynatrace, tealeaf]
   # Learning from each site's own traffic. Two things are learned: which keywords
   # are ordinary in which parameter (they stop counting there once enough
   # different visitors have sent them in enough time windows), and how each sender

@@ -142,9 +142,116 @@ fn placeholder(text: &[u8]) -> Option<usize> {
     }
 }
 
-/// `value` with each harmless tag replaced by a space and each placeholder by
-/// a word, or `None` when it has neither.
+/// Whether `text` is an address of a script with a place in it, as a stack
+/// trace gives them: `https://cdn.example/app.js?v=3:31:5478`. Nothing that
+/// could end a string, begin markup or step out of a folder is in one.
+fn script_place(text: &[u8]) -> bool {
+    if text.eq_ignore_ascii_case(b"<anonymous>") || text.eq_ignore_ascii_case(b"[native code]") {
+        return true;
+    }
+    const SCHEMES: [&[u8]; 5] = [b"https://", b"http://", b"webpack://", b"chrome-extension://", b"moz-extension://"];
+    let Some(rest) = SCHEMES.iter().find_map(|scheme| text.strip_prefix(*scheme)) else {
+        return false;
+    };
+    let fine = rest.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'/' | b'-' | b':' | b'%' | b'?' | b'=' | b'&' | b'+' | b',' | b'@'));
+    // ends in :line or :line:column
+    let mut parts = rest.rsplit(|c| *c == b':');
+    let number = |part: Option<&[u8]>| part.is_some_and(|p| !p.is_empty() && p.len() <= 7 && p.iter().all(u8::is_ascii_digit));
+    fine && !rest.windows(2).any(|w| w == b"..") && number(parts.next()) && parts.next().is_some()
+}
+
+/// A function's name as a stack trace writes it.
+fn frame_name(text: &[u8]) -> bool {
+    let mut text = text.to_vec();
+    for known in ["<anonymous>", "<computed>", "<generated>", "{anonymous}", "()"] {
+        while let Some(at) = text.windows(known.len()).position(|w| w.eq_ignore_ascii_case(known.as_bytes())) {
+            text.drain(at..at + known.len());
+        }
+    }
+    text.len() <= 120 && text.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b' ' | b'[' | b']' | b'/' | b'*'))
+}
+
+/// Whether a line is one frame of a JavaScript stack trace: `at name (place)`
+/// or `at place` as Chrome writes it, `name@place` as Firefox and Safari do.
+fn stack_frame(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    if let Some(rest) = line.strip_prefix(b"at ") {
+        return match rest.iter().position(|c| *c == b'(') {
+            Some(open) => rest.ends_with(b")") && frame_name(&rest[..open]) && script_place(&rest[open + 1..rest.len() - 1]),
+            None => script_place(rest),
+        };
+    }
+    match line.iter().position(|c| *c == b'@') {
+        Some(at) => frame_name(&line[..at]) && script_place(&line[at + 1..]),
+        None => false,
+    }
+}
+
+/// `value` without the frames of a stack trace, when it has at least two:
+/// error reports quote them, and they are addresses full of punctuation. The
+/// message they follow stays.
+fn without_frames(value: &[u8]) -> Option<Vec<u8>> {
+    if !value.contains(&b'\n') || value.split(|c| *c == b'\n').filter(|line| stack_frame(line)).count() < 2 {
+        return None;
+    }
+    let kept: Vec<&[u8]> = value.split(|c| *c == b'\n').filter(|line| !stack_frame(line)).collect();
+    Some(kept.join(&b'\n'))
+}
+
+/// Whether a body is a beacon of Dynatrace's browser agent, by its beginning:
+/// a named field (`$a=1|1|_load_|...`), or without the name its actions
+/// (`1|1|_load_|...`) or resource timings (`1-1728111980044;https://...`). The agent sends them url-encoded.
+pub fn dynatrace_beacon(body: &[u8]) -> bool {
+    let digits = |text: &[u8]| text.iter().take_while(|c| c.is_ascii_digit()).count();
+    // the beginning as it reads decoded: `%7C` is the bar, `%3B` the semicolon
+    let mut begin = Vec::with_capacity(64);
+    let mut rest = &body[..body.len().min(64)];
+    while let Some((first, after)) = rest.split_first() {
+        let encoded = [(&b"%7C"[..], b'|'), (b"%7c", b'|'), (b"%3B", b';'), (b"%3b", b';')].into_iter().find(|(code, _)| rest.starts_with(code));
+        match encoded {
+            Some((code, plain)) => {
+                begin.push(plain);
+                rest = &rest[code.len()..];
+            }
+            None => {
+                begin.push(*first);
+                rest = after;
+            }
+        }
+    }
+    // a field of the agent's is named `$a`, `$tvn`, `$rt`: nothing else begins so
+    let name = begin.strip_prefix(b"$").map(|rest| rest.iter().take_while(|c| c.is_ascii_lowercase()).count());
+    if let Some(len @ 1..=5) = name {
+        if begin.get(1 + len) == Some(&b'=') {
+            return true;
+        }
+    }
+    let body = &begin[..];
+    let first = digits(body);
+    if first == 0 || first > 6 {
+        return false;
+    }
+    match body.get(first) {
+        Some(b'|') => {
+            let second = digits(&body[first + 1..]);
+            second > 0 && body.get(first + 1 + second) == Some(&b'|')
+        }
+        Some(b'-') => digits(&body[first + 1..]) == 13 && body.get(first + 14) == Some(&b';'),
+        _ => false,
+    }
+}
+
+/// `value` with each harmless tag replaced by a space, each placeholder by a
+/// word and the frames of a stack trace taken out, or `None` when it has none
+/// of them.
 pub fn reduce(value: &[u8]) -> Option<Vec<u8>> {
+    match without_frames(value) {
+        Some(shorter) => Some(reduce_inline(&shorter).unwrap_or(shorter)),
+        None => reduce_inline(value),
+    }
+}
+
+fn reduce_inline(value: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
     let mut at = 0;
@@ -375,6 +482,36 @@ mod tests {
         assert_eq!(reduced("<b>x</b>' OR 1=1 --"), " x ' OR 1=1 --");
         assert_eq!(reduced("<p><script>alert(1)</script></p>"), " <script>alert(1)</script> ");
         assert_eq!(reduced("<scr<b>ipt>alert(1)</scr</b>ipt>"), "<scr ipt>alert(1)</scr ipt>");
+    }
+
+    #[test]
+    fn stack_traces_lose_their_frames() {
+        let chrome = "TypeError: Cannot read properties of undefined (reading 's')\n    at y (https://lptag.example.net/tag/tag.js?site=29060121:1:26315)\n    at Object.<anonymous> (https://www.example.com/app.js:28:20)\n    at https://www.example.com/app.js:3:1";
+        assert_eq!(reduced(chrome), "TypeError: Cannot read properties of undefined (reading 's')");
+        let firefox = "message: not available\nd@https://static.example.com/js/global.js?t=1727675392:31:5478\nfunction.value@https://static.example.com/js/global.js:31:99\nArray.forEach@<anonymous>\n{anonymous}()@https://static.example.com/js/global.js:31:8528";
+        assert_eq!(reduced(firefox), "message: not available");
+        // what is not exactly a frame stays, and one frame alone is not a trace
+        for value in [
+            "x' OR 1=1 --\nat y (https://a.example/b.js:1:2)",
+            "at y (https://a.example/b.js:1:2)\nat z (https://a.example/../../etc/passwd:1:2)",
+            "at y (https://a.example/b.js:1:2)\nat <script>alert(1)</script> (https://a.example/b.js:1:2)",
+            "at y (https://a.example/b.js:1:2)\nat z (https://a.example/b.js?q=' or 1=1:1:2)",
+            "at y (javascript:alert(1):1:2)\nat z (javascript:alert(1):1:2)",
+            "at y (https://a.example/b.js)\nat z (https://a.example/b.js)",
+        ] {
+            assert!(reduce(value.as_bytes()).is_none(), "{value}");
+        }
+        assert_eq!(reduced("' OR 1=1 --\nat y (https://a.example/b.js:1:2)\nat z (https://a.example/b.js:3:4)"), "' OR 1=1 --");
+    }
+
+    #[test]
+    fn beacons() {
+        for body in ["$a=1|1|_load_|_load_|-|1728576668007|0|dn|-1", "1|19|accept all|c|x|1728388163564", "1-1728111980044;https://www.example.com/font.woff|b558e0f0", "$a=1%7C1%7C_load_%7C_load_%7C-%7C1728111855251", "3-1728111980044%3Bhttps%3A%2F%2Fwww.example.com", "$tvn=%2Fshop&$tvt=1728"] {
+            assert!(dynatrace_beacon(body.as_bytes()), "{body}");
+        }
+        for body in ["", "$=", "$(id)", "${a}=1", "$A=1", "1' OR 1=1", "1|x|", "12-34;x", "a=1|1|x", "1-172811198004;x", "<script>1|1|</script>"] {
+            assert!(!dynatrace_beacon(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

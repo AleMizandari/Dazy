@@ -300,7 +300,7 @@ pub fn markup_with_script(markup: &[u8]) -> bool {
 /// characters of base64 and its URL-safe form, with letters of both cases and
 /// digits mixed as chance mixes them. Text, and attacks, are made of words.
 pub fn random_token(value: &[u8]) -> bool {
-    if value.len() < 32 || !value.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'_' | b'-' | b'.')) {
+    if value.len() < 32 || !value.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'_' | b'-' | b'.' | b':')) {
         return false;
     }
     let class = |c: u8| match c {

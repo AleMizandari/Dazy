@@ -70,6 +70,10 @@ pub struct WaapConfig {
     /// Places where findings are ignored.
     #[serde(default)]
     pub exceptions: Vec<Exception>,
+    /// Monitoring products the sites use, whose browser reports are not
+    /// scanned: "dynatrace", "tealeaf".
+    #[serde(default)]
+    pub monitoring: Vec<String>,
     #[serde(default)]
     pub learning: LearningConfig,
     /// How many requests inspection may take on, and which ones first.
@@ -315,6 +319,7 @@ impl Waap {
             disabled_attack_types: cfg.disabled_attack_types.iter().cloned().collect(),
             disabled_indicators: cfg.disabled_indicators.iter().cloned().collect(),
             exceptions: cfg.exceptions.clone(),
+            monitoring: cfg.monitoring.iter().cloned().collect(),
         };
         tuning.check(&model).map_err(|e| format!("waap: {e}"))?;
 

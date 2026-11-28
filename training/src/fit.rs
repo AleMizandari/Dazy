@@ -33,7 +33,6 @@ use crate::data::Source;
 use crate::{each_source, inspect};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use waf_waap::engine::Tuning;
 use waf_waap::model::Model;
 use waf_waap::scores::{self, KeywordType};
 
@@ -133,7 +132,7 @@ struct Attack {
 }
 
 fn extract(model: &Model, sources: &[Source]) -> Result<Extracted, String> {
-    let tuning = Tuning::default();
+    let tuning = crate::tuning();
     // per source, per request: the scored values, the certain score, held out or not
     let found = each_source(sources, |source| {
         let requests = source.read()?;

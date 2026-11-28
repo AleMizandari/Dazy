@@ -1,7 +1,7 @@
 //! Fits the keyword scores of a detection model to recorded traffic, and
 //! measures a model on it.
 //!
-//!     waf-train score MODEL --legit DIR... --attacks DIR...
+//!     waf-train score MODEL [--monitoring=dynatrace,tealeaf] --legit DIR... --attacks DIR...
 //!     waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...
 //!
 //! The inputs are JSON lists of requests, `{"method", "url", "headers", "data"}`
@@ -105,7 +105,7 @@ impl Tally {
 
 fn score(model_path: &str, sources: &[Source]) -> Result<(), String> {
     let model = Model::load(model_path)?;
-    let tuning = Tuning::default();
+    let tuning = tuning();
     eprintln!("model: {}", model.version);
     // per source: [rest, held out]
     let tallies = each_source(sources, |source| {
@@ -154,7 +154,7 @@ fn score(model_path: &str, sources: &[Source]) -> Result<(), String> {
 /// keywords that scored.
 fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
     let model = Model::load(model_path)?;
-    let tuning = Tuning::default();
+    let tuning = tuning();
     let found = each_source(sources, |source| {
         let mut hits = Vec::new();
         // requests and refusals by what the browser said of the request's
@@ -180,8 +180,11 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
             counts[1] += usize::from(worst.is_some());
             if let Some(hit) = worst {
                 let types: Vec<&str> = hit.finding.attack_types.iter().map(String::as_str).collect();
-                let sample: String = String::from_utf8_lossy(&hit.finding.scan.unescaped_line).chars().take(140).collect();
-                hits.push((held_out, hit.location, hit.param, hit.finding.keywords.join(" "), types.join("+"), hit.finding.scan.unescaped_line.len(), sample));
+                let sample: String = String::from_utf8_lossy(&hit.finding.scan.unescaped_line).chars().take(260).collect();
+                let host = request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host")).map_or("", |(_, v)| v.as_str());
+                let place: String = format!("{host}{path}").chars().take(70).collect();
+                let hit_place = format!("{place}  {}:{}", hit.location, hit.param.chars().take(40).collect::<String>());
+                hits.push((held_out, hit.location, hit.param, hit.finding.keywords.join(" "), types.join("+"), hit.finding.scan.unescaped_line.len(), sample, hit_place));
             }
         }
         Ok((hits, by_target))
@@ -210,7 +213,7 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
     };
     let mut by: [std::collections::HashMap<String, [usize; 2]>; 6] = Default::default();
     for (source, hits) in sources.iter().zip(&found) {
-        for (held_out, location, param, keywords, types, length, _) in hits {
+        for (held_out, location, param, keywords, types, length, _, _) in hits {
             let size = match length { 0..=63 => "under 64 bytes", 64..=511 => "64 to 511 bytes", 512..=4095 => "512 to 4095 bytes", _ => "4096 bytes and more" };
             let keys = [source.name(), format!("{location}  {types}"), format!("{location}:{param}"), keywords.clone(), size.to_string(), blame(keywords)];
             for (table, key) in by.iter_mut().zip(keys) {
@@ -227,6 +230,19 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
             println!("{:>7} {:>6}  {key}", n[0], n[1]);
         }
     }
+    // where the refused requests were going, with a value of each
+    let mut places: std::collections::HashMap<&String, (usize, &String, usize)> = Default::default();
+    for hit in found.iter().flatten() {
+        let place = places.entry(&hit.7).or_insert((0, &hit.6, hit.5));
+        place.0 += 1;
+    }
+    let mut rows: Vec<_> = places.into_iter().collect();
+    rows.sort_by_key(|(place, (n, _, _))| (std::cmp::Reverse(*n), (*place).clone()));
+    println!("\nby address and parameter ({} distinct)", rows.len());
+    for (place, (n, sample, length)) in rows.iter().take(45) {
+        println!("{n:>6}  {place}  [{length} bytes]\n          {sample:?}");
+    }
+
     // a few values for each of the commonest causes, to see what they are
     let mut rows: Vec<(&String, &[usize; 2])> = by[5].iter().collect();
     rows.sort_by_key(|(key, n)| (std::cmp::Reverse(n[0] + n[1]), (*key).clone()));
@@ -240,6 +256,13 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The engine's settings for a measurement: its defaults, with the monitoring
+/// products named in `--monitoring=a,b`.
+pub fn tuning() -> Tuning {
+    let named = std::env::args().find_map(|arg| arg.strip_prefix("--monitoring=").map(str::to_string)).unwrap_or_default();
+    Tuning { monitoring: named.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(), ..Tuning::default() }
 }
 
 fn print_line(name: &str, tally: &Tally) {
@@ -268,6 +291,7 @@ fn main() -> Result<(), String> {
     let mut attacks = None;
     for arg in args {
         match (arg.as_str(), attacks) {
+            (named, _) if named.starts_with("--monitoring=") => {}
             ("--legit", _) => attacks = Some(false),
             ("--attacks", _) => attacks = Some(true),
             (path, Some(attacks)) => {

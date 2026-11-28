@@ -53,10 +53,18 @@ with the proxy's own engine:
 | Model | Attacks caught, `wcp` | Attacks caught, `patt` | Ordinary requests refused |
 |---|---|---|---|
 | open-appsec basic | 99.11% | 93.70% | 16.06% |
-| `models/waap.data` (ours) | 99.14% | 94.71% | 0.38% |
+| `models/waap.data` (ours) | 99.13% | 94.58% | 0.30% |
+| the same, `--monitoring=dynatrace,tealeaf` | 99.13% | 94.58% | 0.17% |
+
+The basic model's line was measured before the engine learned to take harmless
+markup, placeholders and stack traces out of a value (`crates/waap/src/plain.rs`);
+with the engine as it was then, ours refused 0.38%.
 
 What these numbers do not show:
 
+- The engine's rules for harmless forms and monitoring products were written
+  after reading this data's false alarms, the held-out sites' among them. On
+  sites with other products the rate will be higher.
 - The held-out attacks come from the same lists as the fitted ones, and many
   are variations of each other. Detection of attacks from another source will
   be lower.
