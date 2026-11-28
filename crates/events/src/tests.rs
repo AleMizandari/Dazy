@@ -45,6 +45,7 @@ fn a_request_is_read_back_as_it_was_recorded() {
     let dir = Dir::new("round-trip");
     let events = Events::start(dir.config()).unwrap();
     let attacks = ["sql injection".to_string(), "xss".to_string()];
+    let keywords = ["select".to_string(), "union".to_string()];
     events.record(&Event {
         site: "shop",
         host: "shop.test",
@@ -85,6 +86,17 @@ fn a_request_is_read_back_as_it_was_recorded() {
         error: "refused",
         took: Some(Duration::from_micros(1500)),
         origin: None,
+        query: "q=shoes&Token=abc&flag&api_key=1",
+        content_type: "application/json",
+        accept: "*/*",
+        accept_language: "en-GB,en;q=0.9",
+        accept_encoding: "gzip, br",
+        fetch: ["same-origin", "", "empty"],
+        headers: Some(&["host", "user-agent", "accept"]),
+        cookie: "sid=abc123; theme=dark;  cart=a=b",
+        waf_keywords: &keywords,
+        waf_value: "1 union select",
+        response_type: "text/html",
     });
     events.record(&Event { ip: Some("2001:db8::1".parse().unwrap()), ..passed("/") });
     events.flush();
@@ -105,6 +117,10 @@ fn a_request_is_read_back_as_it_was_recorded() {
     assert_eq!((r.behaviour.as_str(), r.sensor.as_str(), r.sensor_findings.as_str()), ("scan", "automation", "webdriver+signals-missing"));
     assert_eq!((r.cache.as_str(), r.challenge.as_str(), r.error.as_str()), ("dynamic", "abc123", "refused"));
     assert_eq!((r.took_us, r.origin_us), (Some(1500), None));
+    assert_eq!((r.query.as_str(), r.content_type.as_str(), r.accept.as_str()), ("q=shoes&Token=*&flag&api_key=*", "application/json", "*/*"));
+    assert_eq!((r.accept_language.as_str(), r.accept_encoding.as_str(), r.fetch.as_str()), ("en-GB,en;q=0.9", "gzip, br", "same-origin/-/empty"));
+    assert_eq!((r.headers.as_str(), r.cookies.as_str(), r.response_type.as_str()), ("host,user-agent,accept", "sid,theme,cart", "text/html"));
+    assert_eq!((r.waf_keywords.as_str(), r.waf_value.as_str()), ("select union", "1 union select"));
     assert!(r.time > 1_700_000_000_000);
 
     let r = &records[1];
@@ -120,10 +136,43 @@ fn long_values_are_cut_not_refused() {
     let path = format!("/{}", "é".repeat(5000));
     let agent = "a".repeat(5000);
     let attacks: Vec<String> = (0..100).map(|i| format!("attack-{i}")).collect();
-    events.record(&Event { user_agent: &agent, attacks: &attacks, error: &agent, referer: &agent, ..passed(&path) });
+    // every string past its limit: the record must still fit a buffer
+    let long = Event {
+        site: &agent,
+        host: &agent,
+        h2: &agent,
+        client: &agent,
+        signals: &agent,
+        rules: &agent,
+        waf_param: &agent,
+        behaviour: &agent,
+        sensor_findings: &agent,
+        user_agent: &agent,
+        attacks: &attacks,
+        error: &agent,
+        referer: &agent,
+        query: &agent,
+        content_type: &agent,
+        accept: &agent,
+        accept_language: &agent,
+        accept_encoding: &agent,
+        fetch: [&agent, &agent, &agent],
+        headers: Some(&[agent.as_str(), agent.as_str()]),
+        cookie: &agent,
+        waf_keywords: &attacks,
+        waf_value: &agent,
+        response_type: &agent,
+        ..passed(&path)
+    };
+    let mut buf = Vec::new();
+    encode(&mut buf, &long, 1, 1);
+    assert!(buf.len() <= MAX_RECORD, "{}", buf.len());
+    events.record(&long);
     events.flush();
     let records = dir.read();
     let r = &records[0];
+    assert_eq!((r.query.len(), r.headers.len(), r.waf_value.len(), r.response_type.len()), (1024, 512, 512, 64));
+    assert!(r.fetch.len() <= 64 && r.cookies.len() <= 256 && r.waf_keywords.len() <= 512);
     assert!(r.path.len() <= 1024 && r.path.len() > 1000 && r.path.starts_with("/é"), "{}", r.path.len());
     assert_eq!((r.user_agent.len(), r.referer.len(), r.error.len()), (512, 512, 256));
     assert!(r.attacks.len() <= 256 && r.attacks.starts_with("attack-0,attack-1,"));
@@ -132,11 +181,14 @@ fn long_values_are_cut_not_refused() {
 #[test]
 fn a_shorter_record_of_an_older_version_still_reads() {
     let mut buf = Vec::new();
-    encode(&mut buf, &Event { cache: "hit", error: "late", ..passed("/old") }, 5, 1);
+    encode(&mut buf, &Event { cache: "hit", error: "late", response_type: "text/css", ..passed("/old") }, 5, 1);
     let whole = decode(&buf[2..], "n");
-    assert_eq!((whole.cache.as_str(), whole.error.as_str()), ("hit", "late"));
-    // without its last two strings ("" for the challenge, then the error)
-    let older = decode(&buf[2..buf.len() - 6], "n");
+    assert_eq!((whole.cache.as_str(), whole.error.as_str(), whole.response_type.as_str()), ("hit", "late", "text/css"));
+    // as it was written before the query and the fields after it were kept
+    let before = decode(&buf[2..buf.len() - 24], "n");
+    assert_eq!((before.error.as_str(), before.query.as_str(), before.response_type.as_str()), ("late", "", ""));
+    // and without its last two strings before those ("" for the challenge, then the error)
+    let older = decode(&buf[2..buf.len() - 30], "n");
     assert_eq!((older.path.as_str(), older.cache.as_str(), older.error.as_str()), ("/old", "hit", ""));
     // and a longer one, from a newer version, by its first fields
     buf.extend_from_slice(b"\x05later");

@@ -369,6 +369,18 @@ pub struct Hit {
     pub finding: Finding,
 }
 
+/// A value the scan found something in, and what it was scored from. Detection
+/// keeps only the worst of them; a trainer fitting the model's scores needs all.
+#[derive(Debug, Clone)]
+pub struct Scored {
+    pub location: String,
+    /// The keywords the score was looked up by, sorted.
+    pub keywords: Vec<String>,
+    pub score: f64,
+    /// The least score this value is reported at.
+    pub floor: f64,
+}
+
 /// Judges the values the deep parser hands over, and keeps the worst.
 struct Sink<'a> {
     model: &'a Model,
@@ -390,6 +402,8 @@ struct Sink<'a> {
     /// The least score the value being judged is reported at: raised for
     /// values whose shape explains weak findings (see `quiet_below`).
     floor: f64,
+    /// Every scored value, when asked for (see `Inspector::collect_scored`).
+    scored: Option<Vec<Scored>>,
 }
 
 impl Sink<'_> {
@@ -444,6 +458,10 @@ impl Sink<'_> {
         let path_like = location == "url" || location == "referer";
         if probe_only && path_like && (extra::static_asset_path(value) || extra::bare_system_folder(value)) {
             return;
+        }
+        if let Some(scored) = &mut self.scored {
+            let floor = if self.ignore_score { 0.0 } else { SCORE_THRESHOLD.max(self.floor) };
+            scored.push(Scored { location: location.to_string(), keywords: finding.keywords.clone(), score: finding.score, floor });
         }
         let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD.max(self.floor);
         if reportable && self.best.as_ref().is_none_or(|best| finding.score > best.finding.score) {
@@ -748,7 +766,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0 },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -1028,6 +1046,15 @@ impl<'a> Inspector<'a> {
         }
         // Whatever a limit left on the stack must not leak into the next part
         self.deep.key.clear();
+    }
+
+    /// Keeps every scored value from here on, for [`Inspector::take_scored`].
+    pub fn collect_scored(&mut self) {
+        self.sink.scored.get_or_insert_with(Vec::new);
+    }
+
+    pub fn take_scored(&mut self) -> Vec<Scored> {
+        self.sink.scored.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// The worst value seen so far.

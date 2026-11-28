@@ -131,6 +131,43 @@ pub struct Event<'a> {
     pub took: Option<Duration>,
     /// From the request to the origin to its response headers.
     pub origin: Option<Duration>,
+    /// The query string as sent. Values of parameters that by their names hold
+    /// credentials are not kept (see `SECRET_NAMES`).
+    pub query: &'a str,
+    pub content_type: &'a str,
+    pub accept: &'a str,
+    pub accept_language: &'a str,
+    pub accept_encoding: &'a str,
+    /// Sec-Fetch-Site, -Mode and -Dest.
+    pub fetch: [&'a str; 3],
+    /// The names of the request's headers, in the order sent.
+    pub headers: Option<&'a dyn Names>,
+    /// The Cookie header. Only the cookies' names are kept.
+    pub cookie: &'a str,
+    /// What content inspection scored: the keywords, and the value they were
+    /// found in.
+    pub waf_keywords: &'a [String],
+    pub waf_value: &'a str,
+    /// The response's Content-Type.
+    pub response_type: &'a str,
+}
+
+/// A list of names the record takes one at a time, so that the caller need
+/// not put them together first.
+pub trait Names {
+    fn each(&self, take: &mut dyn FnMut(&str));
+}
+
+impl<const N: usize> Names for [&str; N] {
+    fn each(&self, take: &mut dyn FnMut(&str)) {
+        self.iter().for_each(|name| take(name));
+    }
+}
+
+impl std::fmt::Debug for dyn Names + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Names")
+    }
 }
 
 impl Event<'_> {
@@ -188,6 +225,17 @@ pub struct Record {
     /// Microseconds.
     pub took_us: Option<u32>,
     pub origin_us: Option<u32>,
+    pub query: String,
+    pub content_type: String,
+    pub accept: String,
+    pub accept_language: String,
+    pub accept_encoding: String,
+    pub fetch: String,
+    pub headers: String,
+    pub cookies: String,
+    pub waf_keywords: String,
+    pub waf_value: String,
+    pub response_type: String,
 }
 
 /// A file begins with this, the format's version, and the node's name.
@@ -197,7 +245,7 @@ const MAX_NODE: usize = 64;
 /// A thread's buffer is handed over once it holds this much.
 const BLOCK: usize = 64 << 10;
 /// More than a record can take: the fixed part and every string at its limit.
-const MAX_RECORD: usize = 5 << 10;
+const MAX_RECORD: usize = 9 << 10;
 /// Buffers waiting for the writer; beyond these they are let go.
 const QUEUE: usize = 256;
 /// A buffer with something in it is written after this long at the latest.
@@ -234,6 +282,52 @@ fn put(buf: &mut Vec<u8>, s: &str, max: usize) {
         n => buf.extend_from_slice(&[0x80 | (n >> 8) as u8, n as u8]),
     }
     buf.extend_from_slice(s.as_bytes());
+}
+
+/// A string put together in place from `parts`, each after the first preceded
+/// by `between`, up to `max` bytes (under 32768).
+fn put_joined(buf: &mut Vec<u8>, max: usize, between: &str, parts: impl FnOnce(&mut dyn FnMut(&str))) {
+    let start = buf.len();
+    buf.extend_from_slice(&[0x80, 0]);
+    parts(&mut |part| {
+        let used = buf.len() - start - 2;
+        let between = if used > 0 { between } else { "" };
+        if used + between.len() < max {
+            buf.extend_from_slice(between.as_bytes());
+            buf.extend_from_slice(cut(part, max - used - between.len()).as_bytes());
+        }
+    });
+    let n = buf.len() - start - 2;
+    buf[start] |= (n >> 8) as u8;
+    buf[start + 1] = n as u8;
+}
+
+/// Parameter names whose values are credentials more often than not.
+const SECRET_NAMES: [&[u8]; 13] = [b"pass", b"pwd", b"secret", b"token", b"key", b"auth", b"session", b"sid", b"sig", b"code", b"otp", b"card", b"cvv"];
+
+fn secret(name: &str) -> bool {
+    let name = name.as_bytes();
+    SECRET_NAMES.iter().any(|s| name.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s)))
+}
+
+/// The query string, with `*` for the value of every parameter whose name says
+/// it is a credential.
+fn put_query(buf: &mut Vec<u8>, query: &str, max: usize) {
+    put_joined(buf, max, "&", |take| {
+        for part in query.split('&') {
+            match part.split_once('=') {
+                Some((name, _)) if secret(name) => {
+                    // name and mask as one part: cut together or not at all
+                    let mut masked = [0u8; 130];
+                    let name = cut(name, 128).as_bytes();
+                    masked[..name.len()].copy_from_slice(name);
+                    masked[name.len()..name.len() + 2].copy_from_slice(b"=*");
+                    take(std::str::from_utf8(&masked[..name.len() + 2]).unwrap_or(""));
+                }
+                _ => take(part),
+            }
+        }
+    });
 }
 
 fn micros(d: Option<Duration>) -> u32 {
@@ -290,6 +384,28 @@ fn encode(buf: &mut Vec<u8>, e: &Event, time: u64, weight: u32) {
     put(buf, e.cache, 16);
     put(buf, e.challenge, 32);
     put(buf, e.error, 256);
+    put_query(buf, e.query, 1024);
+    put(buf, e.content_type, 128);
+    put(buf, e.accept, 128);
+    put(buf, e.accept_language, 64);
+    put(buf, e.accept_encoding, 64);
+    put_joined(buf, 64, "/", |take| {
+        if e.fetch.iter().any(|part| !part.is_empty()) {
+            e.fetch.iter().for_each(|part| take(if part.is_empty() { "-" } else { cut(part, 20) }));
+        }
+    });
+    put_joined(buf, 512, ",", |take| {
+        if let Some(names) = e.headers {
+            names.each(take);
+        }
+    });
+    put_joined(buf, 256, ",", |take| {
+        let names = e.cookie.split(';').filter_map(|pair| pair.split('=').next()).map(str::trim);
+        names.filter(|n| !n.is_empty()).for_each(take);
+    });
+    put_joined(buf, 512, " ", |take| e.waf_keywords.iter().for_each(|k| take(k)));
+    put(buf, e.waf_value, 512);
+    put(buf, e.response_type, 64);
     let len = (buf.len() - start - 2) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_le_bytes());
 }
@@ -393,6 +509,17 @@ fn decode(body: &[u8], node: &str) -> Record {
         cache: f.string(),
         challenge: f.string(),
         error: f.string(),
+        query: f.string(),
+        content_type: f.string(),
+        accept: f.string(),
+        accept_language: f.string(),
+        accept_encoding: f.string(),
+        fetch: f.string(),
+        headers: f.string(),
+        cookies: f.string(),
+        waf_keywords: f.string(),
+        waf_value: f.string(),
+        response_type: f.string(),
     }
 }
 

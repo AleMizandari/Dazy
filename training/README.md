@@ -1,0 +1,87 @@
+# Training the detection model
+
+Content inspection reads a model file, `waap.data`. It has two halves:
+
+- **Signatures**: what to look for in a value (patterns and keywords).
+- **Scores**: how much each thing found counts towards calling a value an attack.
+
+`waf-train` keeps the signatures of a base model, but for the corrections in
+`src/patch.rs`, and learns the scores from recorded traffic. The base is open-appsec's basic model
+(`crates/waap/model/waap.data`, Apache 2.0). The advanced model is not used:
+its licence forbids use in a WAF, and nothing here is taken from it.
+
+## Use
+
+    cargo build --release -p waf-train
+
+    # measure a model
+    target/release/waf-train score MODEL --legit DIR... --attacks DIR...
+
+    # what the refused ordinary requests were refused for
+    target/release/waf-train alarms MODEL --legit DIR...
+
+    # fit a model
+    target/release/waf-train fit crates/waap/model/waap.data training/models/waap.data \
+        --legit training/data/wcp/legitimate \
+        --attacks training/data/wcp/malicious training/data/patt
+
+A request file is a JSON list of `{"method", "url", "headers": {..}, "data"}`.
+One part in five is held out: `fit` never fits to it and `score` reports it
+apart. Ordinary traffic is held out a whole site at a time; an attack together
+with the other request that carries the same payload.
+
+To use the fitted model, point `waap.model` in the proxy's config at it.
+
+## Data
+
+Nothing under `training/data/` is in the repository.
+
+| Set | What | Get it |
+|---|---|---|
+| `wcp/legitimate` | 1,040,242 ordinary requests recorded on 185 sites | `https://downloads.openappsec.io/waf-comparison-project/legitimate.zip` |
+| `wcp/malicious` | 73,924 attack requests of 7 kinds | `https://downloads.openappsec.io/waf-comparison-project/malicious.zip` |
+| `patt` | 26,368 attack requests of 9 kinds, built from PayloadsAllTheThings (MIT) | `tools/fetch_payloads.py` |
+
+The first two are the data of open-appsec's WAF comparison project
+(github.com/openappsec/waf-comparison-project).
+
+## Results
+
+Held-out part, medium sensitivity (the proxy's default), measured by `score`
+with the proxy's own engine:
+
+| Model | Attacks caught, `wcp` | Attacks caught, `patt` | Ordinary requests refused |
+|---|---|---|---|
+| open-appsec basic | 99.11% | 93.70% | 16.06% |
+| `models/waap.data` (ours) | 99.14% | 94.71% | 0.38% |
+
+What these numbers do not show:
+
+- The held-out attacks come from the same lists as the fitted ones, and many
+  are variations of each other. Detection of attacks from another source will
+  be lower.
+- A kind of attack that is in no recording is caught less often. Fitted
+  without any SQL injection, the model caught 70% of it; without command
+  execution 91%, without XSS 77% (measured on `wcp` alone, with an earlier
+  weighting).
+- About 1.2% of the recorded attacks have no value the signatures find
+  anything in. No score table catches those; that takes new signatures.
+- The ordinary traffic is browsing and shopping on public sites. APIs, admin
+  panels and sites in other languages will see other false alarms.
+
+## How the fit works
+
+See the top of `src/fit.rs`. In short: the engine reports every value it found
+keywords in; values of ordinary requests are pushed below the score a request
+is refused at, and in each attack request the value that scores highest is
+pushed above it. Keywords the recordings never show keep a coefficient derived
+from the base model's score. No coefficient is negative, so nothing added to
+an attack can lower its score.
+
+## Next
+
+- More kinds of attack, and attacks in JSON bodies, headers and cookies.
+- New signatures for what nothing matches today (OWASP CRS is Apache 2.0).
+- Ordinary and flagged requests from our own sites: the event log keeps the
+  query string and, for every request inspection scored, the keywords and the
+  value they were found in.

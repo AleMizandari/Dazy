@@ -1,0 +1,9 @@
+[package]
+name = "waf-train"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+serde_json = "1"
+waf-waap = { path = "../crates/waap" }

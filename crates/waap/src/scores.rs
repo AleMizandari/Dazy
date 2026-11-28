@@ -171,6 +171,11 @@ impl Scores {
             .map_or(&[], |k| k.special_links.as_slice())
     }
 
+    /// Every entry of `pool_name` with its score: the keywords, and the pairs.
+    pub fn entries(&self, pool_name: &str) -> impl Iterator<Item = (&[u8], f64, KeywordType)> {
+        self.pool(pool_name).into_iter().flat_map(|p| p.keywords.iter().map(|(key, k)| (key.as_slice(), k.score, k.kind)))
+    }
+
     /// Statistics of `pool_name`, or of the base pool when there is no such pool.
     pub fn get_snapshot_stats(&self, pool_name: &str) -> KeywordsStats {
         self.pool_or_base(pool_name).map(|p| p.stats).unwrap_or_default()

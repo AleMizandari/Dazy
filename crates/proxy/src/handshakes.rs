@@ -351,18 +351,15 @@ mod tests {
     fn a_closed_connection_is_left_alone() {
         let handshakes = Handshakes::new(Some(Duration::from_secs(1)), 0);
         let now = Instant::now();
-        let (server, client) = pair();
+        let (server, mut client) = pair();
         let pending = handshakes.begin(server.as_raw_fd(), now);
-        // as when the stream is dropped: told first, closed after
+        // As when the stream is dropped: told first, closed after. Its number
+        // then goes to the next socket opened, which must not be touched; the
+        // socket is kept open here to stand for that one.
         pending.closed();
-        let fd = server.as_raw_fd();
-        drop(server);
-        // the number goes to the next socket opened, which must not be touched
-        let (other, mut other_client) = pair();
-        assert_eq!(other.as_raw_fd(), fd);
         handshakes.sweep(now + Duration::from_secs(2));
-        assert!(!ended(&mut other_client));
-        drop(client);
+        assert!(!ended(&mut client));
+        drop(server);
     }
 
     #[test]

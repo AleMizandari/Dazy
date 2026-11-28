@@ -197,6 +197,16 @@ the log once a minute), and no request waits. A new file is begun at
 requests the WAF acted on are always kept. Up to a second of events is lost if
 the process is killed.
 
+What is kept of the request itself is what detection can later be measured
+and trained on: the path and query string, the names of its headers in the
+order sent and of its cookies, `Accept`, `Accept-Language`, `Accept-Encoding`,
+`Content-Type` and the `Sec-Fetch-*` headers, and the response's content type.
+For a request content inspection found something in, also the keywords it
+scored and the first 512 bytes of the value they were in. Cookie values,
+`Authorization` and request bodies are never kept, and in the query string the
+value of a parameter whose name says it is a credential (`password`, `token`,
+`api_key`, `session`, `code` and the like) is replaced by `*`.
+
 `waf-events DIR` prints them as JSON lines, oldest first: `--site`, `--ip`,
 `--action`, `--status`, `--path`, `--acted`, `--since 10m`, `--limit`,
 `--count`, and `--follow` to wait for new ones. Each file carries its format

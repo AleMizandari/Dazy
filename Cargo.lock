@@ -3055,6 +3055,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "waf-train"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "waf-waap",
+]
+
+[[package]]
 name = "waf-waap"
 version = "0.1.0"
 dependencies = [

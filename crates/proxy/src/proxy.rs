@@ -595,6 +595,8 @@ impl WafProxy {
             .map(|o| o.findings.names().collect::<Vec<_>>().join("+"));
         let sensor_findings = ctx.sensor.as_ref().filter(|a| !a.findings.is_empty()).map(|a| a.finding_names().collect::<Vec<_>>().join("+"));
         let error = e.map(|e| e.to_string());
+        let fetch = |name: &'static str| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let names = HeaderNames(&req.headers);
         events.record(&waf_events::Event {
             site: site.map_or("", |s| s.name.as_str()),
             host: strip_port(host),
@@ -638,6 +640,21 @@ impl WafProxy {
             error: error.as_deref().unwrap_or(""),
             took: ctx.started.map(|at| at.elapsed()),
             origin: ctx.origin_took,
+            query: req.uri.query().unwrap_or(""),
+            content_type: header(http::header::CONTENT_TYPE),
+            accept: header(http::header::ACCEPT),
+            accept_language: header(http::header::ACCEPT_LANGUAGE),
+            accept_encoding: header(http::header::ACCEPT_ENCODING),
+            fetch: [fetch("sec-fetch-site"), fetch("sec-fetch-mode"), fetch("sec-fetch-dest")],
+            headers: Some(&names),
+            cookie: header(http::header::COOKIE),
+            waf_keywords: ctx.waf.as_ref().map_or(&[][..], |w| &w.keywords[..]),
+            waf_value: ctx.waf.as_ref().map_or("", |w| &w.sample),
+            response_type: session
+                .response_written()
+                .and_then(|r| r.headers.get(http::header::CONTENT_TYPE))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
         });
     }
 
@@ -1047,6 +1064,15 @@ fn spelled_like_ours(name: &str) -> bool {
 }
 
 /// A page someone navigates to, as opposed to what a page loads.
+/// The names of a request's headers, for the event log.
+struct HeaderNames<'a>(&'a http::HeaderMap);
+
+impl waf_events::Names for HeaderNames<'_> {
+    fn each(&self, take: &mut dyn FnMut(&str)) {
+        self.0.keys().for_each(|name| take(name.as_str()));
+    }
+}
+
 fn is_page(req: &RequestHeader) -> bool {
     let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     req.method == http::Method::GET && accept.contains("text/html")

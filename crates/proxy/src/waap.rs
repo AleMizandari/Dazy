@@ -265,7 +265,12 @@ pub struct Verdict {
     pub param: String,
     pub attack_types: Vec<String>,
     pub keywords: Vec<String>,
+    /// The beginning of the value it was found in, decoded as it was scanned.
+    pub sample: String,
 }
+
+/// How much of a suspicious value is kept.
+const SAMPLE_BYTES: usize = 512;
 
 impl From<Hit> for Verdict {
     fn from(hit: Hit) -> Self {
@@ -275,6 +280,10 @@ impl From<Hit> for Verdict {
             location: hit.location,
             param: hit.param,
             attack_types: hit.finding.attack_types.into_iter().collect(),
+            sample: {
+                let line = &hit.finding.scan.unescaped_line;
+                String::from_utf8_lossy(&line[..line.len().min(SAMPLE_BYTES)]).into_owned()
+            },
             keywords: hit.finding.keywords,
         }
     }
