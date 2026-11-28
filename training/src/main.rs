@@ -157,8 +157,11 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
     let tuning = Tuning::default();
     let found = each_source(sources, |source| {
         let mut hits = Vec::new();
+        // requests and refusals by what the browser said of the request's
+        // target (Sec-Fetch-Site): [fitted part, held out]
+        let mut by_target: std::collections::BTreeMap<String, [[usize; 2]; 2]> = Default::default();
         if source.attacks {
-            return Ok(hits);
+            return Ok((hits, by_target));
         }
         let requests = source.read()?;
         for (request, held_out) in requests.iter().zip(source.held_out(&requests)) {
@@ -170,14 +173,32 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
                 inspector.body(&request.body);
                 inspector.end_body();
             }
-            if let Some(hit) = inspector.into_worst().filter(|hit| hit.threat >= ThreatLevel::Medium) {
+            let target = request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("sec-fetch-site")).map_or("not said", |(_, v)| v.as_str());
+            let counts = &mut by_target.entry(target.to_string()).or_default()[usize::from(held_out)];
+            counts[0] += 1;
+            let worst = inspector.into_worst().filter(|hit| hit.threat >= ThreatLevel::Medium);
+            counts[1] += usize::from(worst.is_some());
+            if let Some(hit) = worst {
                 let types: Vec<&str> = hit.finding.attack_types.iter().map(String::as_str).collect();
                 let sample: String = String::from_utf8_lossy(&hit.finding.scan.unescaped_line).chars().take(140).collect();
                 hits.push((held_out, hit.location, hit.param, hit.finding.keywords.join(" "), types.join("+"), hit.finding.scan.unescaped_line.len(), sample));
             }
         }
-        Ok(hits)
+        Ok((hits, by_target))
     })?;
+    let mut by_target: std::collections::BTreeMap<String, [[usize; 2]; 2]> = Default::default();
+    for (_, counts) in &found {
+        for (target, n) in counts {
+            let total = by_target.entry(target.clone()).or_default();
+            (0..2).for_each(|part| (0..2).for_each(|i| total[part][i] += n[part][i]));
+        }
+    }
+    println!("by the request's target, as the browser named it: requests and refused, fitted part; the same, held out");
+    for (target, n) in &by_target {
+        let share = |part: [usize; 2]| format!("{:>7} {:>5} ({:.2}%)", part[0], part[1], 100.0 * part[1] as f64 / part[0].max(1) as f64);
+        println!("  {target:<12} {}   {}", share(n[0]), share(n[1]));
+    }
+    let found: Vec<_> = found.into_iter().map(|(hits, _)| hits).collect();
     // the two terms of a value that add most to its score
     let pool = waf_waap::scores::KEYWORDS_SCORE_POOL_BASE;
     let blame = |keywords: &str| {
@@ -206,13 +227,16 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
             println!("{:>7} {:>6}  {key}", n[0], n[1]);
         }
     }
-    // one value for each of the commonest keyword sets, to see what they are
-    let mut rows: Vec<(&String, &[usize; 2])> = by[3].iter().collect();
+    // a few values for each of the commonest causes, to see what they are
+    let mut rows: Vec<(&String, &[usize; 2])> = by[5].iter().collect();
     rows.sort_by_key(|(key, n)| (std::cmp::Reverse(n[0] + n[1]), (*key).clone()));
-    println!("\nan example of each of the commonest");
-    for (keywords, _) in rows.iter().take(14) {
-        if let Some(hit) = found.iter().flatten().find(|hit| &hit.3 == *keywords) {
-            println!("  [{}:{}] {:?}", hit.1, hit.2, hit.6);
+    println!("\nexamples of the commonest causes");
+    for (cause, n) in rows.iter().take(22) {
+        println!("  {} {}  {cause}", n[0], n[1]);
+        let of_cause = found.iter().flatten().filter(|hit| &blame(&hit.3) == *cause);
+        // spread over the list: neighbours are often the same request again
+        for hit in of_cause.step_by((n[0] + n[1]) / 4 + 1).take(4) {
+            println!("      [{}:{} {} bytes] {:?}", hit.1, hit.2, hit.5, hit.6);
         }
     }
     Ok(())

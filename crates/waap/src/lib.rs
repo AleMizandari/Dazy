@@ -13,6 +13,7 @@ pub mod key_stack;
 pub mod model;
 pub mod parser;
 pub mod parsers;
+pub mod plain;
 pub mod preconditions;
 pub mod regex;
 pub mod reputation;

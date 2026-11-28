@@ -16,6 +16,7 @@
 //!   reported as an evasion instead of being left unread.
 
 use crate::extra;
+use crate::plain;
 use crate::deep_parser::{ContentType, DeepParser, LearnedTypes, RequestInfo, ValueContext, ValueReceiver};
 use crate::indicators::{Config as LearningConfig, Indicators, KeyContext, Sender, Transaction};
 use crate::reputation::{self, Reputation};
@@ -417,6 +418,18 @@ impl Sink<'_> {
         if !is_binary {
             self.extra(value, location, param, named, split);
         }
+        // What is harmless by its form is not there for the signatures. A value
+        // still encoded is looked at as the scan will read it.
+        let decoded = (!is_binary && value.iter().any(|c| matches!(c, b'%' | b'&'))).then(|| unescape(value));
+        let reduced = match (is_binary, &decoded) {
+            (true, _) => None,
+            (false, Some(decoded)) => plain::reduce(decoded).or_else(|| plain::reduce(value)),
+            (false, None) => plain::reduce(value),
+        };
+        if !is_binary && (plain::element_path(value) || decoded.as_deref().is_some_and(plain::element_path)) {
+            return;
+        }
+        let value = reduced.as_deref().unwrap_or(value);
         let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
             return;
         };
