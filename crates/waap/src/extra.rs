@@ -12,6 +12,13 @@
 //! - SQL constructs that ordinary text practically never contains: server
 //!   variables, time-delay and file functions with their arguments, system
 //!   catalogs, and a quote closed and followed by a comment.
+//! - What the model has no signature for at all (`construct`, `name_construct`):
+//!   addresses into the server's own network and the clouds' metadata services
+//!   (SSRF), serialized objects and the classes attacks build them from,
+//!   template expressions that reach an interpreter's internals, PHP code and
+//!   stream wrappers, files nobody asks a site for, LDAP filters, query
+//!   operators and prototype keys in the names of parameters, and headers
+//!   added through a line break.
 
 use crate::regex::Single;
 use std::sync::LazyLock;
@@ -105,6 +112,185 @@ pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
         .collect()
     });
     CONSTRUCTS.iter().find(|(_, re)| re.has_match(value)).map(|(name, _)| *name)
+}
+
+/// A detection of our own: its name, as logs and `disabled_indicators` have
+/// it, the kind of attack, and a score. From 6 a request is refused at every
+/// sensitivity; one at 5 is likely and not certain, and is let be at `low`.
+pub type Construct = (&'static str, &'static str, f64);
+
+/// What a value holds that the model has no signature for, and ordinary text
+/// practically never contains: addresses that lead back into the server's own
+/// network, serialized objects, template expressions, and the like. The
+/// commonest reason for each to be written into a request is to attack with it.
+///
+/// Anchored where it can be: a value that *is* an address to the loopback
+/// interface asks the server to fetch it, a sentence that mentions one does not.
+pub fn construct(value: &[u8]) -> Option<Construct> {
+    if value.len() < 4 {
+        return None;
+    }
+    const SSRF: &str = "Server Side Request Forgery";
+    const RCE: &str = "Remote Code Execution";
+    const OBJECT: &str = "Insecure Deserialization";
+    const FILES: &str = "Path Traversal";
+    // Each expression with what a value must hold, in any case, for it to
+    // match at all. One pass over the value finds which of them are worth
+    // running, and for ordinary values that is none.
+    struct Table {
+        constructs: Vec<(Construct, Single)>,
+        literals: aho_corasick::AhoCorasick,
+        /// For each literal, the constructs it calls for, a bit each.
+        calls_for: Vec<u32>,
+    }
+    static TABLE: LazyLock<Table> = LazyLock::new(|| {
+        let table: [(Construct, &[&str], &str); 19] = [
+            // -- addresses a server must not be made to fetch
+            // the metadata services of the clouds, however the address is written around them
+            (("ssrf_cloud_metadata", SSRF, 9.0), &["169.254.", "100.100.100.200", "metadata.google", "fd00:ec2", "a9fe:a9fe", "/meta-data", "/computemetadata", "kubernetes.default"], r"(?i)\b169\.254\.169\.254\b|\b169\.254\.170\.2\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b|\bfd00:ec2::254\b|::ffff:a9fe:a9fe|/latest/meta-data\b|/computeMetadata/v1\b|\bkubernetes\.default\.svc\b"),
+            // schemes no link is written with
+            (("ssrf_scheme", SSRF, 8.0), &["://"], r"(?i)^\s*(?:gopher|dict|tftp|ldaps?|sftp|netdoc|jar|file)://"),
+            // a host written as one number, in hex or in octal: only to get past a filter
+            (("ssrf_obscured_host", SSRF, 8.0), &["://"], r"(?i)^\s*(?:https?|ftp)://(?:0x[0-9a-f]+(?:\.(?:0x)?[0-9a-f]+){0,3}|0[0-7]+(?:\.\d+){0,3}|\d{8,10}|0|\[::ffff:[0-9a-f.:]+\])(?:[:/?#]|$)"),
+            // the server itself and its private neighbours, when that is all the value is
+            (("ssrf_internal_address", SSRF, 5.0), &["://"], r"(?i)^\s*(?:https?|ftp)://(?:localhost|127\.\d+(?:\.\d+){0,2}|0\.0\.0\.0|\[::1?\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?(?:[/?#]\S*)?\s*$"),
+            // -- files read through a wrapper, and files nobody asks a site for
+            (("stream_wrapper", FILES, 8.0), &["://"], r"(?i)^\s*(?:php|expect|phar|zip|glob|data|ogg|rar|ssh2|compress\.(?:zlib|bzip2))://"),
+            // Tomcat drops `;...` from a segment, and what is in front of it never sees `..`
+            (("path_parameter_traversal", FILES, 7.0), &["..;"], r"(?:^|/)\.\.;[^/]*/"),
+            (("sensitive_file", FILES, 7.0), &[".git/", ".env", ".ssh/", ".aws/", ".htpasswd", "web-inf/", "wp-config", "etc/", "proc/self"], r"(?i)(?:^|/)(?:\.git/(?:config|HEAD|index)|\.env(?:\.[\w-]+)?|\.ssh/(?:id_[a-z0-9]+|authorized_keys)|\.aws/credentials|\.htpasswd|WEB-INF/web\.xml|wp-config\.php)(?:[?#\x00]|$)|^/?(?:etc/(?:shadow|passwd|sudoers)|proc/self/(?:environ|cmdline|maps))(?:[?#\x00]|$)"),
+            // -- objects for a deserializer
+            // Java, .NET and Python streams begin the same way every time, in base64 too
+            (("serialized_object", OBJECT, 9.0), &["ro0ab", "aced0005", "aaeaaad", "gasv"], r"^\s*(?:rO0AB[A-Za-z0-9+/]{16}|(?i:aced0005[0-9a-f]{16})|AAEAAAD/////[A-Za-z0-9+/]{8}|gASV[A-Za-z0-9+/]{16})"),
+            (("serialized_php_object", OBJECT, 8.0), &["0:\"", "1:\"", "2:\"", "3:\"", "4:\"", "5:\"", "6:\"", "7:\"", "8:\"", "9:\""], r#"(?:^|[;{}])[OC]:\d{1,5}:"[A-Za-z_\\][\w\\]*":\d+:\{"#),
+            (("yaml_object_tag", OBJECT, 9.0), &["!!", "!ruby/", "os\n", "posix\n", "nt\n", "subprocess\n", "builtins\n", "__builtin__\n"], r"!!python/(?:object|name|module)|!!javax?\.[\w.]+|!ruby/(?:object|hash|struct|class):|^c(?:os|posix|nt|subprocess|builtins|__builtin__)\n\w+\n"),
+            // the classes deserialization attacks are built from
+            (("gadget_class", OBJECT, 9.0), &["rowset", "templatesimpl", "org.apache.commons", "java.lang.", "javax.script", "urlclassloader", "objectdataprovider", "system.diagnostics", "system.configuration", "org.springframework", "org.codehaus", "bsh.interpreter"], r"com\.sun\.rowset\.JdbcRowSetImpl|(?:com\.sun\.)?org\.apache\.xalan\.(?:internal\.)?xsltc\.trax\.TemplatesImpl|org\.apache\.commons\.(?:collections\d?\.functors|beanutils\.BeanComparator)|java\.lang\.(?:Runtime|ProcessBuilder)\b|javax\.script\.ScriptEngineManager|java\.net\.URLClassLoader|System\.Windows\.Data\.ObjectDataProvider|System\.Diagnostics\.Process\b|System\.Configuration\.Install\.AssemblyInstaller|org\.springframework\.context\.support\.(?:ClassPathXml|FileSystemXml)ApplicationContext|org\.codehaus\.groovy\.runtime\.|bsh\.Interpreter"),
+            // -- expressions for a template engine
+            // the way into Python's and Node's internals from inside a template
+            (("template_internals", RCE, 9.0), &["__class__", "__mro__", "__subclasses__", "__globals__", "__builtins__", "__import__", "__base__", "__bases__", "mainmodule", "child_process", "_self.env", "freemarker", "getruntime", "@java", "t(java", "t(org", "t( ", "constructor.constructor"], r#"__(?:class|mro|subclasses|globals|builtins|import|bases?)__\s*[.\[(]|process\.mainModule\b|require\(\s*['"]child_process['"]\s*\)|_self\.env\.|freemarker\.template\.utility\.|getRuntime\(\)\s*\.\s*exec\s*\(|@java\.lang\.\w+@|\bT\(\s*(?:java|javax|org)\.[\w.]+\s*\)|constructor\.constructor\s*\("#),
+            (("template_code", RCE, 8.0), &["{php}", "<%", "%{", "${", "<#assign", "#set"], r"(?i)\{php\}|<%=?\s*(?:system|exec|eval|`)|(?:%|\$)\{\s*\(?\s*#[\w.]+\s*=|<#assign\s+\w+\s*=|#set\s*\(\s*\$\w+\s*=\s*\$"),
+            // the multiplication every scanner tries first
+            (("template_probe", RCE, 6.0), &["{{", "${", "#{", "*{", "<%="], r"(?:\{\{|\$\{|#\{|\*\{|<%=)\s*\d{1,5}\s*\*\s*'?\d{1,5}'?\s*(?:\}\}|\}|%>)"),
+            // -- code written where text is expected
+            (("php_code", RCE, 9.0), &["<?", "eval", "assert"], r"(?is)<\?(?:php\b|=).{0,200}?(?:\b(?:system|exec|eval|passthru|shell_exec|assert|popen|base64_decode|phpinfo)\s*\(|\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b|`)|\b(?:eval|assert)\s*\(\s*(?:base64_decode|gzinflate|str_rot13)\s*\("),
+            (("server_side_include", RCE, 8.0), &["<!--", "<esi:"], r"(?i)<!--\s*#\s*(?:exec|include|echo|printenv)\b|<esi:(?:include|inline|eval|vars)\b"),
+            (("class_loader", RCE, 9.0), &["classloader"], r"(?i)\bclass\s*(?:\.|\[\s*['\x22]?)\s*module\s*(?:\.|['\x22]?\s*\]\s*\[\s*['\x22]?)\s*classLoader\b"),
+            // a MongoDB query where a value was expected, written out as JSON
+            (("nosql_operator", "NoSQL Injection", 5.0), &["\"$", "'$"], r#"\{\s*["']\$(?:ne|gt|gte|lt|lte|regex|nin|in|exists|not|or|and|nor|where|expr|function)["']\s*:"#),
+            // a filter closed and another opened: `*)(uid=*`, `)(|(a=b`
+            (("ldap_filter", "LDAP Injection", 6.0), &[")("], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)"),
+        ];
+        let mut literals: Vec<&str> = Vec::new();
+        let mut calls_for: Vec<u32> = Vec::new();
+        for (index, (_, needed, _)) in table.iter().enumerate() {
+            for literal in *needed {
+                let at = literals.iter().position(|known| known == literal).unwrap_or_else(|| {
+                    literals.push(literal);
+                    calls_for.push(0);
+                    literals.len() - 1
+                });
+                calls_for[at] |= 1 << index;
+            }
+        }
+        Table {
+            constructs: table.iter().map(|(construct, _, pattern)| (*construct, Single::new(pattern).expect("built-in expression compiles"))).collect(),
+            literals: aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).kind(Some(aho_corasick::AhoCorasickKind::DFA)).build(&literals).expect("built-in literals compile"),
+            calls_for,
+        }
+    });
+    // most values hold none of them, and saying so is the quicker search
+    if !TABLE.literals.is_match(value) {
+        return None;
+    }
+    let mut wanted = 0u32;
+    for found in TABLE.literals.find_overlapping_iter(value) {
+        wanted |= TABLE.calls_for[found.pattern().as_usize()];
+    }
+    if wanted == 0 {
+        return None;
+    }
+    TABLE.constructs.iter().enumerate().find(|(index, (_, re))| wanted & 1 << index != 0 && re.has_match(value)).map(|(_, (construct, _))| *construct)
+}
+
+/// Reported by the deep parser in place of a PHP object it is about to take
+/// apart into fields: what says it is an object is gone once it has.
+pub const SERIALIZED_OBJECT_MARKER: &[u8] = b"5d1f0c1e-serialized-object-a7c2";
+
+/// Whether a value begins as a PHP object written out by `serialize` does:
+/// `O:8:"stdClass":...`. Arrays and scalars are data; an object names a class
+/// for `unserialize` to make, which is the attack.
+pub fn php_object(value: &[u8]) -> bool {
+    let value = value.trim_ascii_start();
+    let digits = value.get(2..).map_or(0, |rest| rest.iter().take_while(|c| c.is_ascii_digit()).count());
+    matches!(value, [b'O' | b'C', b':', ..]) && (1..=5).contains(&digits) && value[2 + digits..].starts_with(b":\"")
+}
+
+/// Whether decoded bytes are an object written out for a deserializer: the
+/// streams of Java, .NET and Python begin with the same bytes every time.
+pub fn serialized_stream(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xac, 0xed, 0x00, 0x05])
+        || bytes.starts_with(&[0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff])
+        // a pickle: its protocol, and the full stop every one ends with
+        || matches!(bytes, [0x80, 2..=5, .., b'.']) && bytes.len() >= 8
+}
+
+/// The places in a path where an address begins: `/fetch/http://10.0.0.1/`.
+/// What `construct` looks for at the start of a value begins there.
+pub fn addresses_in_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let scheme = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-');
+    path.windows(3).enumerate().filter(|(_, w)| w == b"://").filter_map(move |(at, _)| {
+        let start = at - path[..at].iter().rev().take_while(|c| scheme(c)).count();
+        (start < at && start > 0).then(|| &path[start..])
+    })
+}
+
+/// A header added to the response through a value: a line break, then a
+/// header's name. Looked for where a value can end up in a response's head:
+/// the address, a cookie, a header.
+pub fn header_injection(value: &[u8]) -> bool {
+    static HEADER: LazyLock<Single> =
+        LazyLock::new(|| Single::new(r"(?i)[\r\n]\s*(?:set-cookie|location|content-(?:type|length|disposition)|refresh|x-[\w-]{1,40})\s*:").expect("built-in expression compiles"));
+    value.iter().any(|c| matches!(c, b'\r' | b'\n')) && HEADER.has_match(value)
+}
+
+/// What a name says when the name is the attack: of a parameter, a form
+/// field, a JSON key with the keys above it (`user.$ne`, `a[__proto__][x]`).
+pub fn name_construct(name: &str) -> Option<Construct> {
+    if !name.bytes().any(|c| matches!(c, b'$' | b'_' | b'.' | b'[')) {
+        return None;
+    }
+    let mut parts = name.split(['.', '[', ']']).filter(|part| !part.is_empty()).map(|part| part.trim_matches(['\'', '"']));
+    let mut found: Option<Construct> = None;
+    let mut keep = |construct: Construct| {
+        if found.is_none_or(|f| f.2 < construct.2) {
+            found = Some(construct);
+        }
+    };
+    let root = parts.clone().next().unwrap_or("").to_ascii_lowercase();
+    let mut before = "";
+    for part in &mut parts {
+        match part {
+            // every object's prototype, reached through a key
+            "__proto__" => keep(("prototype_key", "Prototype Pollution", 8.0)),
+            "prototype" if before == "constructor" => keep(("prototype_key", "Prototype Pollution", 8.0)),
+            "classLoader" if before == "module" => keep(("class_loader", "Remote Code Execution", 9.0)),
+            // MongoDB runs these as JavaScript
+            "$where" | "$function" | "$accumulator" => keep(("nosql_code", "NoSQL Injection", 9.0)),
+            // A query operator where a value was expected: `password[$ne]=x`
+            // matches every password. Applications that take whole queries
+            // from their clients name the place for it. (`$type` is not among
+            // them: serializers name an object's class with that key.)
+            "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$regex" | "$nin" | "$in" | "$exists" | "$not" | "$or" | "$and" | "$nor" | "$expr" | "$eq" | "$elemMatch" | "$options"
+                if !matches!(root.as_str(), "filter" | "filters" | "where" | "query" | "q" | "find" | "search" | "selector" | "criteria" | "conditions" | "match") =>
+            {
+                keep(("nosql_operator", "NoSQL Injection", 5.0))
+            }
+            _ => {}
+        }
+        before = part;
+    }
+    found
 }
 
 /// Cookies that scripts of analytics and advertising services set and read in
@@ -509,5 +695,116 @@ mod tests {
         ] {
             assert_eq!(sql_construct(ordinary.as_bytes()), None, "{ordinary}");
         }
+    }
+
+    #[test]
+    fn constructs_are_found_and_ordinary_text_is_not() {
+        let name = |value: &str| construct(value.as_bytes()).map(|(name, _, _)| name);
+        for (value, expected) in [
+            ("http://169.254.169.254/latest/meta-data/", "ssrf_cloud_metadata"),
+            ("see http://metadata.google.internal/computeMetadata/v1/ please", "ssrf_cloud_metadata"),
+            ("gopher://127.0.0.1:6379/_FLUSHALL", "ssrf_scheme"),
+            (" file:///etc/hostname", "ssrf_scheme"),
+            ("http://2130706433/", "ssrf_obscured_host"),
+            ("http://0x7f.0x0.0x0.0x1/", "ssrf_obscured_host"),
+            ("http://0177.0.0.1/admin", "ssrf_obscured_host"),
+            ("http://localhost:8080/admin", "ssrf_internal_address"),
+            ("http://192.168.1.1/", "ssrf_internal_address"),
+            ("http://[::1]/", "ssrf_internal_address"),
+            ("php://filter/convert.base64-encode/resource=index.php", "stream_wrapper"),
+            ("phar://uploads/a.jpg/x.php", "stream_wrapper"),
+            ("..;/..;/manager/html", "path_parameter_traversal"),
+            ("../../.git/config", "sensitive_file"),
+            ("/app/.env", "sensitive_file"),
+            ("/etc/shadow", "sensitive_file"),
+            ("rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH2sHD", "serialized_object"),
+            ("AAEAAAD/////AQAAAAAAAAAMAgAAAElTeXN0ZW0=", "serialized_object"),
+            (r#"a:1:{i:0;O:21:"JDatabaseDriverMysqli":0:{}}"#, "serialized_php_object"),
+            (r#"!!python/object/apply:os.system ["id"]"#, "yaml_object_tag"),
+            ("--- !ruby/object:Gem::Installer", "yaml_object_tag"),
+            ("org.apache.commons.collections.functors.InvokerTransformer", "gadget_class"),
+            ("x java.lang.Runtime y", "gadget_class"),
+            ("{{''.__class__.__mro__[1].__subclasses__()}}", "template_internals"),
+            ("${T(java.lang.Runtime).getRuntime().exec('id')}", "gadget_class"),
+            ("{{range.constructor(\"return global.process.mainModule\")()}}", "template_internals"),
+            ("<%= system('id') %>", "template_code"),
+            ("%{(#a=@java.lang.Runtime@getRuntime().exec('id'))}", "gadget_class"),
+            ("{{7*7}}", "template_probe"),
+            ("${7*7}", "template_probe"),
+            ("#{ 7 * '7' }", "template_probe"),
+            ("<?php system($_GET['c']); ?>", "php_code"),
+            ("eval(base64_decode('c3lzdGVtKCdpZCcpOw=='))", "php_code"),
+            ("<!--#exec cmd=\"id\"-->", "server_side_include"),
+            ("class.module.classLoader.resources.context", "class_loader"),
+            ("*)(uid=*))(|(uid=*", "ldap_filter"),
+            ("admin)(&(password=*))", "ldap_filter"),
+            (r#"{"$ne":null}"#, "nosql_operator"),
+        ] {
+            assert_eq!(name(value), Some(expected), "{value}");
+        }
+        for ordinary in [
+            "http://localhost:3000 shows your logo in dev, is that a bug?",
+            "https://shop.example/cart?a=1&b=2",
+            "http://example.com/",
+            "http://10downingstreet.example/",
+            "http://1234567.example/x",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+            "java.lang.RuntimeException: connection reset",
+            "Hello {{ user.name }}, your code is ${code}",
+            "{{ price * quantity }}",
+            "5 * 7 = 35",
+            "the constructor of our prototype in the class module",
+            "__init__.py and __main__ are special names",
+            "a:2:{i:0;s:3:\"one\";i:1;s:3:\"two\";}",
+            "copy docs/.env.example and edit it",
+            "/assets/environment.js",
+            "/.well-known/security.txt",
+            "f(x)(y) = g(a)(b)",
+            "O: that is what she said",
+            "<?xml version=\"1.0\"?><a/>",
+            "php: the good parts",
+            "file: report.pdf",
+            "rO0 is how they begin",
+            "gASV",
+        ] {
+            assert_eq!(name(ordinary), None, "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_attacks() {
+        let name = |text: &str| name_construct(text).map(|(name, _, score)| (name, score));
+        assert_eq!(name("__proto__.isAdmin"), Some(("prototype_key", 8.0)));
+        assert_eq!(name("a[__proto__][x]"), Some(("prototype_key", 8.0)));
+        assert_eq!(name("constructor.prototype.debug"), Some(("prototype_key", 8.0)));
+        assert_eq!(name("constructor[prototype][admin]"), Some(("prototype_key", 8.0)));
+        assert_eq!(name("class.module.classLoader.resources"), Some(("class_loader", 9.0)));
+        assert_eq!(name("password[$ne]"), Some(("nosql_operator", 5.0)));
+        assert_eq!(name("user.$regex"), Some(("nosql_operator", 5.0)));
+        assert_eq!(name("$where"), Some(("nosql_code", 9.0)));
+        assert_eq!(name("filter.$where"), Some(("nosql_code", 9.0)), "code is code wherever a query is taken");
+        // an application that takes queries from its clients, in the place it names for them
+        assert_eq!(name("filters[title][$eq]"), None);
+        assert_eq!(name("filter.age.$gt"), None);
+        assert_eq!(name("where.status.$in"), None);
+        // and names that only look the part
+        for ordinary in ["prototype", "constructor", "product.prototype", "$type", "ObjectInstance.$type", "price_$", "user.name", "items[0][id]", "classLoader", "module.loader"] {
+            assert_eq!(name(ordinary), None, "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn streams_objects_and_injected_headers() {
+        assert!(serialized_stream(b"\xac\xed\x00\x05sr\x00\x11java.util.HashMap"));
+        assert!(serialized_stream(b"\x00\x01\x00\x00\x00\xff\xff\xff\xff\x01\x00"));
+        assert!(serialized_stream(b"\x80\x04\x95\x20\x00\x00\x00posix\x94system\x94R."));
+        assert!(!serialized_stream(b"\x89PNG\r\n\x1a\n") && !serialized_stream(b"\x80\x04.") && !serialized_stream(b""));
+        assert!(php_object(br#"O:8:"stdClass":0:{}"#) && php_object(br#" C:11:"ArrayObject":0:{}"#));
+        assert!(!php_object(br#"a:1:{i:0;i:1;}"#) && !php_object(b"O: yes") && !php_object(b"O:123456:\"x\"") && !php_object(b"O:"));
+        assert!(header_injection(b"/home\r\nSet-Cookie: admin=1") && header_injection(b"x\nLocation: //evil.example"));
+        assert!(!header_injection(b"line one\nline two: and more") && !header_injection(b"Set-Cookie: a=b"));
+        let found: Vec<&[u8]> = addresses_in_path(b"/proxy/http://10.0.0.1/a/ftp://x").collect();
+        assert_eq!(found, [&b"http://10.0.0.1/a/ftp://x"[..], b"ftp://x"]);
+        assert_eq!(addresses_in_path(b"/plain/path").count(), 0);
     }
 }

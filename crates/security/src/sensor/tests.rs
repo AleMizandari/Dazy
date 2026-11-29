@@ -113,7 +113,7 @@ fn report_round_trip_with_key_rotation() {
     let reply: Value = serde_json::from_str(&s.receive(&seal(key1, &sid, 1, &report), &view()).unwrap().body).unwrap();
     let key2 = reply["key"].as_str().unwrap();
     assert_ne!(key1, key2);
-    let got = s.assess(&sid, view().ja4, CHROME_UA).unwrap();
+    let got = s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap();
     assert_eq!((got.outcome, got.human_input), (Outcome::Clean, true), "{:?}", got.findings);
 
     // the same report again
@@ -164,18 +164,20 @@ fn a_clean_verdict_stays_with_the_browser_it_was_measured_in() {
     let s = sensor();
     let sid = reported(&s, &view(), &chrome_report());
     let ja4 = view().ja4;
-    let own = s.assess(&sid, ja4, CHROME_UA).unwrap();
+    let own = s.assess(&sid, view().addr, ja4, CHROME_UA).unwrap();
     assert_eq!((own.outcome, own.human_input), (Outcome::Clean, true));
     // the same browser on a resumed connection
-    assert!(s.assess(&sid, "t13d1517h2_8daaf6152771_b0da82dd1658", CHROME_UA).is_some());
+    assert!(s.assess(&sid, view().addr, "t13d1517h2_8daaf6152771_b0da82dd1658", CHROME_UA).is_some());
     // the cookie on another client: another TLS stack, or another User-Agent
-    assert_eq!(s.assess(&sid, "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", CHROME_UA), None);
-    assert_eq!(s.assess(&sid, ja4, "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"), None);
+    assert_eq!(s.assess(&sid, view().addr, "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", CHROME_UA), None);
+    assert_eq!(s.assess(&sid, view().addr, ja4, "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"), None);
+    // or the same browser build on another network: a botnet has many of those
+    assert_eq!(s.assess(&sid, Some("198.51.100.9".parse().unwrap()), ja4, CHROME_UA), None);
 
     // the browser updates: its new version is measured on its next page
     let updated_ua = CHROME_UA.replace("151", "152");
     assert_ne!(updated_ua, CHROME_UA);
-    assert_eq!(s.assess(&sid, ja4, &updated_ua), None);
+    assert_eq!(s.assess(&sid, view().addr, ja4, &updated_ua), None);
     let updated = ServerView { user_agent: &updated_ua, ch_ua: r#""Not=A?Brand";v="99", "Google Chrome";v="152", "Chromium";v="152""#, ..view() };
     let cfg = config_of(&s.script_for(&sid, &updated));
     // the fixture as the next version would have reported it
@@ -183,9 +185,9 @@ fn a_clean_verdict_stays_with_the_browser_it_was_measured_in() {
     report["seq"] = json!(1);
     report["nonce"] = cfg["nonce"].clone();
     s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &updated).unwrap();
-    let got = s.assess(&sid, ja4, &updated_ua).unwrap();
+    let got = s.assess(&sid, view().addr, ja4, &updated_ua).unwrap();
     assert_eq!(got.outcome, Outcome::Clean, "{:?}", got.findings);
-    assert!(s.assess(&sid, ja4, CHROME_UA).is_some());
+    assert!(s.assess(&sid, view().addr, ja4, CHROME_UA).is_some());
 }
 
 #[test]
@@ -196,7 +198,7 @@ fn what_was_found_wrong_follows_the_cookie() {
     let sid = reported(&s, &view(), &driven);
     // on the client that reported, and on any other the cookie is moved to
     for (ja4, ua) in [(view().ja4, CHROME_UA), ("t13d3112h2_e8f1e7e78f70_b26ce05bbdd6", "Mozilla/5.0 (X11; Linux x86_64) Chrome/151.0.0.0")] {
-        let got = s.assess(&sid, ja4, ua).unwrap();
+        let got = s.assess(&sid, view().addr, ja4, ua).unwrap();
         assert_eq!((got.outcome, got.human_input), (Outcome::Automation, ja4 == view().ja4), "{ua}");
     }
 }
@@ -207,12 +209,12 @@ fn old_reports_are_forgotten() {
     let s = Sensor::with(&cfg, &scripts(), [7; 32]).unwrap();
     let sid = reported(&s, &view(), &chrome_report());
     std::thread::sleep(Duration::from_millis(5));
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA), None);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA), None);
     assert!(!s.vouches_for(&sid, view().addr, view().ja4, CHROME_UA));
     // and the visitor is measured afresh
     let fresh = sensor();
     let sid = reported(&fresh, &view(), &chrome_report());
-    assert!(fresh.assess(&sid, view().ja4, CHROME_UA).is_some());
+    assert!(fresh.assess(&sid, view().addr, view().ja4, CHROME_UA).is_some());
 }
 
 #[test]
@@ -221,7 +223,7 @@ fn a_first_report_must_say_what_the_browser_is() {
     // what a forger with the keys would send: input, and nothing to check
     let forged = json!({ "kind": "init", "behaviour": { "counts": { "mousemove": 40, "click": 1 }, "clicks": [900, 200, 300, 1] } });
     let sid = reported(&s, &view(), &forged);
-    let got = s.assess(&sid, view().ja4, CHROME_UA).unwrap();
+    let got = s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap();
     assert_eq!(got.outcome, Outcome::Automation);
     assert!(got.finding_names().any(|n| n == "signals-missing"));
     // signals that are there but empty, or all failed
@@ -297,7 +299,7 @@ fn a_report_from_another_client_is_flagged() {
     // the page was served to Chrome's TLS stack; the report arrives over Go's
     let elsewhere = ServerView { ja4: "t13d190900_9dc949149365_97f8aa674fd9", ..view() };
     s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &elsewhere).unwrap();
-    let got = s.assess(&sid, view().ja4, CHROME_UA).unwrap();
+    let got = s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap();
     assert_eq!(got.outcome, Outcome::Inconsistent);
     assert!(got.finding_names().any(|n| n == "session-moved"));
 
@@ -307,34 +309,34 @@ fn a_report_from_another_client_is_flagged() {
     report["nonce"] = cfg["nonce"].clone();
     let resumed = ServerView { ja4: "t13d1517h2_8daaf6152771_b0da82dd1658", ..view() };
     s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &resumed).unwrap();
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
 }
 
 #[test]
 fn silence_is_noticed() {
     let s = sensor();
     let (sid, _) = s.new_visitor();
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA), None);
-    assert_eq!(s.assess("never-seen", view().ja4, CHROME_UA), None);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA), None);
+    assert_eq!(s.assess("never-seen", view().addr, view().ja4, CHROME_UA), None);
 
     // one unanswered script is a closed tab; two is a pattern
     s.script_for(&sid, &view());
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA), None);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA), None);
     s.script_for(&sid, &view());
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
 
     // pages loaded, script never even fetched
     let (scraper, _) = s.new_visitor();
     (0..2).for_each(|_| s.page_tagged(&scraper, None, ""));
-    assert_eq!(s.assess(&scraper, view().ja4, CHROME_UA), None);
+    assert_eq!(s.assess(&scraper, view().addr, view().ja4, CHROME_UA), None);
     s.page_tagged(&scraper, None, "");
-    assert_eq!(s.assess(&scraper, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
+    assert_eq!(s.assess(&scraper, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
 
     // within the grace period nothing is concluded
     let patient = Sensor::with(&SensorConfig::default(), &scripts(), [7; 32]).unwrap();
     let (sid, _) = patient.new_visitor();
     (0..3).for_each(|_| drop(patient.script_for(&sid, &view())));
-    assert_eq!(patient.assess(&sid, view().ja4, CHROME_UA), None);
+    assert_eq!(patient.assess(&sid, view().addr, view().ja4, CHROME_UA), None);
 }
 
 #[test]
@@ -526,7 +528,7 @@ fn challenge_page_round_trip() {
 
     // first report, two rounds of probes, then the pass
     let (reply, body, seq) = play_challenge(&s, &sid, &view(), &cfg, chrome_report());
-    assert!(reply.passed, "{:?}", s.assess(&sid, view().ja4, CHROME_UA));
+    assert!(reply.passed, "{:?}", s.assess(&sid, view().addr, view().ja4, CHROME_UA));
     assert_eq!((body["gate"]["s"].as_str(), seq), (Some("pass"), 3));
 
     // the page is done: a later report earns nothing more
@@ -580,7 +582,7 @@ fn probes_decide_a_challenge() {
     let answers = json!({ "f": "0".repeat(asked), "d": false, "t": [61.0, 61.0] });
     let probe = json!({ "kind": "probe", "seq": 2, "nonce": cfg["nonce"], "probes": answers });
     s.receive(&seal(body["key"].as_str().unwrap(), &sid, 2, &probe), &view()).unwrap();
-    let got = s.assess(&sid, view().ja4, CHROME_UA).unwrap();
+    let got = s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap();
     let found: Vec<_> = got.finding_names().collect();
     assert_eq!(got.outcome, Outcome::Inconsistent, "{found:?}");
     assert!(found.contains(&"version-features-mismatch"));
@@ -612,7 +614,7 @@ fn open_devtools_cost_a_click_not_the_score() {
     // not let through by itself
     assert_eq!(body["gate"]["s"], "verify");
     // but nothing is held against the visitor
-    let got = s.assess(&sid, view().ja4, CHROME_UA).unwrap();
+    let got = s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap();
     assert_eq!(got.outcome, Outcome::Clean);
     assert!(got.finding_names().any(|f| f == "devtools-protocol"));
 }

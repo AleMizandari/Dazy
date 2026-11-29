@@ -968,3 +968,56 @@ fn misses_without_a_query_do_not_put_a_path_under_guard() {
         assert_eq!(s.check_miss(&miss(v4(5000 + n), false, false), c.at(1000)), Decision::Allow);
     }
 }
+
+#[test]
+fn a_banned_network_still_has_its_limit_for_the_unproven() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.requests.per_network = Rate::new(50.0, 50.0);
+    let s = sim.shield(cfg);
+    s.ban(ip("198.51.100.1"), true, None, sim.at(0));
+    // 200 addresses, two requests each: every one within its own limit
+    let decisions: Vec<Decision> = (0..400).map(|n| s.check(&get(ip(&format!("198.51.100.{}", 1 + n % 200))), sim.at(1000))).collect();
+    assert_eq!(count(&decisions, "net-banned"), 50, "challenge pages are answers too");
+    assert_eq!(count(&decisions, "net-rate"), 350);
+    // none of it was a strike: the people in it are not banned for the flood
+    assert!(s.client_status(ip("198.51.100.7"), sim.at(1000)).banned_for.is_none());
+    // and whoever has proven itself is not held to what the others used up
+    assert!(s.check(&Request { verified: true, ..get(ip("198.51.100.250")) }, sim.at(1000)).is_allow());
+}
+
+#[test]
+fn during_an_attack_the_proven_keep_their_ordinary_limits() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(3);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    // an office behind one address, all of it through the challenge: 40 requests
+    // a second for ten seconds is within 50 a second, and over a quarter of it
+    let office = ip("192.0.2.10");
+    for n in 0..400u64 {
+        let d = s.check(&Request { verified: true, ..get(office) }, sim.at(711_000 + n * 25));
+        assert!(d.is_allow(), "request {n}: {d:?}");
+    }
+    assert!(s.client_status(office, sim.at(721_000)).banned_for.is_none());
+}
+
+#[test]
+fn one_address_over_its_limit_is_not_an_attack() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(5);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    // 2000 requests a second from one address, next to the usual traffic
+    let loud = ip("203.0.113.9");
+    for sec in 700..706u64 {
+        for i in 0..2000u64 {
+            s.check(&get(loud), sim.at(sec * 1000 + i / 2));
+        }
+        steady(&s, &sim, sec, 1, 20, &mut rng);
+    }
+    assert!(s.client_status(loud, sim.at(706_000)).banned_for.is_some());
+    assert!(!s.under_attack(Some("example.com")), "{:?}", s.status(Some("example.com")));
+}

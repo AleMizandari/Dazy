@@ -178,10 +178,14 @@ pub fn device(user_agent: &str) -> &'static str {
 /// File types kept when the origin says nothing, with the content types such a
 /// file may come with. A response of another type at such an address (a page
 /// at `/account/x.css`) is not kept: that is how cache deception works.
+///
+/// Files a program reads are not among them (`.json`, `.xml`, `.txt`): an
+/// application answers `/api/me.json` with one visitor's own data, in just
+/// the type the name promises. A rule can keep those that are the same for
+/// everyone.
 const STATIC_TYPES: &[(&[&str], &[&str])] = &[
     (&["css"], &["text/css"]),
     (&["js", "mjs"], &["application/javascript", "text/javascript", "application/x-javascript"]),
-    (&["json"], &["application/json", "application/manifest+json"]),
     (&["map"], &["application/json", "application/octet-stream"]),
     (&["png"], &["image/png"]),
     (&["jpg", "jpeg"], &["image/jpeg"]),
@@ -198,15 +202,16 @@ const STATIC_TYPES: &[(&[&str], &[&str])] = &[
     (&["webm"], &["video/webm"]),
     (&["mp3"], &["audio/mpeg"]),
     (&["pdf"], &["application/pdf"]),
-    (&["txt"], &["text/plain"]),
-    (&["xml"], &["application/xml", "text/xml"]),
     (&["wasm"], &["application/wasm"]),
 ];
 
 /// Headers that would change what the origin answers but are not part of the
 /// key: a cached answer to a request that carried one would be served to
 /// everyone (cache poisoning). They are taken off requests that may be cached.
-pub const UNKEYED_HEADERS: &[&str] = &["x-forwarded-host", "x-forwarded-server", "x-host", "x-original-url", "x-rewrite-url", "x-http-method-override", "x-method-override", "forwarded"];
+pub const UNKEYED_HEADERS: &[&str] = &["x-forwarded-host", "x-forwarded-server", "x-host", "x-original-url", "x-rewrite-url", "x-http-method-override", "x-method-override", "forwarded",
+    // what makes an origin answer with a redirect to another scheme, port or folder
+    "x-forwarded-scheme", "x-forwarded-ssl", "x-forwarded-port", "x-forwarded-prefix", "x-forwarded-path", "x-original-host", "x-url-scheme", "front-end-https",
+];
 
 /// Why a request is not looked up in the cache, if it is not.
 pub fn request_bypass(req: &RequestHeader, settings: &CacheSettings) -> Option<&'static str> {
@@ -534,6 +539,13 @@ mod tests {
         // static files are kept without headers, for the site's time
         let css = response(200, &[("Content-Type", "text/css; charset=utf-8")]);
         assert_eq!(kept_for(response_cacheable(&css, "/assets/site.css", false, &s)), Some(site.static_ttl_secs));
+        // nor is what a program reads: at such an address an application
+        // answers with one visitor's own data, in the type its name promises
+        for (path, content_type) in [("/api/me.json", "application/json"), ("/account/export.xml", "application/xml"), ("/orders/42.txt", "text/plain")] {
+            let data = response(200, &[("Content-Type", content_type)]);
+            assert_eq!(kept_for(response_cacheable(&data, path, false, &s)), None, "{path}");
+            assert!(!is_static_path(path), "{path}");
+        }
         // a page is not, unless its origin says so
         let page = response(200, &[("Content-Type", "text/html")]);
         assert_eq!(kept_for(response_cacheable(&page, "/about", false, &s)), None);

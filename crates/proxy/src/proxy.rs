@@ -728,11 +728,23 @@ impl WafProxy {
         let waf = ctx.waf.clone();
         let has_pass = ctx.has_pass;
         let waf_attack_types: Vec<&str> = waf.iter().flat_map(|w| w.attack_types.iter().map(String::as_str)).collect();
+        // rules read the path and the host in their normal form: `//login` and
+        // `/%6cogin` are `/login` to the origin, and must be to a rule about it
+        let raw_uri = req.uri.path_and_query().map_or("/", |p| p.as_str());
+        let path = waf_rules::normal::path(req.uri.path());
+        let uri = match (&path, req.uri.query()) {
+            (std::borrow::Cow::Borrowed(_), _) => std::borrow::Cow::Borrowed(raw_uri),
+            (std::borrow::Cow::Owned(path), Some(query)) => format!("{path}?{query}").into(),
+            (std::borrow::Cow::Owned(path), None) => path.as_str().into(),
+        };
+        let host = waf_rules::normal::host(strip_port(request_host(req).unwrap_or("")));
         let facts = Facts {
-            host: strip_port(request_host(req).unwrap_or("")),
+            host: &host,
             method: req.method.as_str(),
-            uri: req.uri.path_and_query().map_or("/", |p| p.as_str()),
-            path: req.uri.path(),
+            uri: &uri,
+            path: &path,
+            raw_uri,
+            raw_path: req.uri.path(),
             query: req.uri.query().unwrap_or(""),
             version: match req.version {
                 http::Version::HTTP_2 => "HTTP/2",
@@ -1078,6 +1090,22 @@ fn is_page(req: &RequestHeader) -> bool {
     req.method == http::Method::GET && accept.contains("text/html")
 }
 
+/// A WebSocket handshake, whole: the method, version and headers one cannot
+/// be made without (RFC 6455, 4.1). `Upgrade: websocket` alone is a header
+/// anyone can add to a request for a page.
+fn is_websocket_handshake(req: &RequestHeader) -> bool {
+    let header = |name: &str| req.headers.get(name).map(|v| v.as_bytes().trim_ascii());
+    req.method == http::Method::GET
+        && req.version == http::Version::HTTP_11
+        && header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
+        && req.headers.get_all(http::header::CONNECTION).iter().any(|v| v.as_bytes().split(|c| *c == b',').any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade")))
+        && header("sec-websocket-version") == Some(b"13")
+        // sixteen random bytes in base64
+        && header("sec-websocket-key").is_some_and(|key| key.len() == 24 && key.ends_with(b"=="))
+        // a page is not what the client asks for
+        && !req.headers.get(http::header::ACCEPT).is_some_and(|v| v.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"text/html")))
+}
+
 fn request_host(req: &RequestHeader) -> Option<&str> {
     // HTTP/2 carries the host in :authority (the URI), HTTP/1 in the Host header
     req.uri
@@ -1200,7 +1228,7 @@ impl ProxyHttp for WafProxy {
             .and_then(|h| self.sites.get(h))
             .or(self.default_site.as_ref())
             .cloned();
-        let is_api = site.as_ref().is_some_and(|s| s.api.covers(req.uri.path()));
+        let is_api = site.as_ref().is_some_and(|s| s.api.covers(&waf_rules::normal::path(req.uri.path())));
 
         ctx.is_api = is_api;
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
@@ -1214,7 +1242,7 @@ impl ProxyHttp for WafProxy {
         let shape = bot::RequestShape {
             tls: is_tls(session),
             fetch_metadata: has("sec-fetch-site") || has("sec-fetch-mode") || has("sec-fetch-dest"),
-            websocket: req.headers.get(http::header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket")),
+            websocket: is_websocket_handshake(req),
         };
         verdict = bot::check_headers(verdict, user_agent, client_info(session), shape, is_api);
         let claims_browser = bot::claims_browser(verdict);
@@ -1308,7 +1336,7 @@ impl ProxyHttp for WafProxy {
         if let (Some(sensor), Some(sid), false) = (&self.sensor, &ctx.sid, is_api) {
             let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
             let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-            if let Some(assessment) = sensor.assess(sid, ja4, user_agent) {
+            if let Some(assessment) = sensor.assess(sid, client_ip, ja4, user_agent) {
                 verdict = bot::apply_sensor(verdict, &assessment);
                 ctx.signals.push_str(",sensor-");
                 ctx.signals.push_str(assessment.outcome.name());
@@ -1875,6 +1903,32 @@ impl ProxyHttp for WafProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_websocket_handshake_is_more_than_its_upgrade_header() {
+        let request = |headers: &[(&'static str, &str)]| {
+            let mut req = RequestHeader::build("GET", b"/chat", None).unwrap();
+            for (name, value) in headers {
+                req.append_header(*name, *value).unwrap();
+            }
+            req
+        };
+        let whole = [("Upgrade", "websocket"), ("Connection", "keep-alive, Upgrade"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")];
+        assert!(is_websocket_handshake(&request(&whole)));
+        // the header a client adds to pass for one
+        assert!(!is_websocket_handshake(&request(&[("Upgrade", "websocket")])));
+        for missing in 0..whole.len() {
+            let rest: Vec<_> = whole.iter().copied().enumerate().filter(|(i, _)| *i != missing).map(|(_, h)| h).collect();
+            assert!(!is_websocket_handshake(&request(&rest)), "without {}", whole[missing].0);
+        }
+        // nor one that asks for a page
+        let mut page = whole.to_vec();
+        page.push(("Accept", "text/html,application/xhtml+xml"));
+        assert!(!is_websocket_handshake(&request(&page)));
+        let mut post = request(&whole);
+        post.set_method(http::Method::POST);
+        assert!(!is_websocket_handshake(&post));
+    }
 
     #[test]
     fn underscore_spellings_of_our_headers_are_recognised() {

@@ -542,6 +542,11 @@ impl<'a> DeepParser<'a> {
         }
         let at = self.location();
 
+        // a PHP object is taken apart into its fields below, as an array is
+        if crate::extra::php_object(v) {
+            self.emit_full_key(crate::extra::SERIALIZED_OBJECT_MARKER, flags, parser_depth, out);
+        }
+
         if at.body && v.len() < 32 && k.eq_ignore_ascii_case(b"temperature") && TEMPERATURE_VALUE.has_match(v) {
             self.temperature_detected = true;
         }
@@ -955,7 +960,7 @@ impl<'a> DeepParser<'a> {
         }
 
         // a body that is known to be harmless and looks like an attack
-        if self.depth == 1 && at.body && detect_known_source(cur_val) == KnownSourceType::SensorData {
+        if self.depth == 1 && at.body && detect_known_source(cur_val) == KnownSourceType::SensorData && sensor_data_alone(cur_val) {
             self.add_parser(Box::new(ParserKnownBenignSkipper::new(child, KnownSourceType::SensorData)));
             return Some(0);
         }
@@ -1144,6 +1149,24 @@ impl<'a> DeepParser<'a> {
         }
         split_done
     }
+}
+
+/// Whether a body that begins as sensor data is nothing else: one string, and
+/// the object ends with it. A second key would be let through unread.
+fn sensor_data_alone(body: &[u8]) -> bool {
+    const PREFIX: usize = br#"{"sensor_data":""#.len();
+    let Some(text) = body.get(PREFIX..) else {
+        return false;
+    };
+    let mut at = 0;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 2,
+            b'"' => return text[at + 1..].trim_ascii() == b"}",
+            _ => at += 1,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1618,6 +1641,10 @@ mod tests {
             body_of(&signatures, ContentType::Json, br#"{"sensor_data":"1;2;<script>"}"#),
             [leaf("body", "SENSOR_DATA", "SENSOR_DATA", "", 1, "ParserKnownBenignSkipper")]
         );
+        // but only when it is all there is in it
+        assert!(sensor_data_alone(br#"{"sensor_data":"1;2;\"<script>"} "#));
+        assert!(!sensor_data_alone(br#"{"sensor_data":"1","q":"<script>"}"#));
+        assert!(!sensor_data_alone(br#"{"sensor_data":"1"#));
 
         let mut deep_parser = new_parser(&signatures, ContentType::Json);
         deep_parser.set_multipart_boundary(b"XX");

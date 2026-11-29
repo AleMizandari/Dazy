@@ -284,6 +284,11 @@ rules:
     params: { status: 403 }
 ```
 
+Rules read the path in its normal form, and the host in lower case: `//login`,
+`/./login`, `/%6cogin` and `/a/../login` are all `/login` to a rule, as they are
+to most origins (`raw.http.request.uri.path` has it as the client wrote it). API
+prefixes are matched the same way.
+
 `config/rules.example.yaml` lists every field, function and action. Matched rule
 ids go to the access log and the `X-WAF-Rules` request header. To add a field,
 extend `Facts` and `FIELDS` in `crates/rules/src/fields.rs`.

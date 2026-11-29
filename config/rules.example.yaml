@@ -33,6 +33,9 @@
 #   http.host  http.request.method  http.request.version  ssl
 #   http.request.is_api (set by `api:` on the site)  http.request.has_authorization
 #   http.request.uri  http.request.uri.path  http.request.uri.query
+#     the path in its normal form: `//login`, `/./login`, `/%6cogin` and
+#     `/a/../login` all read `/login`; http.host is in lower case
+#   raw.http.request.uri  raw.http.request.uri.path      as the client wrote them
 #   http.user_agent  http.referer  http.cookie
 #   http.request.headers["name"][0]      any(http.request.headers["name"][*] eq "x")
 #   ip.src  ip.src.known  ip.src.country  ip.src.asnum  ip.src.threat_score
