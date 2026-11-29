@@ -52,8 +52,14 @@ pub const VERIFIED_BOT: Verdict = verdict(50, "verified-bot");
 /// The attacker flag alone is not trusted: it is set on some harmless public services.
 pub const BAD_IP: Verdict = verdict(1, "bad-ip");
 pub const BOT_IP: Verdict = verdict(10, "bot-ip");
-/// Tor exit or open/residential proxy.
+/// Tor exit or open proxy; or an address listed as a residential proxy with
+/// nothing of a browser behind it.
 pub const ANONYMIZER: Verdict = verdict(15, "anonymizer");
+/// A genuine browser stack on an address listed as a residential proxy. Such
+/// lists are full of mobile carriers' shared addresses, where one phone with a
+/// proxy app marks thousands of people: checked, and believed once the sensor
+/// has seen the browser.
+pub const PROXY_BROWSER: Verdict = verdict(40, "proxy-browser");
 /// Claims to be a person's browser, with nothing to back it, from a server network.
 pub const DATACENTER_IP: Verdict = verdict(10, "datacenter-ip");
 /// A genuine browser stack running on a server: Puppeteer, Playwright, Selenium and friends.
@@ -332,6 +338,10 @@ pub enum IpKind {
     Bad,
     Bot,
     Anonymizer,
+    /// Listed as a residential proxy: a home or mobile line some device on
+    /// which relays for others. Behind a carrier's shared address, most of
+    /// its users have nothing to do with that.
+    ResidentialProxy,
     Datacenter,
     Risky,
     Vpn,
@@ -350,7 +360,9 @@ impl IpKind {
             IpKind::Bad
         } else if ip.has(flag::BOT) && !ip.has(flag::GOOD_BOT) {
             IpKind::Bot
-        } else if ip.has(flag::TOR | flag::PROXY | flag::RESIDENTIAL_PROXY) {
+        } else if ip.has(flag::RESIDENTIAL_PROXY) && !ip.has(flag::TOR) {
+            IpKind::ResidentialProxy
+        } else if ip.has(flag::TOR | flag::PROXY) {
             IpKind::Anonymizer
         } else if ip.has(flag::DATACENTER) && !people_behind {
             IpKind::Datacenter
@@ -372,6 +384,7 @@ impl IpKind {
             IpKind::Bad => "bad",
             IpKind::Bot => "bot",
             IpKind::Anonymizer => "anonymizer",
+            IpKind::ResidentialProxy => "residential-proxy",
             IpKind::Datacenter => "datacenter",
             IpKind::Risky => "risky",
             IpKind::Vpn => "vpn",
@@ -401,8 +414,8 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
 
         (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, Corporate) => CORPORATE_PROXY,
         // Nothing of a browser but the name, on a network where browsers are rare
-        (TLS_MISMATCH | NO_BROWSER_HEADERS, Bot | Anonymizer | Datacenter) => SPOOFED_BROWSER,
-        (TLS_MISMATCH_BROWSER_HEADERS, Bot | Anonymizer | Datacenter) => TLS_MISMATCH_HOSTED,
+        (TLS_MISMATCH | NO_BROWSER_HEADERS, Bot | Anonymizer | ResidentialProxy | Datacenter) => SPOOFED_BROWSER,
+        (TLS_MISMATCH_BROWSER_HEADERS, Bot | Anonymizer | ResidentialProxy | Datacenter) => TLS_MISMATCH_HOSTED,
         (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, Clean) => TLS_MISMATCH_RESIDENTIAL,
         (TLS_MISMATCH | TLS_MISMATCH_BROWSER_HEADERS, _) => TLS_MISMATCH,
 
@@ -412,12 +425,13 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
         (BROWSER, Clean) => TRUSTED_BROWSER,
         (BROWSER, Datacenter) => DATACENTER_BROWSER,
         (BROWSER, Vpn) => VPN_BROWSER,
+        (BROWSER, ResidentialProxy) => PROXY_BROWSER,
 
         // Servers are where API clients live
         (API_CLIENT, Datacenter | Vpn) => API_CLIENT,
 
         (_, Bot) => BOT_IP,
-        (_, Anonymizer) => ANONYMIZER,
+        (_, Anonymizer | ResidentialProxy) => ANONYMIZER,
         (_, Datacenter) => DATACENTER_IP,
         (_, Risky) => lower(identity, RISKY_IP),
         (_, Vpn) => lower(identity, VPN),
@@ -628,7 +642,11 @@ mod tests {
         // the attacker flag alone is not enough
         assert_eq!(IpKind::of(&ip(flag::ATTACKER, 35)), IpKind::Risky);
         assert_eq!(IpKind::of(&ip(flag::BOT | flag::DATACENTER, 20)), IpKind::Bot);
-        assert_eq!(IpKind::of(&ip(flag::RESIDENTIAL_PROXY, 20)), IpKind::Anonymizer);
+        assert_eq!(IpKind::of(&ip(flag::RESIDENTIAL_PROXY, 20)), IpKind::ResidentialProxy);
+        // as a mobile carrier's shared address is listed: both flags, a middling score
+        assert_eq!(IpKind::of(&ip(flag::PROXY | flag::RESIDENTIAL_PROXY, 45)), IpKind::ResidentialProxy);
+        assert_eq!(IpKind::of(&ip(flag::PROXY, 20)), IpKind::Anonymizer);
+        assert_eq!(IpKind::of(&ip(flag::TOR | flag::RESIDENTIAL_PROXY, 20)), IpKind::Anonymizer);
         assert_eq!(IpKind::of(&ip(flag::DATACENTER, 5)), IpKind::Datacenter);
         assert_eq!(IpKind::of(&ip(flag::DATACENTER | flag::VPN, 5)), IpKind::Vpn);
         assert_eq!(IpKind::of(&ip(flag::DATACENTER | flag::CORPORATE_GATEWAY, 5)), IpKind::Corporate);
@@ -646,7 +664,12 @@ mod tests {
         assert_eq!(combine(BROWSER, &clean), TRUSTED_BROWSER);
         assert_eq!(combine(BROWSER, &datacenter), DATACENTER_BROWSER);
         assert_eq!(combine(BROWSER, &vpn), VPN_BROWSER);
-        assert_eq!(combine(BROWSER, &res_proxy), ANONYMIZER);
+        // a browser on a listed home or mobile line is checked, not written off;
+        // on Tor or an open proxy it is
+        assert_eq!(combine(BROWSER, &res_proxy), PROXY_BROWSER);
+        assert_eq!(combine(BROWSER, &ip(flag::PROXY, 30)), ANONYMIZER);
+        assert_eq!(combine(BROWSER, &ip(flag::TOR, 30)), ANONYMIZER);
+        assert_eq!(combine(UNVERIFIED, &res_proxy), ANONYMIZER);
         assert_eq!(combine(BROWSER, &corporate), BROWSER);
 
         // The same TLS mismatch reads three different ways
