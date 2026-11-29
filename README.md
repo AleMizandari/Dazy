@@ -118,7 +118,7 @@ Computed per connection and sent to the backend as request headers
 | Header | What |
 |---|---|
 | `X-Bot-Score` | 1 = automated, 99 = human (Cloudflare's scale) |
-| `X-Bot-Class` | The combined verdict, e.g. `browser`, `spoofed-browser`, `datacenter-browser`, `corporate-proxy`, `verified-bot`, `bad-ip` (full list in `bot.rs`) |
+| `X-Bot-Class` | The combined verdict, e.g. `browser`, `spoofed-browser`, `datacenter-browser`, `corporate-proxy`, `verified-bot`, `bad-ip`, `bad-ip-browser` (full list in `bot.rs`) |
 | `X-Bot-Signals` | The two layers behind it: fingerprint class and IP kind, e.g. `tls-mismatch,datacenter` |
 | `X-IP-Country`, `X-IP-ASN`, `X-IP-Threat` | IP reputation, once known |
 | `X-JA4` | TLS ClientHello fingerprint, stable across extension shuffling |

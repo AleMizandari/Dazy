@@ -52,6 +52,15 @@ pub const VERIFIED_BOT: Verdict = verdict(50, "verified-bot");
 /// The attacker flag alone is not trusted: it is set on some harmless public services.
 pub const BAD_IP: Verdict = verdict(1, "bad-ip");
 pub const BOT_IP: Verdict = verdict(10, "bot-ip");
+/// A genuine browser stack on such addresses. An address's record is that of
+/// whoever used it before: VPN exits, carriers' shared addresses and hosted
+/// desktops are full of people. So the address decides where a browser
+/// starts, low enough to be checked, and not where it ends: see
+/// [`apply_sensor`]. Blocking takes more than the address.
+pub const BAD_IP_BROWSER: Verdict = verdict(1, "bad-ip-browser");
+pub const BOT_IP_BROWSER: Verdict = verdict(10, "bot-ip-browser");
+pub const ANONYMIZER_BROWSER: Verdict = verdict(15, "anonymizer-browser");
+pub const RISKY_BROWSER: Verdict = verdict(25, "risky-browser");
 /// Tor exit or open proxy; or an address listed as a residential proxy with
 /// nothing of a browser behind it.
 pub const ANONYMIZER: Verdict = verdict(15, "anonymizer");
@@ -301,9 +310,18 @@ pub const VERIFIED_BROWSER: Verdict = verdict(90, "verified-browser");
 /// As above, and a person was seen using the page.
 pub const VERIFIED_HUMAN: Verdict = verdict(95, "verified-browser");
 
+/// A person seen using a real, unmodified browser, on an address with a record:
+/// believed, the less the worse the record, and never as much as on a clean one.
+pub const fn person_despite_address(score: u8) -> Verdict {
+    verdict(score, "verified-browser")
+}
+
 /// Folds in what the sensor script reported from inside the browser. It can sink a
 /// verdict, or lift one that the network layers alone could not vouch for. A verdict
-/// already below 30 is not lifted: a clean browser on a hostile address stays suspect.
+/// already below 30 is not lifted, with one exception: a genuine browser held down
+/// by its address alone is lifted once a person was seen using it, since that is
+/// evidence about this visitor and the address's record is about earlier ones. A
+/// clean report without a person is what a driven browser on a server sends too.
 pub fn apply_sensor(base: Verdict, sensor: &crate::sensor::Assessment) -> Verdict {
     use crate::sensor::Outcome::*;
     match sensor.outcome {
@@ -312,6 +330,11 @@ pub fn apply_sensor(base: Verdict, sensor: &crate::sensor::Assessment) -> Verdic
         Suspicious => lower(base, SUSPICIOUS_CLIENT),
         Odd => lower(base, ODD_CLIENT),
         Missing => lower(base, NO_SENSOR),
+        Clean if sensor.human_input && base == BAD_IP_BROWSER => person_despite_address(50),
+        Clean if sensor.human_input && base == BOT_IP_BROWSER => person_despite_address(60),
+        Clean if sensor.human_input && base == ANONYMIZER_BROWSER => person_despite_address(65),
+        Clean if sensor.human_input && base == DATACENTER_BROWSER => person_despite_address(70),
+        Clean if sensor.human_input && base == RISKY_BROWSER => person_despite_address(75),
         Clean if base.score < 30 => base,
         Clean if sensor.human_input => VERIFIED_HUMAN,
         Clean => VERIFIED_BROWSER,
@@ -407,6 +430,7 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
     use IpKind::*;
     let kind = IpKind::of(ip);
     match (identity, kind) {
+        (BROWSER, Bad) => BAD_IP_BROWSER,
         (_, Bad) => BAD_IP,
         (DECLARED_BOT, _) if ip.has(flag::GOOD_BOT) => VERIFIED_BOT,
         // Already known to be automated; the address adds nothing
@@ -426,6 +450,9 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
         (BROWSER, Datacenter) => DATACENTER_BROWSER,
         (BROWSER, Vpn) => VPN_BROWSER,
         (BROWSER, ResidentialProxy) => PROXY_BROWSER,
+        (BROWSER, Bot) => BOT_IP_BROWSER,
+        (BROWSER, Anonymizer) => ANONYMIZER_BROWSER,
+        (BROWSER, Risky) => RISKY_BROWSER,
 
         // Servers are where API clients live
         (API_CLIENT, Datacenter | Vpn) => API_CLIENT,
@@ -667,8 +694,8 @@ mod tests {
         // a browser on a listed home or mobile line is checked, not written off;
         // on Tor or an open proxy it is
         assert_eq!(combine(BROWSER, &res_proxy), PROXY_BROWSER);
-        assert_eq!(combine(BROWSER, &ip(flag::PROXY, 30)), ANONYMIZER);
-        assert_eq!(combine(BROWSER, &ip(flag::TOR, 30)), ANONYMIZER);
+        assert_eq!(combine(BROWSER, &ip(flag::PROXY, 30)), ANONYMIZER_BROWSER);
+        assert_eq!(combine(BROWSER, &ip(flag::TOR, 30)), ANONYMIZER_BROWSER);
         assert_eq!(combine(UNVERIFIED, &res_proxy), ANONYMIZER);
         assert_eq!(combine(BROWSER, &corporate), BROWSER);
 
@@ -713,8 +740,12 @@ mod tests {
         assert_eq!(combine(DECLARED_BOT, &crawler), VERIFIED_BOT);
         assert_eq!(combine(DECLARED_BOT, &datacenter), DECLARED_BOT);
 
-        // A bad address overrides everything; known automation is never raised
-        assert_eq!(combine(BROWSER, &ip(flag::TOR, 95)), BAD_IP);
+        // A bad address puts everything at the bottom, a browser included, though
+        // that one can still show who is using it; known automation is never raised
+        assert_eq!(combine(BROWSER, &ip(flag::TOR, 95)), BAD_IP_BROWSER);
+        assert_eq!(combine(UNVERIFIED, &ip(flag::TOR, 95)), BAD_IP);
+        assert_eq!(combine(BROWSER, &ip(flag::BOT, 40)), BOT_IP_BROWSER);
+        assert_eq!(combine(BROWSER, &ip(flag::SPAM, 30)), RISKY_BROWSER);
         assert_eq!(combine(VERIFIED_BOT, &ip(0, 90)), BAD_IP);
         assert_eq!(combine(SPOOFED_BROWSER, &clean), SPOOFED_BROWSER);
         assert_eq!(combine(LIBRARY, &clean), LIBRARY);
@@ -749,9 +780,25 @@ mod tests {
         assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Clean, false)), VERIFIED_BROWSER);
         assert_eq!(apply_sensor(UNVERIFIED, &sensor(Outcome::Clean, true)), VERIFIED_HUMAN);
         assert_eq!(apply_sensor(TLS_MISMATCH_RESIDENTIAL, &sensor(Outcome::Clean, true)), VERIFIED_HUMAN);
-        // but not a client on a hostile address
-        assert_eq!(apply_sensor(BAD_IP, &sensor(Outcome::Clean, true)), BAD_IP);
-        assert_eq!(apply_sensor(DATACENTER_BROWSER, &sensor(Outcome::Clean, true)), DATACENTER_BROWSER);
+        // On an address with a record, a clean report alone changes nothing: a
+        // driven browser on a server sends one too. Nor does anything lift a
+        // client that is not a browser.
+        for held_down in [BAD_IP_BROWSER, BOT_IP_BROWSER, ANONYMIZER_BROWSER, DATACENTER_BROWSER, RISKY_BROWSER] {
+            assert_eq!(apply_sensor(held_down, &sensor(Outcome::Clean, false)), held_down);
+        }
+        for not_a_browser in [BAD_IP, BOT_IP, ANONYMIZER, DATACENTER_IP, RISKY_IP, SPOOFED_BROWSER, LIBRARY] {
+            assert_eq!(apply_sensor(not_a_browser, &sensor(Outcome::Clean, true)), not_a_browser);
+        }
+        // A person seen using the browser is believed, the less the worse the
+        // address, and never as much as on a clean one
+        let person = |base| apply_sensor(base, &sensor(Outcome::Clean, true));
+        let scores = [BAD_IP_BROWSER, BOT_IP_BROWSER, ANONYMIZER_BROWSER, DATACENTER_BROWSER, RISKY_BROWSER].map(|base| person(base).score);
+        assert_eq!(scores, [50, 60, 65, 70, 75]);
+        assert!(scores.iter().all(|score| *score < VERIFIED_BROWSER.score));
+        assert_eq!(person(BAD_IP_BROWSER).class, "verified-browser");
+        // and what the sensor finds wrong still sinks it, from any address
+        assert_eq!(apply_sensor(BAD_IP_BROWSER, &sensor(Outcome::Automation, true)), AUTOMATED_BROWSER);
+        assert_eq!(apply_sensor(DATACENTER_BROWSER, &sensor(Outcome::Inconsistent, true)), INCONSISTENT_CLIENT);
 
         assert_eq!(apply_sensor(TRUSTED_BROWSER, &sensor(Outcome::Automation, true)), AUTOMATED_BROWSER);
         assert_eq!(apply_sensor(BROWSER, &sensor(Outcome::Inconsistent, false)), INCONSISTENT_CLIENT);
