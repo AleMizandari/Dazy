@@ -301,9 +301,29 @@ fn a_report_from_another_client_is_flagged() {
     assert_eq!(got.outcome, Outcome::Inconsistent);
     assert!(got.finding_names().any(|n| n == "session-moved"));
 
+    // a tab left open while the browser updated itself reports under the new
+    // User-Agent: the visitor is not written off for good, and the next page,
+    // served to and reported from the browser as it now is, puts it right
+    let (sid, _) = s.new_visitor();
+    let old = config_of(&s.script_for(&sid, &ServerView { user_agent: "Mozilla/5.0 (an older build)", ..view() }));
+    report["nonce"] = old["nonce"].clone();
+    let reply = s.receive(&seal(old["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    let old_next: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Inconsistent);
+    let new = config_of(&s.script_for(&sid, &view()));
+    report["nonce"] = new["nonce"].clone();
+    s.receive(&seal(new["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
+    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    // and what the old tab goes on to report does not bring it back
+    report["seq"] = json!(2);
+    report["nonce"] = old["nonce"].clone();
+    s.receive(&seal(old_next["key"].as_str().unwrap(), &sid, 2, &report), &view()).unwrap();
+    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+
     // the same browser on a resumed connection: one more extension, same TLS stack
     let (sid, _) = s.new_visitor();
     let cfg = config_of(&s.script_for(&sid, &view()));
+    report["seq"] = json!(1);
     report["nonce"] = cfg["nonce"].clone();
     let resumed = ServerView { ja4: "t13d1517h2_8daaf6152771_b0da82dd1658", ..view() };
     s.receive(&seal(cfg["key"].as_str().unwrap(), &sid, 1, &report), &resumed).unwrap();

@@ -145,6 +145,8 @@ struct Page {
     variant: usize,
     /// Set while the page is a challenge the visitor has not finished.
     gate: Option<Gate>,
+    /// Its last report came from another client than it was served to.
+    moved: bool,
 }
 
 struct Session {
@@ -520,6 +522,7 @@ impl Sensor {
             touch_device: false,
             variant,
             gate,
+            moved: false,
         });
         drop(s);
 
@@ -592,8 +595,16 @@ impl Sensor {
                 s.findings.push(finding);
             }
         }
-        // The script ran somewhere other than the client it was served to
-        if moved && !s.findings.iter().any(|f| f.name == "session-moved") {
+        // The script ran somewhere other than the client it was served to. That
+        // is held against the visitor for as long as its newest page says so: a
+        // tab left open across a browser update reports from a client it was
+        // not served to, and the next page the browser loads puts that right,
+        // where a program that fetches with one client and runs the script in
+        // another does it on every page.
+        s.pages[index].moved = moved;
+        let still_moved = s.pages.iter().rev().find(|page| page.last_seq > 0).is_some_and(|page| page.moved);
+        s.findings.retain(|f| f.name != "session-moved");
+        if still_moved {
             s.findings.push(Finding {
                 name: "session-moved",
                 kind: Kind::Mismatch,
