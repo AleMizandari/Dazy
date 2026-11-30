@@ -32,6 +32,31 @@ with the other request that carries the same payload.
 
 To use the fitted model, point `waap.model` in the proxy's config at it.
 
+## Benchmark
+
+    python3 training/bench/generate.py training/data/bench
+    target/release/waf-train bench training/models/waap.data training/data/bench --check training/bench/baseline.tsv
+
+Requests written by hand that nothing is fitted to (`fit` refuses the folder):
+each payload of twelve kinds of attack in every place a request has, the same
+payloads hidden by encodings, wrappers and formats, and ordinary requests that
+look like attacks. `--check` fails when a file of attacks has fewer caught than
+`baseline.tsv` records, or a file of ordinary requests more refused; `--record`
+writes the file anew after a change that is meant.
+
+At medium sensitivity, 2178 attacks, 621 evasions, 123 ordinary requests:
+
+| Model | Attacks caught | Evasions caught | Ordinary refused |
+|---|---|---|---|
+| open-appsec basic | 96.6% | 99.5% | 39.0% |
+| `models/waap.data` (ours) | 94.4% | 94.2% | 16.3% |
+
+The ordinary requests here are chosen to be hard (searches for `curl vs wget`,
+SQL and code in JSON fields), so the last column says where the false alarms
+are and not how many a site would see. Whoever improves detection reads this
+benchmark's misses, so it stops being unseen for what was written after it:
+add payloads from new sources when measuring a new claim.
+
 ## Data
 
 Nothing under `training/data/` is in the repository.

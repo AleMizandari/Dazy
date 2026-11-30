@@ -161,9 +161,10 @@ struct Session {
     human_input: bool,
     reports: u32,
     last_report: Option<Instant>,
-    /// The clients (TLS stack and User-Agent) whose own pages reported: what
-    /// the reports say holds for them, not for whoever else shows the cookie.
-    clients: Vec<u64>,
+    /// The clients (TLS stack and User-Agent, and the network they were on)
+    /// whose own pages reported: what the reports say holds for them, not for
+    /// whoever else shows the cookie.
+    clients: Vec<(u64, u128)>,
 }
 
 impl Session {
@@ -576,8 +577,8 @@ impl Sensor {
 
         let result = analysis::analyze(&report, view, page.touch_device, first);
         page.touch_device = result.touch_device;
-        let client = page.served_to;
-        let moved = client != self.served_to(view);
+        let client = (page.served_to, page.network);
+        let moved = client != (self.served_to(view), network(view.addr));
         let next_key = self.report_key(sid, &page.nonce, seq + 1);
 
         s.reports += 1;
@@ -649,13 +650,15 @@ impl Sensor {
     ///
     /// What the reports found wrong counts against whoever shows the visitor's
     /// cookie. That they found nothing wrong counts only for a client whose own
-    /// pages reported: the cookie copied to another client carries no trust.
-    pub fn assess(&self, sid: &str, ja4: &str, user_agent: &str) -> Option<Assessment> {
+    /// pages reported, on the network they reported from: the cookie copied to
+    /// another client carries no trust, be it the same browser build on
+    /// another machine of a botnet.
+    pub fn assess(&self, sid: &str, ip: Option<IpAddr>, ja4: &str, user_agent: &str) -> Option<Assessment> {
         let session = self.sessions.get(sid)?;
         let mut s = session.lock().unwrap();
         s.expire(self.session_ttl);
         if s.reports > 0 {
-            let measured = s.clients.contains(&self.client(ja4, user_agent));
+            let measured = s.clients.contains(&(self.client(ja4, user_agent), network(ip)));
             let assessment = Assessment::from_findings(s.findings.clone(), measured && s.human_input);
             return (measured || assessment.outcome != Outcome::Clean).then_some(assessment);
         }

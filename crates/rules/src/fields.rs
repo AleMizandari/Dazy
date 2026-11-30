@@ -8,12 +8,16 @@ use wirefilter::{Array, Bytes, CompoundType, LhsValue, Map, Scheme, SchemeBuilde
 
 /// Everything known about one request. Borrowed, so building it copies nothing.
 pub struct Facts<'a> {
-    /// Without port.
+    /// Without port, in lower case.
     pub host: &'a str,
     pub method: &'a str,
-    /// Path and query string.
+    /// Path and query string, the path in its normal form (see [`crate::normal`]).
     pub uri: &'a str,
+    /// In its normal form.
     pub path: &'a str,
+    /// Path and query string, and the path alone, as the client wrote them.
+    pub raw_uri: &'a str,
+    pub raw_path: &'a str,
     pub query: &'a str,
     /// `HTTP/1.1`, `HTTP/2`, ...
     pub version: &'a str,
@@ -144,6 +148,8 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "http.request.uri", ty: bytes, get: |f| text(f.uri) },
     FieldDef { name: "http.request.uri.path", ty: bytes, get: |f| text(f.path) },
     FieldDef { name: "http.request.uri.query", ty: bytes, get: |f| text(f.query) },
+    FieldDef { name: "raw.http.request.uri", ty: bytes, get: |f| text(f.raw_uri) },
+    FieldDef { name: "raw.http.request.uri.path", ty: bytes, get: |f| text(f.raw_path) },
     FieldDef { name: "http.request.version", ty: bytes, get: |f| text(f.version) },
     FieldDef { name: "http.request.headers", ty: header_map, get: headers },
     FieldDef { name: "http.request.is_api", ty: boolean, get: |f| LhsValue::Bool(f.is_api) },

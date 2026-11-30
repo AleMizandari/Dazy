@@ -30,7 +30,8 @@ The address only decides where a visitor starts. A real person on a VPN can
 prove themselves and rise; reputation alone never blocks anyone.
 
 **Content inspection (WAAP)**: SQL injection, XSS, command injection, path
-traversal, XXE, Log4Shell, Shellshock and more, in the URL, headers, cookies
+traversal, XXE, Log4Shell, Shellshock, SSRF, unsafe deserialization, template
+and NoSQL injection, header injection and more, in the URL, headers, cookies
 and body (JSON, XML, GraphQL, forms, multipart, gzip, nested encodings).
 
 **Rules** in Cloudflare's rule language (through their
@@ -43,7 +44,9 @@ reloaded on change:
   action: challenge
 ```
 
-Actions: `block`, `allow`, `challenge`, `rate_limit`, `log`, `cache`.
+Actions: `block`, `allow`, `challenge`, `rate_limit`, `log`, `cache`. Rules read
+the path in its normal form, so `//login`, `/./login` and `/%6cogin` are all
+`/login` to a rule.
 
 **Rate limiting** per rule, counted by address, host, path, JA4, country, ASN,
 user agent, a header, or any combination.

@@ -647,21 +647,17 @@ impl Shield {
         };
         // Banned clients are turned away for next to nothing, whatever the
         // attack state: they are not load, and must not keep an attack going.
-        // Everything else that arrives is, refused or not.
         let banned = self.banned(addr, net, now_ms);
         if banned == Some(Reason::Banned) {
             return Decision::Drop { reason: Reason::Banned };
         }
-        self.global.hits.add();
-        if let Some(s) = site {
-            s.hits.add();
-        }
-        self.sample(req, addr, net, site);
-
         let site_attack = site.is_some_and(|s| s.attacking.load(Relaxed));
         let global_attack = self.global.attacking.load(Relaxed);
         let attack = site_attack || global_attack;
-        let f = if attack { self.cfg.attack.tighten_factor } else { 1.0 };
+        // Limits tighten during an attack for whoever has not proven itself.
+        // A client that has keeps the ordinary ones: an office behind one
+        // address, all of it verified, would be banned by the tighter ones.
+        let f = if attack && !req.verified { self.cfg.attack.tighten_factor } else { 1.0 };
         let r = &self.cfg.requests;
         let cost = match req.method {
             "GET" | "HEAD" | "OPTIONS" => 1.0,
@@ -671,12 +667,26 @@ impl Shield {
         if let Err(wait) = client.req.take(now_ms, r.per_ip.per_sec / f, r.per_ip.burst / f, cost) {
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::IpRate);
         }
+        // What one address sends over its own limit is dealt with above, and
+        // is no sign of an attack: one address could otherwise put a site
+        // under attack for everyone. All that is within it counts as load.
+        self.global.hits.add();
+        if let Some(s) = site {
+            s.hits.add();
+        }
+        self.sample(req, addr, net, site);
         // A banned network is an office, a carrier's shared address range, a
         // hosting block: the flood came from it, and so do people. Each address
         // in it keeps its own limits and bans, above; beyond that, whoever has
         // not proven itself is asked to, and whoever has goes on.
         if banned == Some(Reason::NetworkBanned) {
             if !req.verified {
+                // the challenge page is an answer too, and the network's limit
+                // still holds for them all together
+                let network = self.network(net);
+                if let Err(retry_after) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
+                    return Decision::Throttle { retry_after, reason: Reason::NetworkRate };
+                }
                 return Decision::Challenge { reason: Reason::NetworkBanned };
             }
         } else {

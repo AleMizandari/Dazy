@@ -9,6 +9,8 @@ const SCALE: f64 = 1000.0;
 /// Marks a bucket that has been used; an unused one is full.
 const USED: u64 = 1 << 63;
 const TOKENS: u64 = 0x7fff_ffff;
+/// Two threads' clocks for one bucket are never further apart than this.
+const RACE_MS: u32 = 60_000;
 
 /// A token bucket. Rate and size are passed on every call, so limits can tighten
 /// during an attack without touching stored state.
@@ -36,8 +38,10 @@ impl Bucket {
                 ((cur >> 32) & TOKENS, cur as u32)
             };
             let elapsed = now.wrapping_sub(stamp);
-            // Another thread may have stamped a slightly later time: that is no refill
-            let (elapsed, stamp) = if elapsed > u32::MAX / 2 { (0, stamp) } else { (elapsed, now) };
+            // Another thread may have stamped a slightly later time: that is no
+            // refill. Only slightly: a bucket left alone for weeks has a stamp
+            // just as far from `now` the other way round, and is full again.
+            let (elapsed, stamp) = if elapsed > u32::MAX - RACE_MS { (0, stamp) } else { (elapsed, now) };
             let available = (tokens + (elapsed as f64 * per_ms) as u64).min(cap);
             if available < need {
                 let wait_ms = ((need - available) as f64 / per_ms).ceil() as u64;
@@ -119,6 +123,30 @@ mod tests {
             assert!(b.take(60_000, 10.0, 5.0, 1.0).is_ok());
         }
         assert!(b.take(60_000, 10.0, 5.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn a_bucket_left_alone_for_weeks_is_full_again() {
+        const DAY: u64 = 86_400_000;
+        for idle in [20 * DAY, 30 * DAY, 45 * DAY, 60 * DAY, 400 * DAY] {
+            let b = Bucket::default();
+            for _ in 0..5 {
+                assert!(b.take(1000, 10.0, 5.0, 1.0).is_ok());
+            }
+            assert!(b.take(1000 + idle, 10.0, 5.0, 1.0).is_ok(), "after {} days", idle / DAY);
+            // and it refills from there on
+            for _ in 0..4 {
+                assert!(b.take(1000 + idle, 10.0, 5.0, 1.0).is_ok());
+            }
+            assert!(b.take(1000 + idle, 10.0, 5.0, 1.0).is_err());
+            assert!(b.take(1100 + idle, 10.0, 5.0, 1.0).is_ok(), "after {} days", idle / DAY);
+        }
+        // a stamp another thread set a moment ahead is still no refill
+        let b = Bucket::default();
+        for _ in 0..5 {
+            assert!(b.take(1000, 10.0, 5.0, 1.0).is_ok());
+        }
+        assert!(b.take(990, 10.0, 5.0, 1.0).is_err());
     }
 
     #[test]

@@ -56,8 +56,11 @@ fn plain_style(value: &[u8]) -> bool {
         && !["expression", "url", "javascript", "behavior", "binding", "&#", "/*"].iter().any(|word| contains_ignoring_case(value, word))
 }
 
-/// The length of the harmless tag `text` begins with, if it does.
-fn tag(text: &[u8]) -> Option<usize> {
+/// The length of the harmless tag `text` begins with, if it does, and what is
+/// left of it for the signatures: the values of its attributes. The markup
+/// runs nothing, but a value is text like any other, and whatever the
+/// application does with the field it does with them too.
+fn tag(text: &[u8]) -> Option<(usize, Vec<u8>)> {
     let text = &text[..text.len().min(MAX_TAG)];
     let mut at = 1;
     let closing = text.get(at) == Some(&b'/');
@@ -69,14 +72,15 @@ fn tag(text: &[u8]) -> Option<usize> {
     if !listed(&TAGS, &text[name..at]) {
         return None;
     }
+    let mut left = vec![b' '];
     loop {
         let space = at;
         while text.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
         match *text.get(at)? {
-            b'>' => return Some(at + 1),
-            b'/' if !closing && text.get(at + 1) == Some(&b'>') => return Some(at + 2),
+            b'>' => return Some((at + 1, left)),
+            b'/' if !closing && text.get(at + 1) == Some(&b'>') => return Some((at + 2, left)),
             _ if closing || at == space => return None,
             _ => {}
         }
@@ -119,6 +123,8 @@ fn tag(text: &[u8]) -> Option<usize> {
         if !fine {
             return None;
         }
+        left.extend_from_slice(value);
+        left.push(b' ');
     }
 }
 
@@ -241,9 +247,9 @@ pub fn dynatrace_beacon(body: &[u8]) -> bool {
     }
 }
 
-/// `value` with each harmless tag replaced by a space, each placeholder by a
-/// word and the frames of a stack trace taken out, or `None` when it has none
-/// of them.
+/// `value` with each harmless tag replaced by the values of its attributes,
+/// each placeholder by a word and the frames of a stack trace taken out, or
+/// `None` when it has none of them.
 pub fn reduce(value: &[u8]) -> Option<Vec<u8>> {
     match without_frames(value) {
         Some(shorter) => Some(reduce_inline(&shorter).unwrap_or(shorter)),
@@ -257,15 +263,15 @@ fn reduce_inline(value: &[u8]) -> Option<Vec<u8>> {
     let mut at = 0;
     while at < value.len() {
         let found = match value[at] {
-            b'<' => tag(&value[at..]).map(|len| (len, &b" "[..])),
-            b'$' | b'{' => placeholder(&value[at..]).map(|len| (len, &b"x"[..])),
+            b'<' => tag(&value[at..]),
+            b'$' | b'{' => placeholder(&value[at..]).map(|len| (len, b"x".to_vec())),
             _ => None,
         };
         match found {
             Some((len, instead)) => {
                 let out = out.get_or_insert_with(|| Vec::with_capacity(value.len()));
                 out.extend_from_slice(&value[copied..at]);
-                out.extend_from_slice(instead);
+                out.extend_from_slice(&instead);
                 at += len;
                 copied = at;
             }
@@ -439,12 +445,14 @@ mod tests {
     #[test]
     fn layout_tags_go_and_their_text_stays() {
         assert_eq!(reduced("<p><strong>Serving size</strong> - 5g</p>"), "  Serving size  - 5g ");
-        assert_eq!(reduced(r#"<div id="h_captcha_checkbox"></div>"#), "  ");
-        assert_eq!(reduced(r#"<nav id="navigation" />"#), " ");
-        assert_eq!(reduced(r#"<img width="16" height="14" class="mr10" src="https://cdn.example/a.png">"#), " ");
-        assert_eq!(reduced(r#"<h1 style="white-space:pre-wrap;">Opening soon.</h1>"#), " Opening soon. ");
-        assert_eq!(reduced("<span class='price' data-id=7 hidden>$100</span>/mo"), " $100 /mo");
-        assert_eq!(reduced(r#"<a href="/sale?x=1#top" target=_blank rel="noopener">sale</a>"#), " sale ");
+        assert_eq!(reduced(r#"<div id="h_captcha_checkbox"></div>"#), " h_captcha_checkbox  ");
+        assert_eq!(reduced(r#"<nav id="navigation" />"#), " navigation ");
+        assert_eq!(reduced(r#"<img width="16" height="14" class="mr10" src="https://cdn.example/a.png">"#), " 16 14 mr10 https://cdn.example/a.png ");
+        assert_eq!(reduced(r#"<h1 style="white-space:pre-wrap;">Opening soon.</h1>"#), " white-space:pre-wrap; Opening soon. ");
+        assert_eq!(reduced("<span class='price' data-id=7 hidden>$100</span>/mo"), " price 7 $100 /mo");
+        assert_eq!(reduced(r#"<a href="/sale?x=1#top" target=_blank rel="noopener">sale</a>"#), " /sale?x=1#top _blank noopener sale ");
+        // an attribute's value is text like the rest
+        assert_eq!(reduced(r#"<span title="1' OR '1'='1">hi</span>"#), " 1' OR '1'='1 hi ");
         assert!(reduce(b"a < b and b > c").is_none());
     }
 

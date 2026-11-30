@@ -3,6 +3,7 @@
 //!
 //!     waf-train score MODEL [--monitoring=dynatrace,tealeaf] --legit DIR... --attacks DIR...
 //!     waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...
+//!     waf-train bench MODEL BENCH_DIR [--check FILE] [--record FILE]
 //!
 //! The inputs are JSON lists of requests, `{"method", "url", "headers", "data"}`
 //! (see `data.rs`). One part in five is held out: `fit` never reads it, and
@@ -281,7 +282,108 @@ fn print_line(name: &str, tally: &Tally) {
     );
 }
 
-const USAGE: &str = "usage: waf-train score MODEL --legit DIR... --attacks DIR...\n       waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...";
+/// Measures a model on the benchmark (`training/bench/generate.py`): requests
+/// written by hand that nothing is ever fitted to. Per file, at medium
+/// sensitivity, with no part held out. `--record FILE` writes the counts down;
+/// `--check FILE` fails when a file of attacks has fewer caught than written
+/// there, or a file of ordinary requests more refused.
+fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>) -> Result<(), String> {
+    let root = std::path::Path::new(dir);
+    let mut sources = Vec::new();
+    for (folder, attacks) in [("attacks", true), ("evasions", true), ("legit", false)] {
+        data::sources(&root.join(folder), attacks, &mut sources);
+    }
+    if sources.is_empty() {
+        return Err(format!("no request files under {dir}: run training/bench/generate.py"));
+    }
+    let model = Model::load(model_path)?;
+    let tuning = tuning();
+    eprintln!("model: {}", model.version);
+    let tallies = each_source(&sources, |source| {
+        let mut tally = Tally::default();
+        for request in &source.read()? {
+            let seen = inspect(&model, &tuning, request, false);
+            tally.requests += 1;
+            for (i, needed) in [ThreatLevel::High, ThreatLevel::Medium, ThreatLevel::Low]
+                .into_iter()
+                .enumerate()
+            {
+                tally.refused[i] += usize::from(seen.threat >= needed);
+            }
+        }
+        Ok(tally)
+    })?;
+
+    println!(
+        "{:<34} {:>8} {:>15} {:>15} {:>15}",
+        "", "requests", "low sens.", "medium sens.", "high sens."
+    );
+    // attacks, evasions, ordinary
+    let mut totals = [Tally::default(); 3];
+    let mut lines = String::new();
+    for (source, tally) in sources.iter().zip(&tallies) {
+        let label = source.label();
+        let group = match (source.attacks, label.starts_with("evasions/")) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, _) => 2,
+        };
+        totals[group].add(tally);
+        print_line(&label, tally);
+        lines.push_str(&format!("{label}\t{}\t{}\n", tally.requests, tally.refused[1]));
+    }
+    for (label, total) in [
+        "ATTACKS caught",
+        "EVASIONS caught",
+        "ORDINARY refused (false alarms)",
+    ]
+    .iter()
+    .zip(&totals)
+    {
+        print_line(label, total);
+    }
+
+    if let Some(path) = record {
+        std::fs::write(path, &lines).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("wrote {path}");
+    }
+    let Some(path) = check else {
+        return Ok(());
+    };
+    let before = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut worse = Vec::new();
+    for (source, tally) in sources.iter().zip(&tallies) {
+        let label = source.label();
+        let was = before.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next() == Some(label.as_str()))
+                .then(|| Some((fields.next()?.parse::<usize>().ok()?, fields.next()?.parse::<usize>().ok()?)))
+                .flatten()
+        });
+        match was {
+            // a file that changed size is a new measurement, not a regression
+            Some((requests, _)) if requests != tally.requests => {
+                worse.push(format!("{label}: {} requests, {requests} when recorded: record anew", tally.requests))
+            }
+            Some((_, caught)) if source.attacks && tally.refused[1] < caught => {
+                worse.push(format!("{label}: {} caught, {caught} before", tally.refused[1]))
+            }
+            Some((_, refused)) if !source.attacks && tally.refused[1] > refused => {
+                worse.push(format!("{label}: {} refused, {refused} before", tally.refused[1]))
+            }
+            Some(_) => {}
+            None => worse.push(format!("{label}: not in {path}: record anew")),
+        }
+    }
+    if worse.is_empty() {
+        eprintln!("no worse than {path}");
+        Ok(())
+    } else {
+        Err(format!("worse than {path}:\n  {}", worse.join("\n  ")))
+    }
+}
+
+const USAGE: &str = "usage: waf-train score MODEL --legit DIR... --attacks DIR...\n       waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...\n       waf-train bench MODEL BENCH_DIR [--check FILE] [--record FILE]";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -289,9 +391,12 @@ fn main() -> Result<(), String> {
     let mut plain = Vec::new();
     let mut sources = Vec::new();
     let mut attacks = None;
-    for arg in args {
+    let (mut check, mut record) = (None, None);
+    while let Some(arg) = args.next() {
         match (arg.as_str(), attacks) {
             (named, _) if named.starts_with("--monitoring=") => {}
+            ("--check", _) => check = Some(args.next().ok_or(USAGE)?),
+            ("--record", _) => record = Some(args.next().ok_or(USAGE)?),
             ("--legit", _) => attacks = Some(false),
             ("--attacks", _) => attacks = Some(true),
             (path, Some(attacks)) => {
@@ -300,8 +405,16 @@ fn main() -> Result<(), String> {
             (_, None) => plain.push(arg),
         }
     }
+    if let ("bench", [model, dir]) = (command.as_str(), plain.as_slice()) {
+        return bench(model, dir, check.as_deref(), record.as_deref());
+    }
     if sources.is_empty() {
         return Err(format!("no request files given\n{USAGE}"));
+    }
+    // the benchmark measures what a model does with requests it was not fitted
+    // to, and is worth nothing once one was
+    if let Some(source) = sources.iter().find(|s| command == "fit" && s.path.components().any(|c| c.as_os_str() == "bench")) {
+        return Err(format!("{}: the benchmark is never fitted to", source.path.display()));
     }
     match (command.as_str(), plain.as_slice()) {
         ("score", [model]) => score(model, &sources),

@@ -85,7 +85,10 @@ fn a_flood_of_new_values_stays_within_bounds_and_the_heavy_hitter_shows() {
     let counted: u64 = top(minute, "path").iter().map(|(_, n)| n).sum();
     assert_eq!(counted, 165_000, "what is let go is still counted, as other");
     let ips = minute.unique_ips as f64;
-    assert!((ips - 50_001.0).abs() / 50_001.0 < 0.03, "{ips}");
+    // the estimate's standard error is 1.04 / sqrt(registers); the hash is seeded
+    // at random, so the bound has to hold for every seed and not for most
+    let tolerance = 5.0 * 1.04 / (HLL_REGISTERS as f64).sqrt();
+    assert!((ips - 50_001.0).abs() / 50_001.0 < tolerance, "{ips}");
 }
 
 #[test]

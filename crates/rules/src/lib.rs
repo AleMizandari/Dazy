@@ -10,6 +10,7 @@
 mod device;
 mod fields;
 mod functions;
+pub mod normal;
 
 pub use fields::{field_names, Facts, IpFacts};
 
@@ -175,6 +176,8 @@ mod tests {
             method: "POST",
             uri: "/login?next=%2Fadmin",
             path: "/login",
+            raw_uri: "//login?next=%2Fadmin",
+            raw_path: "//login",
             query: "next=%2Fadmin",
             version: "HTTP/2",
             user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
@@ -240,6 +243,7 @@ mod tests {
             r#"http.host wildcard "*.example.com" and http.request.method in {"POST" "PUT"}"#,
             r#"http.request.uri.path eq "/login" and http.request.uri.query contains "admin""#,
             r#"http.request.uri matches "^/log(in|out)""#,
+            r#"raw.http.request.uri.path eq "//login" and raw.http.request.uri eq "//login?next=%2Fadmin""#,
             r#"starts_with(http.request.uri.path, "/log") and ends_with(http.host, ".com")"#,
             r#"len(http.request.uri.path) eq 6 and lower(http.request.method) eq "post""#,
             r#"ssl and http.request.version eq "HTTP/2""#,
