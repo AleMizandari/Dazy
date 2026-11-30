@@ -5,6 +5,7 @@ members = ["crates/cache", "crates/events", "crates/proxy", "crates/ratelimit", 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [profile.release]
 opt-level = 3

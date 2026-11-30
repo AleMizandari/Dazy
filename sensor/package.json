@@ -2,6 +2,7 @@
   "name": "waf-sensor",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN ../LICENSE",
   "description": "Browser sensor: collects raw client signals and reports them, sealed, to the WAF.",
   "type": "module",
   "scripts": {

@@ -2,6 +2,7 @@
 name = "waf-rules"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 http = "1"

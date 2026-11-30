@@ -2,6 +2,7 @@
 name = "waf-stats"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 ahash = "0.8"

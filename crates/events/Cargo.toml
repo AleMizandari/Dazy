@@ -2,6 +2,7 @@
 name = "waf-events"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "waf-events"

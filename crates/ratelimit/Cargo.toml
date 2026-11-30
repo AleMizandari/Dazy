@@ -2,6 +2,7 @@
 name = "waf-ratelimit"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 quick_cache = "0.6"

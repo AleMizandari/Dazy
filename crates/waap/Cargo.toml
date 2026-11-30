@@ -2,7 +2,7 @@
 name = "waf-waap"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0"
+license.workspace = true
 
 [dependencies]
 aho-corasick = "1"

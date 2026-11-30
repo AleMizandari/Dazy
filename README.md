@@ -1,6 +1,6 @@
 # Dazy
 
-An open-source web application firewall and reverse proxy, written in Rust on
+A source-available web application firewall and reverse proxy, written in Rust on
 top of Cloudflare's [Pingora](https://github.com/cloudflare/pingora).
 
 Dazy sits in front of your sites and decides, for every request, who is asking
@@ -155,3 +155,13 @@ sensor/            the browser sensor script
 training/          fitting and measuring the detection model
 config/            example configuration
 ```
+
+## License
+
+Dazy is free for personal, research, hobby, educational and non-profit use,
+under the [PolyForm Noncommercial License 1.0.0](LICENSE). Any commercial use,
+including selling it, offering it as a service, or using it to protect a
+business, needs a commercial licence from the author.
+
+Parts derived from open-appsec keep their Apache 2.0 notices: see
+[NOTICE](NOTICE).

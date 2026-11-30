@@ -1,0 +1,32 @@
+Dazy
+Copyright (c) 2026 Ale Mizandari
+
+Dazy is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+It contains or is derived from the following third-party work, which keeps its
+own licence and notices.
+
+crates/waap/
+    A Rust port of the WAAP engine of open-appsec
+    (https://github.com/openappsec/openappsec, components/security_apps/waap).
+    Copyright (C) 2022 Check Point Software Technologies Ltd.
+    Licensed under the Apache License, Version 2.0. Changed by Dazy: the
+    engine was rewritten in Rust. See crates/waap/NOTICE.
+
+crates/waap/model/waap.data
+    open-appsec's basic detection model, unchanged.
+    Copyright (C) 2022 Check Point Software Technologies Ltd.
+    Licensed under the Apache License, Version 2.0.
+
+training/models/waap.data
+    Dazy's detection model. Its signatures are those of open-appsec's basic
+    model (Apache License, Version 2.0, Copyright (C) 2022 Check Point
+    Software Technologies Ltd.), with corrections; its scores were fitted by
+    Dazy.
+
+crates/waap/model/advanced/
+    open-appsec's advanced model, under the Check Point Machine Learning Model
+    License V2 in that folder. Not used by Dazy, and not covered by Dazy's
+    licence.
+
+Dependencies, among them Cloudflare's Pingora and wirefilter (Apache License,
+Version 2.0), are not part of this repository and keep their own licences.
