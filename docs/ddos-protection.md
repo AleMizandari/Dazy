@@ -1,0 +1,58 @@
+# DDoS protection
+
+The shield is the first check every connection and request meets, before TLS,
+rules, bot checks or content inspection cost anything. It is on with its
+defaults even when the `shield` section is left out; `shield: null` turns it
+off. Every field is explained in `config/waf.example.yaml` and
+`crates/shield/src/config.rs`.
+
+## Limits
+
+- **Connections:** new connections per second and connections held open, per
+  address, per network (/24, IPv6 /48) and in all. Refused before TLS.
+- **TLS handshakes:** judged at the ClientHello, before the expensive key
+  exchange. A TLS stack known not to be a browser gets a limited share of
+  handshakes from all addresses together.
+- **Requests:** per address and per network. Over the limit is a 429, and
+  repeated offences become bans that grow longer each time.
+- **IPv6** clients count per /64, whatever address in their block they take.
+- `allow` lists networks that are never limited: your monitoring, your own
+  services.
+
+## Under attack
+
+A site is under attack when its rate jumps past 4 times its usual level (and
+past a floor), or past a fixed ceiling. Then:
+
+- limits are tightened, and visitors without a challenge pass are challenged;
+- **heavy hitters:** whatever carries most of the surge (a TLS fingerprint, a
+  User-Agent, a path, a network) is throttled by itself, which stops botnets
+  spread over many addresses;
+- **cache busting** (`?x=<random>` so nothing is a cache hit) puts the path
+  under guard, and unproven clients are challenged there;
+- a page's own calls (fetch, XHR) from a browser the sensor ran in still go
+  through, so an open tab keeps working;
+- requests from banned clients don't count towards the attack, so it ends once
+  what is left of the flood is banned.
+
+## Keeping a flood cheap
+
+- `firewall` in the config puts bans in nftables, so a banned client's packets
+  are dropped in the kernel before any connection is made.
+- An HTTP/2 connection is closed when the shield drops a request on it, so a
+  banned client can't go on using a connection it already has.
+- The challenge page is about 2.5 KB compressed. Its script, the large part,
+  loads from a link that works only for the client it was given to, so a flood
+  that runs no JavaScript gets only the small page.
+- Connections that are turned away are reset, not closed, so they don't pile
+  up in the kernel.
+- **Slowloris:** a new TLS connection has 15 seconds to send its first
+  request, and on HTTP/1 every header 15 seconds from its first byte. As the
+  proxy fills up, idle connections are kept for less and less time.
+- **Slow uploads:** a request body must keep up a minimum rate, and each
+  address may have only so many uploads under way.
+- **Idle TLS handshakes:** counted from the moment the connection is accepted,
+  with a deadline and a cap; past the cap, the one waiting longest is reset.
+- A banned network is not cut off: offices and mobile carriers share networks.
+  Each address in it keeps its own limits and bans, and everyone else there
+  has to pass the challenge.

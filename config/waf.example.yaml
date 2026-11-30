@@ -98,11 +98,11 @@ sensor:
 
 # Content inspection: looks inside every request (URL, headers, cookies, body) for
 # attacks such as SQL injection, cross-site scripting, path traversal and command
-# injection. The engine is a port of open-appsec's and reads its model file, which
-# is not part of this repository: download `waap.data` from open-appsec and point
-# `model` at it. Remove this section to turn inspection off.
+# injection. The engine is a port of open-appsec's and reads its model file:
+# `training/models/waap.data` is Dazy's own, `crates/waap/model/waap.data`
+# open-appsec's basic one. Remove this section to turn inspection off.
 waap:
-  model: crates/waap/model/waap.data
+  model: training/models/waap.data
   mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                 # low: refuse only near-certain attacks
                                       # medium: also likely ones   high: anything suspicious
@@ -304,17 +304,17 @@ behaviour:
 rate_limit:
   max_keys: 1000000
 
-# IP reputation (ipgeolocation.io). Needs IPGEO_API_KEY in the environment.
-# Remove this section to turn it off.
-ip_intel:
-  redis_url: redis://127.0.0.1:6379   # shared cache; omit for memory only
-  cache_entries: 500000               # IPs held in memory
-  ram_ttl_secs: 3600
-  redis_ttl_secs: 604800              # reuse an answer for 7 days
-  queue_size: 10000
-  batch_size: 100                     # IPs per provider request
-  batch_linger_ms: 50
-  max_lookups_per_minute: 600         # cost cap during attacks
+# IP reputation (ipgeolocation.io). Off until you uncomment it; it needs
+# IPGEO_API_KEY in the environment: see docs/ip-reputation.md.
+# ip_intel:
+#   redis_url: redis://127.0.0.1:6379   # shared cache; omit for memory only
+#   cache_entries: 500000               # IPs held in memory
+#   ram_ttl_secs: 3600
+#   redis_ttl_secs: 604800              # reuse an answer for 7 days
+#   queue_size: 10000
+#   batch_size: 100                     # IPs per provider request
+#   batch_linger_ms: 50
+#   max_lookups_per_minute: 600         # cost cap during attacks
 
 sites:
   - hosts: ["example.com", "*.example.com"]

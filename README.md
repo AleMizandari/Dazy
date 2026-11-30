@@ -125,7 +125,9 @@ median and 2.5 ms at the 99th percentile.
 ```sh
 cp config/waf.example.yaml config/waf.yaml
 cp config/rules.example.yaml config/rules.yaml
+cp .env.example .env                               # secrets, see below
 cargo build --release
+set -a; . ./.env; set +a
 ./target/release/waf-proxy -c config/waf.yaml -t   # check the config
 ./target/release/waf-proxy -c config/waf.yaml
 ```
@@ -138,6 +140,17 @@ cd sensor && npm install && npm run build
 
 Every option is explained in `config/waf.example.yaml`; every rule field,
 function and action in `config/rules.example.yaml`.
+
+**IP reputation** (optional) needs an API key: register at
+[ipgeolocation.io](https://ipgeolocation.io/), put the key in `.env` as
+`IPGEO_API_KEY`, and load it before starting. See
+[docs/ip-reputation.md](docs/ip-reputation.md).
+
+## Documentation
+
+The full documentation is in [`docs/`](docs/README.md): getting started, IP
+reputation, bot detection, challenges, rules, content inspection, DDoS
+protection, and operations.
 
 ## Layout
 
