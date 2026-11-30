@@ -74,6 +74,8 @@ pub struct Model {
     pub version: String,
     pub signatures: Signatures,
     pub scores: Scores,
+    /// Trees that score a value in place of the score table (`waap.trees`).
+    pub trees: Option<crate::trees::Trees>,
     /// Which keywords are a normal part of which kind of content
     /// (`waap_kw_type_map`), for the learned type filter.
     pub keyword_types: KeywordTypes,
@@ -102,6 +104,7 @@ impl Model {
             version: model["model_version"].as_str().unwrap_or("unknown").to_string(),
             signatures: Signatures::new(&model["waap_signatures"])?,
             scores: Scores::from_model(model)?,
+            trees: None,
             keyword_types: KeywordTypes::from_model(model)?,
             score_pools: std::sync::Arc::new(crate::score_learning::ScorePools::from_model(model)?),
             clean: crate::engine::CleanCache::new(crate::engine::CLEAN_CACHE_ENTRIES),

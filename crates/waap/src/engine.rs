@@ -24,6 +24,7 @@ use crate::score_learning::{ScoreData, ScoreLearning};
 use crate::scores::{self, Scores};
 use std::sync::Arc;
 use std::time::Instant;
+use crate::trees;
 use crate::model::{Finding, Model, ThreatLevel, SCORE_THRESHOLD};
 use crate::parser::Parser;
 use crate::parsers::content_type::ContentTypeParser;
@@ -387,8 +388,14 @@ pub struct Hit {
 #[derive(Debug, Clone)]
 pub struct Scored {
     pub location: String,
+    /// Its name there, as exceptions and the report give it.
+    pub param: String,
     /// The keywords the score was looked up by, sorted.
     pub keywords: Vec<String>,
+    /// Names of the pattern groups that matched.
+    pub patterns: Vec<String>,
+    /// The value as the scan read it: decoded and lowercased.
+    pub line: Vec<u8>,
     pub score: f64,
     /// The least score this value is reported at.
     pub floor: f64,
@@ -534,11 +541,29 @@ impl Sink<'_> {
         if probe_only && path_like && (extra::static_asset_path(value) || extra::bare_system_folder(value)) {
             return;
         }
+        let floor = if self.ignore_score { 0.0 } else { SCORE_THRESHOLD.max(self.floor) };
         if let Some(scored) = &mut self.scored {
-            let floor = if self.ignore_score { 0.0 } else { SCORE_THRESHOLD.max(self.floor) };
-            scored.push(Scored { location: location.to_string(), keywords: finding.keywords.clone(), score: finding.score, floor });
+            scored.push(Scored {
+                location: location.to_string(),
+                param: named.to_string(),
+                keywords: finding.keywords.clone(),
+                patterns: finding.patterns.clone(),
+                line: finding.scan.unescaped_line.clone(),
+                score: finding.score,
+                floor,
+            });
         }
-        let reportable = self.ignore_score || finding.score >= SCORE_THRESHOLD.max(self.floor);
+        // the trees take the table's score and the floor as two of what they
+        // read, and their score stands for both
+        let floor = match &self.model.trees {
+            Some(trees) => {
+                let value = trees::Value { line: &finding.scan.unescaped_line, keywords: &finding.keywords, patterns: &finding.patterns, score: finding.score, floor };
+                finding.score = trees.score(trees.probability(&value));
+                SCORE_THRESHOLD
+            }
+            None => SCORE_THRESHOLD.max(self.floor),
+        };
+        let reportable = self.ignore_score || finding.score >= floor;
         if reportable && self.best.as_ref().is_none_or(|best| finding.score > best.finding.score) {
             self.best = Some(Hit {
                 location: location.to_string(),

@@ -111,6 +111,54 @@ pushed above it. Keywords the recordings never show keep a coefficient derived
 from the base model's score. No coefficient is negative, so nothing added to
 an attack can lower its score.
 
+## Trees
+
+`trees/` fits gradient-boosted trees (LightGBM) that score a value in place
+of the score table (`waap.engine: trees`). They are fitted in Python to what
+the engine itself found in each request, and run in Rust
+(`crates/waap/src/trees.rs`), which must compute the features exactly as
+`trees/features.py` does.
+
+From the repository's root:
+
+    python3 -m venv training/trees/.venv && training/trees/.venv/bin/pip install lightgbm==4.7.0 numpy scipy
+    W=target/release/waf-train M=training/models/waap.data D=training/data O=training/trees/out
+    mkdir -p $O
+    # what the engine finds in each request
+    $W dump $M $O/main.jsonl --legit $D/wcp/legitimate --attacks $D/wcp/malicious $D/patt
+    $W dump $M $O/bench.jsonl --attacks $D/bench/attacks $D/bench/evasions --legit $D/bench/legit
+    # ordinary requests with relative paths and commands (Rust docs, man pages)
+    (cd training/trees && .venv/bin/python ordinary.py ../data/docs)
+    $W dump $M $O/docs.jsonl --legit $D/docs
+    # test sets nothing is fitted to: CSIC 2010 normal traffic, READMEs, SecLists
+    (cd training/trees && .venv/bin/python fresh.py ../data/fresh/raw ../data/fresh/sets)
+    $W dump $M $O/fresh.jsonl --legit $D/fresh/sets/csic $D/fresh/sets/readmes --attacks $D/fresh/sets/seclists
+    # five fits, measured, and written as one model that averages them
+    cd training/trees
+    for s in 101 102 103 104 105; do .venv/bin/python train.py --docs-weight=0.1 --seed=$s; done
+    .venv/bin/python evaluate.py w0.1-s101 w0.1-s102 w0.1-s103 w0.1-s104 w0.1-s105
+    .venv/bin/python export.py w0.1-s101,w0.1-s102,w0.1-s103,w0.1-s104,w0.1-s105 ../models/waap-trees.json
+    cd ../..
+    # the Rust engine with them gives the same counts
+    $W score $M --trees=training/models/waap-trees.json --legit $D/fresh/sets/csic $D/fresh/sets/readmes --attacks $D/fresh/sets/seclists
+
+(`fresh.py` reads `normalTrafficTraining.txt` of CSIC 2010 as
+`data/fresh/raw/csic-normal.txt`, and SecLists' Fuzzing lists as
+`data/fresh/raw/<kind>.txt`.)
+
+What was learned getting there:
+
+- The trees see nothing of where a value was or what it was called. In the
+  recordings every attack is in a query or body parameter named `p` (`wcp`) or
+  `q` (`patt`, the benchmark), so given the name, the trees learned the name.
+- Without the doc requests the trees refuse 37% of documentation-like text,
+  more than the score table. The recorded sites have almost none of it.
+- The line (0.03) is fixed. Chosen anew from the validation sites, as "half
+  the score table's false alarms", it ranged from 0.008 to 0.93 over five fits:
+  a few hundred refusals decide it.
+- Most attacks both engines miss on fresh data have no value the signatures
+  find anything in: no scorer catches those.
+
 ## Next
 
 - More kinds of attack, and attacks in JSON bodies, headers and cookies.

@@ -1,9 +1,10 @@
 //! Fits the keyword scores of a detection model to recorded traffic, and
 //! measures a model on it.
 //!
-//!     waf-train score MODEL [--monitoring=dynatrace,tealeaf] --legit DIR... --attacks DIR...
+//!     waf-train score MODEL [--monitoring=dynatrace,tealeaf] [--trees=FILE] --legit DIR... --attacks DIR...
 //!     waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...
 //!     waf-train bench MODEL BENCH_DIR [--check FILE] [--record FILE]
+//!     waf-train dump MODEL OUT.jsonl --legit DIR... --attacks DIR...
 //!
 //! The inputs are JSON lists of requests, `{"method", "url", "headers", "data"}`
 //! (see `data.rs`). One part in five is held out: `fit` never reads it, and
@@ -14,6 +15,7 @@
 //! thing found counts; those are what `fit` learns.
 
 mod data;
+mod dump;
 mod fit;
 mod patch;
 
@@ -105,7 +107,7 @@ impl Tally {
 }
 
 fn score(model_path: &str, sources: &[Source]) -> Result<(), String> {
-    let model = Model::load(model_path)?;
+    let model = load_model(model_path)?;
     let tuning = tuning();
     eprintln!("model: {}", model.version);
     // per source: [rest, held out]
@@ -154,7 +156,7 @@ fn score(model_path: &str, sources: &[Source]) -> Result<(), String> {
 /// medium sensitivity, counted by site, by place in the request and by the
 /// keywords that scored.
 fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
-    let model = Model::load(model_path)?;
+    let model = load_model(model_path)?;
     let tuning = tuning();
     let found = each_source(sources, |source| {
         let mut hits = Vec::new();
@@ -259,6 +261,18 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
     Ok(())
 }
 
+/// The model at `path`, with the trees of `--trees=FILE` scoring in place of
+/// its score table when given.
+pub fn load_model(path: &str) -> Result<Model, String> {
+    let mut model = Model::load(path)?;
+    if let Some(file) = std::env::args().find_map(|arg| arg.strip_prefix("--trees=").map(str::to_string)) {
+        let trees = waf_waap::trees::Trees::load(&file)?;
+        eprintln!("trees: {}, line {}", trees.version, trees.line);
+        model.trees = Some(trees);
+    }
+    Ok(model)
+}
+
 /// The engine's settings for a measurement: its defaults, with the monitoring
 /// products named in `--monitoring=a,b`.
 pub fn tuning() -> Tuning {
@@ -296,7 +310,7 @@ fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>)
     if sources.is_empty() {
         return Err(format!("no request files under {dir}: run training/bench/generate.py"));
     }
-    let model = Model::load(model_path)?;
+    let model = load_model(model_path)?;
     let tuning = tuning();
     eprintln!("model: {}", model.version);
     let tallies = each_source(&sources, |source| {
@@ -383,7 +397,7 @@ fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>)
     }
 }
 
-const USAGE: &str = "usage: waf-train score MODEL --legit DIR... --attacks DIR...\n       waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...\n       waf-train bench MODEL BENCH_DIR [--check FILE] [--record FILE]";
+const USAGE: &str = "usage: waf-train score MODEL --legit DIR... --attacks DIR...\n       waf-train fit BASE_MODEL OUT_MODEL --legit DIR... --attacks DIR...\n       waf-train bench MODEL BENCH_DIR [--check FILE] [--record FILE]\n       waf-train dump MODEL OUT.jsonl --legit DIR... --attacks DIR...";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -394,7 +408,7 @@ fn main() -> Result<(), String> {
     let (mut check, mut record) = (None, None);
     while let Some(arg) = args.next() {
         match (arg.as_str(), attacks) {
-            (named, _) if named.starts_with("--monitoring=") => {}
+            (named, _) if named.starts_with("--monitoring=") || named.starts_with("--trees=") => {}
             ("--check", _) => check = Some(args.next().ok_or(USAGE)?),
             ("--record", _) => record = Some(args.next().ok_or(USAGE)?),
             ("--legit", _) => attacks = Some(false),
@@ -420,6 +434,7 @@ fn main() -> Result<(), String> {
         ("score", [model]) => score(model, &sources),
         ("alarms", [model]) => alarms(model, &sources),
         ("fit", [base, out]) => fit::fit(base, out, &sources),
+        ("dump", [model, out]) => dump::dump(model, out, &sources),
         _ => Err(USAGE.to_string()),
     }
 }

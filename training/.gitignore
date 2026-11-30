@@ -1,2 +1,6 @@
 # downloaded datasets and what is built from them
 /data/
+# the trees' Python environment and what it writes (hundreds of MB)
+trees/.venv/
+trees/out/
+trees/__pycache__/

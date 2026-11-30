@@ -20,6 +20,18 @@ pub enum Mode {
     Prevent,
 }
 
+/// What scores a value the signatures found something in.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// The model's score table.
+    #[default]
+    Scores,
+    /// Gradient-boosted trees (`waap.trees`), which read the table's score
+    /// along with the value's shape.
+    Trees,
+}
+
 /// How bad a request has to look before it is refused.
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +64,11 @@ pub enum BeyondLimit {
 pub struct WaapConfig {
     /// open-appsec model file (`waap.data`).
     pub model: String,
+    #[serde(default)]
+    pub engine: Engine,
+    /// The trees' file, for `engine: trees`.
+    #[serde(default)]
+    pub trees: Option<String>,
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]
@@ -314,7 +331,16 @@ pub struct Waap {
 impl Waap {
     /// `sites` are the names of the sites that will be inspected.
     pub fn load(cfg: &WaapConfig, sites: &[String]) -> Result<Self, String> {
-        let model = Model::load(&cfg.model).map_err(|e| format!("waap.model: {e}"))?;
+        let mut model = Model::load(&cfg.model).map_err(|e| format!("waap.model: {e}"))?;
+        match (cfg.engine, &cfg.trees) {
+            (Engine::Trees, Some(path)) => {
+                let trees = waf_waap::trees::Trees::load(path).map_err(|e| format!("waap.trees: {e}"))?;
+                log::info!("waap: values scored by {} (line {})", trees.version, trees.line);
+                model.trees = Some(trees);
+            }
+            (Engine::Trees, None) => return Err("waap.engine is trees: set waap.trees to the trees' file".into()),
+            (Engine::Scores, _) => {}
+        }
         let tuning = Tuning {
             disabled_attack_types: cfg.disabled_attack_types.iter().cloned().collect(),
             disabled_indicators: cfg.disabled_indicators.iter().cloned().collect(),

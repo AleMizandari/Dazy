@@ -103,6 +103,10 @@ sensor:
 # open-appsec's basic one. Remove this section to turn inspection off.
 waap:
   model: training/models/waap.data
+  engine: scores                      # scores = the model's score table
+                                      # trees  = gradient-boosted trees: about half the false
+                                      #          alarms, as many attacks caught (training/trees)
+  trees: training/models/waap-trees.json
   mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                 # low: refuse only near-certain attacks
                                       # medium: also likely ones   high: anything suspicious

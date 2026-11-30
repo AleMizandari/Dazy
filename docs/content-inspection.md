@@ -15,6 +15,8 @@ WAAP engine (Apache 2.0). It scores what it finds, and the score decides.
 ```yaml
 waap:
   model: training/models/waap.data   # Dazy's model
+  engine: scores                     # scores | trees (see below)
+  trees: training/models/waap-trees.json
   mode: prevent                      # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                # low | medium | high
 ```
@@ -69,6 +71,33 @@ Measured on requests the model was never fitted to (14,758 attacks and
 The test data comes from the same collection the model was fitted on, so it
 favours Dazy's model. The advanced model was only measured: its licence does
 not allow it in a WAF.
+
+### Trees
+
+With `engine: trees`, a value the signatures found something in is scored by
+gradient-boosted trees in place of the score table. They read the table's
+score and what was found, and besides the value's shape: its characters and a
+few patterns of how attacks are put together (a command after `;` or `|`, a
+quote followed by `or`, a tag with an event handler). They never see where the
+value was or what it was called.
+
+Measured the same way, and on sets neither was fitted to (CSIC 2010's normal
+traffic, READMEs, SecLists payloads in queries, forms, JSON, headers and
+cookies):
+
+| | Score table | Trees |
+|---|---|---|
+| Ordinary requests refused, held-out sites | 0.30% | 0.18% |
+| Documentation-like text refused (paths, commands) | 28.5% | 3.9% |
+| READMEs refused | 2.39% | 1.57% |
+| Attacks caught, held out | 99.13% | 99.21% |
+| SecLists attacks caught | 90.41% | 90.58% |
+| Benchmark attacks / evasions caught | 94.4% / 94.2% | 96.5% / 98.7% |
+
+They cost about 20 µs per scored value, 5-10% more CPU for inspection. Unlike
+the score table, they can in principle be talked down: text added to a value
+changes its shape. The benchmark's padding evasions are all caught, but this
+is the newer engine and `scores` stays the default.
 
 To fit and measure a model yourself, see [`training/README.md`](../training/README.md).
 
