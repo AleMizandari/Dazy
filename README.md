@@ -115,9 +115,10 @@ second**, with server load never above **9%**.
 
 ![Dazy's live view during the attack](docs/images/load-test.png)
 
-In that hour: 28.1 million requests from 3,700 addresses. The shield dropped
-86% of them and throttled another 12%, and requests were still answered in
-0.1 ms at the median and 2.5 ms at the 99th percentile.
+The attack lasted 123 seconds: 28.1 million requests from 3,700 addresses,
+about 228,000 a second on average. The shield dropped 86% of them and
+throttled another 12%, and requests were still answered in 0.1 ms at the
+median and 2.5 ms at the 99th percentile.
 
 ## Quick start
 
