@@ -94,18 +94,39 @@ scores on top of them:
 - one site's ordinary traffic in five is held out and never trained on;
 - per-site learning adapts to each site's own traffic while it runs.
 
+A second engine, `waap.engine: trees`, scores what the signatures find with
+gradient-boosted trees (LightGBM, run in Rust) that also read the value's
+shape: a command after `;`, a quote followed by `or`, a tag with an event
+handler. It costs about 20 µs per suspicious value.
+
 Measured on the held-out requests (14,758 attacks, 198,746 ordinary requests),
 at medium sensitivity:
 
 | Model | Attacks caught | Ordinary requests refused |
 |---|---|---|
-| **Dazy** | 99.13% | **0.30%** |
+| **Dazy, trees** | 99.21% | **0.18%** |
+| Dazy, scores | 99.13% | 0.30% |
 | open-appsec advanced | 99.36% | 0.42% |
 | open-appsec basic | 99.09% | 15.94% |
 
-Our model was fitted on other parts of the same dataset, so this test favours
-it. The open-appsec advanced model was only measured, not used: its licence
-does not allow it in a WAF.
+Dazy's models were fitted on other parts of the same dataset, so this test
+favours them. The open-appsec advanced model was only measured, not used: its
+licence does not allow it in a WAF.
+
+On data from sources neither engine was fitted to:
+
+| Test set | Scores | Trees |
+|---|---|---|
+| SecLists attacks in queries, forms, JSON, headers and cookies (3,494) | 90.4% caught | 90.6% caught |
+| Hand-written attacks / evasions (2,178 / 621) | 94.4% / 94.2% caught | 96.5% / 98.7% caught |
+| Documentation-like text: relative paths, shell commands (6,400) | 28.5% refused | 3.9% refused |
+| READMEs (10,000) | 2.4% refused | 1.6% refused |
+| CSIC 2010 normal traffic (36,000) | 0% refused | 0% refused |
+| Hard ordinary requests: SQL, code and commands as text (123) | 16% refused | 20% refused |
+
+The trees are not yet the default: unlike the score table, padding a value
+with harmless text can lower their score. How they were fitted and tested is
+in [`training/README.md`](training/README.md).
 
 ## Battle tested
 
