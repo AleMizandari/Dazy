@@ -311,16 +311,16 @@ fn a_report_from_another_client_is_flagged() {
     report["nonce"] = old["nonce"].clone();
     let reply = s.receive(&seal(old["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
     let old_next: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Inconsistent);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Inconsistent);
     let new = config_of(&s.script_for(&sid, &view()));
     report["nonce"] = new["nonce"].clone();
     s.receive(&seal(new["key"].as_str().unwrap(), &sid, 1, &report), &view()).unwrap();
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
     // and what the old tab goes on to report does not bring it back
     report["seq"] = json!(2);
     report["nonce"] = old["nonce"].clone();
     s.receive(&seal(old_next["key"].as_str().unwrap(), &sid, 2, &report), &view()).unwrap();
-    assert_eq!(s.assess(&sid, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    assert_eq!(s.assess(&sid, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
 
     // the same browser on a resumed connection: one more extension, same TLS stack
     let (sid, _) = s.new_visitor();
