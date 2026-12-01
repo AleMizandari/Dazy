@@ -104,22 +104,22 @@ talked down. They cost about 19 µs per suspicious value.
 Measured on the held-out requests (14,758 attacks, 198,746 ordinary requests),
 at medium sensitivity:
 
-| Model | Attacks caught | Ordinary requests refused |
-|---|---|---|
-| **Dazy, trees** | 99.17% | **0.28%** |
-| Dazy, scores | 99.16% | 0.30% |
-| open-appsec advanced | 99.36% | 0.42% |
-| open-appsec basic | 99.09% | 15.94% |
+| Model | Attacks caught | Ordinary requests refused | The same, as deployed |
+|---|---|---|---|
+| **Dazy, trees** | 99.17% | **0.28%** | **0.084%** |
+| Dazy, scores | 99.16% | 0.30% | 0.137% |
+| open-appsec advanced | 99.36% | 0.42% | 0.154% |
+| open-appsec basic | 99.09% | 15.94% | 16.27% |
+
+"As deployed" counts only requests to each site's own domain (the recordings
+also hold requests to other companies' domains, which a site never receives),
+with `waap.monitoring: [dynatrace, tealeaf]` set for the monitoring tools these
+sites use. Every model is run with the same setting. For the trees that is about
+1 ordinary request in 1,200.
 
 Dazy's models were fitted on other parts of the same dataset, so this test
 favours them. The open-appsec advanced model was only measured, not used: its
 licence does not allow it in a WAF.
-
-The dataset also records requests a site never receives itself, to other
-companies' domains. Counting only requests to each site's own domain, with
-`waap.monitoring: [dynatrace, tealeaf]` set for the monitoring tools the sites
-use, the trees refuse **0.084%** of held-out ordinary requests (the scores
-0.137%): about 1 in 1,200.
 
 On data from sources neither engine was fitted to:
 
