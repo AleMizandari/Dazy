@@ -19,6 +19,13 @@
 //!   stream wrappers, files nobody asks a site for, LDAP filters, query
 //!   operators and prototype keys in the names of parameters, and headers
 //!   added through a line break.
+//! - Files asked for by name: a value that is a path to a server's logs, its
+//!   system files or its users' dotfiles, configuration that holds secrets,
+//!   and `../` written in look-alike or overlong characters.
+//! - SQL the signatures miss: statements written in hex, `sp_password`,
+//!   stored procedures called by name, server variables printed, quotes built
+//!   from character codes, grants and new users, and always-true comparisons
+//!   followed by a comment; LDAP filters that match every entry.
 
 use crate::regex::Single;
 use std::sync::LazyLock;
@@ -114,6 +121,36 @@ pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
     CONSTRUCTS.iter().find(|(_, re)| re.has_match(value)).map(|(name, _)| *name)
 }
 
+/// Whether `value` holds a SQL statement written as a hex number, as SQL
+/// Server runs one through `EXEC(@s)` or MySQL compares one as text:
+/// `0x730065006c0065006300740020...` is `select ` in UTF-16. Colours, hashes
+/// and addresses decode to nothing that reads as SQL.
+pub fn hex_statement(value: &[u8]) -> bool {
+    const SQL: [&[u8]; 12] = [b"select ", b"union ", b"exec", b"declare ", b"waitfor ", b"insert ", b"drop ", b"@@", b"xp_", b"shutdown", b"cast(", b"sysobjects"];
+    let mut rest = value;
+    while let Some(at) = rest.windows(2).position(|w| w[0] == b'0' && (w[1] | 0x20) == b'x') {
+        let digits = rest[at + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        if digits >= 16 {
+            let hex = &rest[at + 2..at + 2 + digits - digits % 2];
+            let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            // UTF-16 text is ASCII with a zero after every byte: dropping the zeros reads both
+            let text: Vec<u8> = hex.chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).filter(|&b| b != 0).map(|b| b.to_ascii_lowercase()).collect();
+            // a statement is text; random bytes (a hash, an id) hold `@@` by chance
+            let readable = text.iter().all(|&b| b.is_ascii_graphic() || b == b' ');
+            if readable && SQL.iter().any(|word| text.windows(word.len()).any(|w| w == *word)) {
+                return true;
+            }
+        }
+        rest = &rest[at + 2 + digits..];
+    }
+    false
+}
+
+/// Detections of a file a request asks for. They hold in a parameter, a header,
+/// a cookie or a body, not in the address itself: a site's own paths are its
+/// own (`/etc/clientlibs/` is where Adobe Experience Manager keeps its files).
+pub const ONLY_IN_PARAMETERS: [&str; 4] = ["log_file", "system_path", "home_dotfile", "secret_config"];
+
 /// A detection of our own: its name, as logs and `disabled_indicators` have
 /// it, the kind of attack, and a score. From 6 a request is refused at every
 /// sensitivity; one at 5 is likely and not certain, and is let be at `low`.
@@ -134,6 +171,8 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
     const RCE: &str = "Remote Code Execution";
     const OBJECT: &str = "Insecure Deserialization";
     const FILES: &str = "Path Traversal";
+    const SQL: &str = "SQL Injection";
+    const LDAP: &str = "LDAP Injection";
     // Each expression with what a value must hold, in any case, for it to
     // match at all. One pass over the value finds which of them are worth
     // running, and for ordinary values that is none.
@@ -141,10 +180,10 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
         constructs: Vec<(Construct, Single)>,
         literals: aho_corasick::AhoCorasick,
         /// For each literal, the constructs it calls for, a bit each.
-        calls_for: Vec<u32>,
+        calls_for: Vec<u64>,
     }
     static TABLE: LazyLock<Table> = LazyLock::new(|| {
-        let table: [(Construct, &[&str], &str); 19] = [
+        let table: [(Construct, &[&str], &str); 31] = [
             // -- addresses a server must not be made to fetch
             // the metadata services of the clouds, however the address is written around them
             (("ssrf_cloud_metadata", SSRF, 9.0), &["169.254.", "100.100.100.200", "metadata.google", "fd00:ec2", "a9fe:a9fe", "/meta-data", "/computemetadata", "kubernetes.default"], r"(?i)\b169\.254\.169\.254\b|\b169\.254\.170\.2\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b|\bfd00:ec2::254\b|::ffff:a9fe:a9fe|/latest/meta-data\b|/computeMetadata/v1\b|\bkubernetes\.default\.svc\b"),
@@ -159,6 +198,20 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
             // Tomcat drops `;...` from a segment, and what is in front of it never sees `..`
             (("path_parameter_traversal", FILES, 7.0), &["..;"], r"(?:^|/)\.\.;[^/]*/"),
             (("sensitive_file", FILES, 7.0), &[".git/", ".env", ".ssh/", ".aws/", ".htpasswd", "web-inf/", "wp-config", "etc/", "proc/self"], r"(?i)(?:^|/)(?:\.git/(?:config|HEAD|index)|\.env(?:\.[\w-]+)?|\.ssh/(?:id_[a-z0-9]+|authorized_keys)|\.aws/credentials|\.htpasswd|WEB-INF/web\.xml|wp-config\.php)(?:[?#\x00]|$)|^/?(?:etc/(?:shadow|passwd|sudoers)|proc/self/(?:environ|cmdline|maps))(?:[?#\x00]|$)"),
+            // a value that is a path into a server's logs, its system or its users' homes,
+            // whole: a sentence that mentions /etc/hosts asks for nothing
+            (("log_file", FILES, 7.0), &["log", "messages"], r"(?i)^\s*(?:[a-z]:)?[\\/]?(?:[\w .~-]+[\\/])*?logs?[\\/](?:[\w.-]+[\\/])*(?:[\w.-]*(?:access|error|ftp|auth|mail|system|catalina|httpd|apache|nginx|php)[\w.-]*(?:\.log|_log|\.txt|\.out)|messages|syslog|xferlog|secure|maillog)(?:\.\d+)?\s*$"),
+            (("system_path", FILES, 7.0), &["proc/", "etc/", "boot/", "root/", "windows", "winnt", "system32", "inetpub", "program files", "xampp", "lampp", "appserv", "wamp"], r"(?i)^\s*/(?:proc/(?:self|\d+|net|version|cpuinfo|meminfo|mounts|cmdline|environ|sched_debug)\b|etc/(?:passwd|shadow|group|gshadow|hosts|hostname|issue|crontab|fstab|mtab|resolv\.conf|sudoers|master\.passwd|ssh/[\w.-]+|ssl/[\w./-]+|mysql/[\w./-]+|apache2?/[\w./-]+|httpd/[\w./-]+|nginx/[\w./-]+|php[\d.]*/[\w./-]+|krb5\.keytab|init\.d/[\w.-]+|rc\.local|environment|network/interfaces|sysconfig/[\w./-]+)\s*$|boot/[\w./-]+|root/)|^\s*(?:[a-z]:[\\/]*|[\\/]+)(?:windows|winnt)(?:[\\/]+system32)?[\\/]*$|(?:windows|winnt)[\\/]+(?:win\.ini|system\.ini|repair[\\/]|panther[\\/]|debug[\\/]netsetup|system32[\\/]+(?:config[\\/]|drivers[\\/]+etc\b|inetsrv\b))|^\s*[a-z]:[\\/]*(?:boot\.ini|inetpub|program files[\\/]+(?:apache|xampp|mysql)|xampp|wamp|appserv|apache|php|mysql)\b|^\s*/opt/(?:lampp|xampp)/"),
+            (("home_dotfile", FILES, 7.0), &[".bash", ".zsh", ".profile", ".netrc", ".cshrc", ".login", "_history", ".pgpass", ".my.cnf", ".viminfo", ".rhosts", ".htaccess", ".htpasswd", ".git-credentials", ".npmrc", ".pypirc", ".kube/", ".docker/"], r"(?i)(?:^\s*|[\\/])\.(?:bash_(?:history|profile|logout)|bashrc|zshrc|zsh_history|profile|netrc|cshrc|tcshrc|login|mysql_history|psql_history|python_history|pgpass|my\.cnf|viminfo|rhosts|htaccess|htpasswd|git-credentials|npmrc|pypirc|kube/config|docker/config\.json)\s*$"),
+            // the configuration that holds an application's or a server's secrets
+            (("secret_config", FILES, 6.0), &["web.config", "global.asa", "config.inc", "configuration.php", "localsettings", "config.asp", "_config.php", "database.yml", "secrets.yml", "appsettings", "metabase.xml", "php.ini", "my.ini", "my.cnf", "httpd.conf", "nginx.conf", "grub.conf", "tomcat-users"], r"(?i)(?:^\s*|[\\/])(?:web\.config|global\.asa|config\.inc\.php|configuration\.php|localsettings\.php|config\.asp|_config\.php|database\.yml|secrets\.yml|appsettings(?:\.\w+)?\.json|metabase\.xml|php\.ini|my\.ini|my\.cnf|httpd\.conf|nginx\.conf|grub\.conf|tomcat-users\.xml)\s*$"),
+            // `../` written with look-alike or overlong characters, which some servers
+            // normalize into the real ones after the filters have looked
+            (("encoded_traversal", FILES, 7.0), &["\u{2025}", "\u{2024}", "\u{ff0e}", "\u{fe68}", "\u{ff0f}", "\u{ff3c}", "%c0", "%c1", "%e0", "%u", "0x2e"], concat!(
+                r"(?i)(?:‥|(?:․|．|%c0%ae|%e0%80%ae|%c0%2e|%uff0e|%u002e|0x2e)(?:\.|%2e|․|．|%c0%ae|%e0%80%ae|%c0%2e|%uff0e|%u002e|0x2e)|(?:\.|%2e)(?:․|．|%c0%ae|%e0%80%ae|%c0%2e|%uff0e|%u002e|0x2e))",
+                r"(?:/|\\|%2f|%5c|0x2f|0x5c|﹨|／|＼|%c0%af|%c1%9c|%c1%1c|%c0%5c|%e0%80%af|%u2215|%u2216|%uff0f)",
+                r"|(?:\.|%2e)(?:\.|%2e)(?:﹨|／|＼|%c0%af|%c1%9c|%c1%1c|%c0%5c|%e0%80%af|%u2215|%u2216|%uff0f|0x2f|0x5c)",
+            )),
             // -- objects for a deserializer
             // Java, .NET and Python streams begin the same way every time, in base64 too
             (("serialized_object", OBJECT, 9.0), &["ro0ab", "aced0005", "aaeaaad", "gasv"], r"^\s*(?:rO0AB[A-Za-z0-9+/]{16}|(?i:aced0005[0-9a-f]{16})|AAEAAAD/////[A-Za-z0-9+/]{8}|gASV[A-Za-z0-9+/]{16})"),
@@ -178,11 +231,23 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
             (("class_loader", RCE, 9.0), &["classloader"], r"(?i)\bclass\s*(?:\.|\[\s*['\x22]?)\s*module\s*(?:\.|['\x22]?\s*\]\s*\[\s*['\x22]?)\s*classLoader\b"),
             // a MongoDB query where a value was expected, written out as JSON
             (("nosql_operator", "NoSQL Injection", 5.0), &["\"$", "'$"], r#"\{\s*["']\$(?:ne|gt|gte|lt|lte|regex|nin|in|exists|not|or|and|nor|where|expr|function)["']\s*:"#),
+            // -- SQL the model has no signature for
+            // `sp_password` anywhere in a statement keeps SQL Server from logging it
+            (("sql_log_evasion", SQL, 7.0), &["sp_password"], r"(?i)\bsp_password\b"),
+            (("sql_procedure_call", SQL, 7.0), &["exec"], r"(?i)\bexec(?:ute)?\s*\(?\s*(?:master\s*\.\s*(?:dbo)?\s*\.\s*)?(?:xp|sp)_[a-z]{3,}"),
+            (("sql_variable_output", SQL, 7.0), &["@@"], r"(?i)\b(?:print|select)\s+@@[a-z_]+|(?:^|[\s(,+=])@@(?:version(?:_comment|_compile_os)?|servername|servicename|spid|language|langid|identity|rowcount|error|trancount|dbts|connections|microsoftversion|nestlevel|procid|remserver|datadir|basedir|hostname|port|socket|secure_file_priv|plugin_dir|tmpdir|global\.\w+|session\.\w+)(?![\w@/])"),
+            // a quote or a wildcard built from its character code, to get past escaping
+            (("sql_quote_from_code", SQL, 7.0), &["char", "chr"], r"(?i)\b(?:n?char|chr)\s*\(\s*(?:39|34|37|0x2[257])\s*\)"),
+            (("sql_privilege", SQL, 7.0), &["grant", "identified"], r"(?i)\bgrant\s+(?:connect|resource|dba)\b(?:\s*,\s*\w+)*\s+to\s+\w|\bgrant\s+all\s+privileges\s+on\b|\bcreate\s+user\s+\S+\s+identified\s+by\b"),
+            // a comparison that is always true, at the end of what the query was given
+            (("sql_tautology", SQL, 6.0), &["or", "and"], r#"(?i)\b(?:or|and)\s+(?:(['"]?)(\w{1,20})\1\s*=\s*\1\2\1|true|not\s+false)\s*(?:--|#|/\*|;)"#),
             // a filter closed and another opened: `*)(uid=*`, `)(|(a=b`
-            (("ldap_filter", "LDAP Injection", 6.0), &[")("], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)"),
+            (("ldap_filter", LDAP, 6.0), &[")("], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)"),
+            // an LDAP filter that matches every entry
+            (("ldap_true_filter", LDAP, 6.0), &[")(", "=*"], r"(?i)\)\s*\(\s*[&|]\s*\)|\(\s*(?:objectclass|cn|uid|mail|samaccountname|userpassword|sn|givenname|member)\s*=\s*\*\s*\)"),
         ];
         let mut literals: Vec<&str> = Vec::new();
-        let mut calls_for: Vec<u32> = Vec::new();
+        let mut calls_for: Vec<u64> = Vec::new();
         for (index, (_, needed, _)) in table.iter().enumerate() {
             for literal in *needed {
                 let at = literals.iter().position(|known| known == literal).unwrap_or_else(|| {
@@ -203,7 +268,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
     if !TABLE.literals.is_match(value) {
         return None;
     }
-    let mut wanted = 0u32;
+    let mut wanted = 0u64;
     for found in TABLE.literals.find_overlapping_iter(value) {
         wanted |= TABLE.calls_for[found.pattern().as_usize()];
     }
@@ -698,6 +763,16 @@ mod tests {
     }
 
     #[test]
+    fn statements_written_in_hex_are_read() {
+        // `select @@version` in UTF-16, and `waitfor delay '0:0:5'` as bytes
+        assert!(hex_statement(b"0x730065006c00650063007400200040004000760065007200730069006f006e00"));
+        assert!(hex_statement(b"declare @s varchar(99) set @s=0x77616974666f722064656c61792027303a303a3527 exec(@s)"));
+        for ordinary in ["0xFF00AA", "0xdeadbeefcafebabe0123456789abcdef", "color 0x1a2b3c4d5e6f7a8b9c", "sha 0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "/cr/v/c01/240620xc708b0fde394ac40403f.js"] {
+            assert!(!hex_statement(ordinary.as_bytes()), "{ordinary}");
+        }
+    }
+
+    #[test]
     fn constructs_are_found_and_ordinary_text_is_not() {
         let name = |value: &str| construct(value.as_bytes()).map(|(name, _, _)| name);
         for (value, expected) in [
@@ -739,10 +814,63 @@ mod tests {
             ("*)(uid=*))(|(uid=*", "ldap_filter"),
             ("admin)(&(password=*))", "ldap_filter"),
             (r#"{"$ne":null}"#, "nosql_operator"),
+            ("/opt/lampp/logs/access.log", "log_file"),
+            (r"c:\apache\logs\error.log", "log_file"),
+            ("/var/log/messages", "log_file"),
+            ("/proc/net/arp", "system_path"),
+            ("/etc/hostname", "system_path"),
+            ("c:WINDOWS/system32/", "system_path"),
+            ("C:/inetpub/wwwroot/global.asa", "system_path"),
+            ("/.netrc", "home_dotfile"),
+            ("../../.bash_history", "home_dotfile"),
+            ("web.config", "secret_config"),
+            ("../conf/tomcat-users.xml", "secret_config"),
+            ("\u{2025}\u{fe68}\u{2025}\u{fe68}etc\u{fe68}passwd", "encoded_traversal"),
+            ("%c0%ae%c0%ae/etc/passwd", "encoded_traversal"),
+            ("..%c1%9c..%c1%9cwindows", "encoded_traversal"),
+            ("0x2e0x2e\\0x2e0x2e\\boot.ini", "encoded_traversal"),
+            ("1;--sp_password", "sql_log_evasion"),
+            ("exec master..xp_dirtree '//x.example/a'", "sql_procedure_call"),
+            ("PRINT @@version", "sql_variable_output"),
+            (" or username like char(37);", "sql_quote_from_code"),
+            ("' grant connect to name; grant resource to name; --", "sql_privilege"),
+            ("'create user name identified by 'pass123' --", "sql_privilege"),
+            ("1 OR x=x--", "sql_tautology"),
+            ("' or true--", "sql_tautology"),
+            ("admin)(&)", "ldap_true_filter"),
+            ("(|(objectclass=*))", "ldap_true_filter"),
         ] {
             assert_eq!(name(value), Some(expected), "{value}");
         }
         for ordinary in [
+            "how to use cat /etc/hosts on mac",
+            "/rest/internal/2/log/safe/error",
+            "td.doubleclick.net/../..2FflightList_253Fonds_253DLON-ALC",
+            "/etc/sni-asset/food/videos/1/19/195/1957/19574488",
+            "/etc/nologin does not exist. If /etc/nologin does exist, then its",
+            "/etc/csh.cshrc Read first by every shell.",
+            "/api/log/auth-user-events",
+            r"C:\Windows\System32\smartscreen.exe",
+            "https://ib.adnxs.com/setuid?entity=52&code=@@CRITEO_USERID@@",
+            "@@CRITEO_USERID@@",
+            "@@router/LOCATION_CHANGE",
+            "where are the apache access logs kept?",
+            "logs/2026-11-30.txt",
+            "/blog/how-we-cut-our-error-logs-in-half",
+            "windows 11 or macos",
+            "my .bashrc and .zshrc dotfiles explained",
+            "web.config vs appsettings.json in asp.net",
+            "../assets/img/logo.png",
+            "a/b/../c path normalisation",
+            "execute the plan; exec summary attached",
+            "char(10) is a newline in excel",
+            "grant access to the shared drive",
+            "dogs or cats? or both",
+            "price is true or false",
+            "search for (uid=jdoe) in the directory",
+            "email me @@ the office",
+            "0x2e is the code of a full stop",
+            "1..2 or 3..5",
             "http://localhost:3000 shows your logo in dev, is that a bug?",
             "https://shop.example/cart?a=1&b=2",
             "http://example.com/",

@@ -76,28 +76,32 @@ not allow it in a WAF.
 
 With `engine: trees`, a value the signatures found something in is scored by
 gradient-boosted trees in place of the score table. They read the table's
-score and what was found, and besides the value's shape: its characters and a
-few patterns of how attacks are put together (a command after `;` or `|`, a
-quote followed by `or`, a tag with an event handler). They never see where the
-value was or what it was called.
+score and what was found, and count how the value is built: its special
+characters and a few patterns of how attacks are put together (a command after
+`;` or `|`, a quote followed by `or`, a tag with an event handler). They never
+see where the value was or what it was called.
+
+Text added to a value can only raise what they count, and they are fitted to
+only ever rise with each count, so words wrapped around an attack cannot talk
+it down. A long value is read in overlapping 2 KB windows and the worst counts.
+An earlier version also read shares of the value (its letters, its length);
+with a paragraph around each attack it caught 19% of them.
 
 Measured the same way, and on sets neither was fitted to (CSIC 2010's normal
 traffic, READMEs, SecLists payloads in queries, forms, JSON, headers and
-cookies):
+cookies, and every held-out attack wrapped in prose):
 
 | | Score table | Trees |
 |---|---|---|
-| Ordinary requests refused, held-out sites | 0.30% | 0.18% |
-| Documentation-like text refused (paths, commands) | 28.5% | 3.9% |
-| READMEs refused | 2.39% | 1.57% |
-| Attacks caught, held out | 99.13% | 99.21% |
-| SecLists attacks caught | 90.41% | 90.58% |
-| Benchmark attacks / evasions caught | 94.4% / 94.2% | 96.5% / 98.7% |
+| Ordinary requests refused, held-out sites | 0.30% | 0.28% |
+| Documentation-like text refused (paths, commands) | 28.5% | 4.9% |
+| READMEs refused | 2.39% | 1.32% |
+| Attacks caught, held out | 99.16% | 99.17% |
+| SecLists attacks caught | 92.8% | 92.9% |
+| Attacks wrapped in 1,500 characters of prose | 96.8% | 96.2% |
+| Benchmark attacks / evasions caught | 94.4% / 94.2% | 94.9% / 96.9% |
 
-They cost about 20 µs per scored value, 5-10% more CPU for inspection. Unlike
-the score table, they can in principle be talked down: text added to a value
-changes its shape. The benchmark's padding evasions are all caught, but this
-is the newer engine and `scores` stays the default.
+They cost about 19 µs per scored value, 5-10% more CPU for inspection.
 
 To fit and measure a model yourself, see [`training/README.md`](../training/README.md).
 

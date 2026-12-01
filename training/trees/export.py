@@ -6,7 +6,7 @@ import lightgbm as lgb
 from features import DENSE_NAMES
 
 
-def main(tags, out, line=0.03):
+def main(tags, out, line=0.05):
     tags = tags.split(",")
     # one vocabulary for all: each fit's own indices are mapped onto it
     vocabs = [json.load(open(f"out/vocab-{tag}.json")) for tag in tags]

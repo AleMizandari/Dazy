@@ -1,7 +1,13 @@
 //! Gradient-boosted trees that score a value in place of the score table
 //! (`training/trees`). They read what the signatures found in the value and
 //! the score table's own score, as the table does, and besides the value's
-//! shape: its characters, and a few patterns of how attacks are put together.
+//! shape: counts of its special characters, and of a few patterns of how
+//! attacks are put together.
+//!
+//! Text added to a value can only raise every one of those, and the trees are
+//! fitted to only ever rise with each: words wrapped around an attack cannot
+//! talk it down. A long value is read in overlapping windows and the worst
+//! counts, so neither can text push an attack out of sight.
 //!
 //! The trees never see where a value was or what it was called: in the
 //! recordings they are fitted to, every attack sits in a query or body
@@ -17,10 +23,8 @@ use std::sync::LazyLock;
 
 /// The most of a value looked at, as in training.
 const LINE_LIMIT: usize = 2048;
-/// The characters counted, as a share of the value.
+/// The characters counted.
 const CHARS: &str = ";|&`$(){}[]<>'\"=/\\.-%*#!?:,@+~^_";
-/// The characters counted as such.
-const COUNTED: &str = ";|&`$<>'\"(";
 
 /// Commands that follow a shell separator in an injection.
 const SHELL_WORDS: &str = "cat|ls|id|whoami|uname|wget|curl|nc|ncat|bash|sh|zsh|python[0-9.]*|perl|php|ruby|ping|nslookup|echo|sleep|rm|chmod|chown|touch|cp|mv|tail|head|more|less|dir|type|powershell|cmd|net|ipconfig|ifconfig|netstat|ps|kill|env|set|export|base64|xxd|tftp|ftp|telnet|ssh|scp|nohup|crontab|systeminfo";
@@ -30,7 +34,8 @@ static SHAPES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     let shell_after_sep = format!(r"(?:[;|&`\n]|\$\(|\|\|)\s*(?:/[a-z/]*)?(?:{SHELL_WORDS})\b");
     [
         ("shell_after_sep", shell_after_sep.as_str()),
-        ("shell_at_start", r"^\s*(?:/[a-z/]*)?(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|python[0-9.]*|perl|php|ping|nslookup|echo|sleep|rm|powershell|cmd)\s+[-/.$a-z0-9]"),
+        // a command with an option, a path or a variable after it, anywhere
+        ("shell_command", r"\b(?:cat|wget|curl|nc|ncat|bash|sh|python[0-9.]*|perl|php|ping|nslookup|echo|sleep|rm|chmod|powershell|cmd|whoami|uname|id)\s+(?:-{1,2}[a-z]+\s+)*[-/$.~]"),
         ("shell_subst", r"\$\([^)]*\)|`[^`]+`|\$\{[a-z_]+\}"),
         ("shell_ifs", r"\$\{?ifs\}?|\$ifs"),
         ("shell_redirect", r"[0-9]?>\s*/|<\s*/|>&\s*[0-9]|/dev/(?:tcp|udp|null)"),
@@ -41,7 +46,7 @@ static SHAPES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ("sql_quote_logic", r#"['"`)]\s*(?:or|and|xor|\|\||&&)\s*['"(0-9a-z]"#),
         ("sql_union", r"\bunion\b[\s(/*]+(?:all\s+)?select\b"),
         ("sql_select_from", r"\bselect\b.+\bfrom\b"),
-        ("sql_comment_end", r"(?:--|#|/\*)\s*$"),
+        ("sql_comment", r"--(?:\s|$)|/\*|\*/"),
         ("sql_funcs", r"\b(?:sleep|benchmark|pg_sleep|waitfor\s+delay|extractvalue|updatexml|load_file|char|concat|substring|ascii|version|database|user)\s*\("),
         ("sql_stacked", r";\s*(?:select|insert|update|delete|drop|create|alter|exec|declare|shutdown)\b"),
         ("html_tag", r"<\s*/?\s*[a-z][a-z0-9]*[\s/>]"),
@@ -54,8 +59,6 @@ static SHAPES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ("ldap_filter", r"\)\s*\(\s*[|&!]|\(\s*[a-z]+\s*=\s*\*|\*\)\s*\("),
         ("xml_entity", r#"<!(?:doctype|entity)|\bsystem\s+['"]"#),
         ("serialized", r#"\bo:[0-9]+:"|rO0AB|aced0005|__proto__|constructor\s*\["#),
-        ("words", r"[a-z]{2,}"),
-        ("sentence", r"[a-z]{2,}(?: [a-z]{2,}){3,}"),
     ]
     .into_iter()
     .map(|(name, pattern)| (name, Regex::new(pattern).expect("a shape compiles")))
@@ -64,13 +67,9 @@ static SHAPES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 
 /// The names of the features computed from the value itself, in order.
 fn dense_names() -> Vec<String> {
-    let mut names: Vec<String> = ["old_score", "floor", "len", "log_len", "n_kw", "n_pat", "r_letters", "r_digits", "r_spaces", "r_other", "entropy"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    names.extend(CHARS.chars().map(|c| format!("r_{c}")));
-    names.extend(COUNTED.chars().map(|c| format!("n_{c}")));
-    names.extend(["punct_run".to_string(), "starts_alnum".to_string()]);
+    let mut names: Vec<String> = ["old_score", "n_kw", "n_pat"].iter().map(|s| s.to_string()).collect();
+    names.extend(CHARS.chars().map(|c| format!("n_{c}")));
+    names.push("punct_run".to_string());
     names.extend(SHAPES.iter().map(|(name, _)| format!("shape_{name}")));
     names
 }
@@ -175,7 +174,6 @@ impl Trees {
     /// The probability that the value is an attack.
     pub fn probability(&self, value: &Value) -> f64 {
         let mut features = vec![0.0f32; self.dense + self.vocab.len()];
-        dense(value, &mut features[..self.dense]);
         for keyword in value.keywords {
             if let Some(&i) = self.vocab.get(keyword) {
                 features[self.dense + i] = 1.0;
@@ -186,6 +184,19 @@ impl Trees {
                 features[self.dense + i] = 1.0;
             }
         }
+        // A long value is read in overlapping windows of what the trees were
+        // fitted on, and the worst counts: an attack cannot be pushed out of
+        // sight behind text, nor talked down by it (see `features.py`).
+        let mut worst = f64::NEG_INFINITY;
+        for window in windows(value.line) {
+            dense(value, window, &mut features[..self.dense]);
+            worst = worst.max(self.raw(&features));
+        }
+        1.0 / (1.0 + (-worst).exp())
+    }
+
+    /// The trees' sum for one set of features.
+    fn raw(&self, features: &[f32]) -> f64 {
         // eight trees walked side by side: each step waits on the one before,
         // and the steps of different trees can overlap
         let mut raw = 0.0;
@@ -207,7 +218,7 @@ impl Trees {
             }
             raw += at[..roots.len()].iter().map(|&leaf| self.leaves[(-leaf - 1) as usize]).sum::<f64>();
         }
-        1.0 / (1.0 + (-raw).exp())
+        raw
     }
 
     /// A probability as a score of the score table's scale, so the
@@ -225,43 +236,30 @@ impl Trees {
     }
 }
 
-/// The features of the value itself, as `features.py` computes them. Training
-/// stored them as 32-bit floats, so they are rounded the same way.
-fn dense(value: &Value, out: &mut [f32]) {
-    let line = String::from_utf8_lossy(&value.line[..value.line.len().min(LINE_LIMIT)]);
-    let chars: Vec<char> = line.chars().collect();
-    let n = chars.len().max(1) as f64;
-    let len = value.line.len() as f64;
-    let floor = if value.floor.is_finite() { value.floor } else { 99.0 };
-    let mut values = vec![value.score, floor, len, len.ln_1p(), value.keywords.len() as f64, value.patterns.len() as f64];
+/// The parts of a value read one at a time: all of it when it is short, else
+/// windows of `LINE_LIMIT` bytes, each overlapping the next by a quarter.
+fn windows(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let step = LINE_LIMIT / 4 * 3;
+    let count = if line.len() <= LINE_LIMIT { 1 } else { (line.len() - LINE_LIMIT).div_ceil(step) + 1 };
+    (0..count).map(move |i| &line[i * step..(i * step + LINE_LIMIT).min(line.len())])
+}
 
-    let letters = chars.iter().filter(|c| c.is_alphabetic()).count() as f64;
-    let digits = chars.iter().filter(|c| c.is_numeric()).count() as f64;
-    let spaces = chars.iter().filter(|&&c| c == ' ').count() as f64;
-    let other = chars.len() as f64 - letters - digits - spaces;
+/// The features of a part of the value, as `features.py` computes them; the
+/// table's score and what was found are the whole value's. Training stored
+/// them as 32-bit floats.
+fn dense(value: &Value, window: &[u8], out: &mut [f32]) {
+    let line = String::from_utf8_lossy(window);
+    let mut values = vec![value.score, value.keywords.len() as f64, value.patterns.len() as f64];
     let mut counts: HashMap<char, usize> = HashMap::new();
-    for &c in &chars {
-        *counts.entry(c).or_default() += 1;
-    }
-    let total = chars.len() as f64;
-    let entropy = if chars.is_empty() { 0.0 } else { -counts.values().map(|&k| k as f64 / total * (k as f64 / total).log2()).sum::<f64>() };
-    values.extend([letters / n, digits / n, spaces / n, other / n, entropy]);
-    let count = |c: char| *counts.get(&c).unwrap_or(&0) as f64;
-    values.extend(CHARS.chars().map(|c| count(c) / n));
-    values.extend(COUNTED.chars().map(count));
-
     let (mut run, mut best) = (0usize, 0usize);
-    for &c in &chars {
+    for c in line.chars() {
+        *counts.entry(c).or_default() += 1;
         run = if c.is_alphanumeric() || c == ' ' { 0 } else { run + 1 };
         best = best.max(run);
     }
+    values.extend(CHARS.chars().map(|c| *counts.get(&c).unwrap_or(&0) as f64));
     values.push(best as f64);
-    values.push(match line.trim_start().chars().next() {
-        Some(c) if c.is_alphanumeric() => 1.0,
-        _ => 0.0,
-    });
     values.extend(SHAPES.iter().map(|(_, shape)| shape.find_iter(&line).count() as f64));
-
     for (slot, v) in out.iter_mut().zip(values) {
         *slot = v as f32;
     }
@@ -273,7 +271,7 @@ mod tests {
 
     #[test]
     fn shapes_compile_and_names_match_the_count() {
-        assert_eq!(dense_names().len(), 11 + CHARS.chars().count() + COUNTED.chars().count() + 2 + SHAPES.len());
+        assert_eq!(dense_names().len(), 3 + CHARS.chars().count() + 1 + SHAPES.len());
     }
 
     #[test]
@@ -320,6 +318,19 @@ mod tests {
     }
 
     #[test]
+    fn long_values_are_read_in_overlapping_windows() {
+        assert_eq!(windows(&[b'a'; 100]).count(), 1);
+        assert_eq!(windows(&[b'a'; LINE_LIMIT]).count(), 1);
+        let long = vec![b'a'; LINE_LIMIT * 3];
+        let parts: Vec<&[u8]> = windows(&long).collect();
+        assert!(parts.iter().all(|w| w.len() <= LINE_LIMIT));
+        // every stretch of a window's length lies whole in one of them
+        let step = LINE_LIMIT / 4 * 3;
+        assert_eq!(parts.len(), (long.len() - LINE_LIMIT).div_ceil(step) + 1);
+        assert_eq!(parts.last().unwrap().as_ptr() as usize + parts.last().unwrap().len(), long.as_ptr() as usize + long.len());
+    }
+
+    #[test]
     fn the_line_is_a_score_of_three_and_one_half_of_six() {
         let trees = Trees { version: String::new(), line: 0.03, vocab: HashMap::new(), dense: 0, nodes: Vec::new(), leaves: Vec::new(), roots: Vec::new() };
         assert!(trees.score(0.0299) < 3.0);
@@ -359,7 +370,8 @@ mod timing {
         let t = std::time::Instant::now();
         let mut features = vec![0.0f32; trees.dense];
         for i in 0..n {
-            dense(&value(&lines[i % lines.len()], &keywords, &patterns), &mut features);
+            let line = &lines[i % lines.len()];
+            dense(&value(line, &keywords, &patterns), line, &mut features);
         }
         let features_time = t.elapsed() / n as u32;
         let t = std::time::Instant::now();

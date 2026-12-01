@@ -584,6 +584,8 @@ impl Sink<'_> {
         self.anywhere(value, decoded.as_deref(), location, named);
         if let Some(construct) = extra::sql_construct(value).or_else(|| decoded.as_deref().and_then(extra::sql_construct)) {
             self.report_certain(location, named, construct, "SQL Injection", SQL_CONSTRUCT_SCORE);
+        } else if extra::hex_statement(value) || decoded.as_deref().is_some_and(extra::hex_statement) {
+            self.report_certain(location, named, "sql_hex_statement", "SQL Injection", SQL_CONSTRUCT_SCORE);
         }
         self.constructs(value, decoded.as_deref(), location, named);
         // what MySQL would run, scanned like the value itself
@@ -600,7 +602,8 @@ impl Sink<'_> {
             let text = decoded.unwrap_or(value);
             let in_path = || extra::addresses_in_path(text).find_map(extra::construct).filter(|_| location == "url");
             let decoded = decoded.filter(|decoded| *decoded != value);
-            if let Some((name, kind, score)) = extra::construct(value).or_else(|| decoded.and_then(extra::construct)).or_else(in_path) {
+            let found = extra::construct(value).or_else(|| decoded.and_then(extra::construct)).or_else(in_path);
+            if let Some((name, kind, score)) = found.filter(|(name, _, _)| location != "url" || !extra::ONLY_IN_PARAMETERS.contains(name)) {
                 self.report_certain(location, named, name, kind, score);
             }
         }

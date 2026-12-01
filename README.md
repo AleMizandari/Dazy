@@ -95,17 +95,19 @@ scores on top of them:
 - per-site learning adapts to each site's own traffic while it runs.
 
 A second engine, `waap.engine: trees`, scores what the signatures find with
-gradient-boosted trees (LightGBM, run in Rust) that also read the value's
-shape: a command after `;`, a quote followed by `or`, a tag with an event
-handler. It costs about 20 µs per suspicious value.
+gradient-boosted trees (LightGBM, run in Rust) that also count how the value is
+built: a command after `;`, a quote followed by `or`, a tag with an event
+handler. Adding text to a value can only raise what they count, and they are
+fitted to only ever rise with it, so an attack wrapped in harmless words is not
+talked down. They cost about 19 µs per suspicious value.
 
 Measured on the held-out requests (14,758 attacks, 198,746 ordinary requests),
 at medium sensitivity:
 
 | Model | Attacks caught | Ordinary requests refused |
 |---|---|---|
-| **Dazy, trees** | 99.21% | **0.18%** |
-| Dazy, scores | 99.13% | 0.30% |
+| **Dazy, trees** | 99.17% | **0.28%** |
+| Dazy, scores | 99.16% | 0.30% |
 | open-appsec advanced | 99.36% | 0.42% |
 | open-appsec basic | 99.09% | 15.94% |
 
@@ -113,20 +115,26 @@ Dazy's models were fitted on other parts of the same dataset, so this test
 favours them. The open-appsec advanced model was only measured, not used: its
 licence does not allow it in a WAF.
 
+The dataset also records requests a site never receives itself, to other
+companies' domains. Counting only requests to each site's own domain, with
+`waap.monitoring: [dynatrace, tealeaf]` set for the monitoring tools the sites
+use, the trees refuse **0.084%** of held-out ordinary requests (the scores
+0.137%): about 1 in 1,200.
+
 On data from sources neither engine was fitted to:
 
 | Test set | Scores | Trees |
 |---|---|---|
-| SecLists attacks in queries, forms, JSON, headers and cookies (3,494) | 90.4% caught | 90.6% caught |
-| Hand-written attacks / evasions (2,178 / 621) | 94.4% / 94.2% caught | 96.5% / 98.7% caught |
-| Documentation-like text: relative paths, shell commands (6,400) | 28.5% refused | 3.9% refused |
-| READMEs (10,000) | 2.4% refused | 1.6% refused |
+| SecLists attacks in queries, forms, JSON, headers and cookies (3,494) | 92.8% caught | 92.9% caught |
+| Attacks padded with 1,500 characters of prose (22,901) | 96.8% caught | 96.2% caught |
+| Hand-written attacks / evasions (2,178 / 621) | 94.4% / 94.2% caught | 94.9% / 96.9% caught |
+| Documentation-like text: relative paths, shell commands (6,400) | 28.5% refused | 4.9% refused |
+| READMEs (10,000) | 2.4% refused | 1.3% refused |
 | CSIC 2010 normal traffic (36,000) | 0% refused | 0% refused |
-| Hard ordinary requests: SQL, code and commands as text (123) | 16% refused | 20% refused |
+| Hard ordinary requests: SQL, code and commands as text (123) | 16% refused | 16% refused |
 
-The trees are not yet the default: unlike the score table, padding a value
-with harmless text can lower their score. How they were fitted and tested is
-in [`training/README.md`](training/README.md).
+How the trees were fitted and tested is in
+[`training/README.md`](training/README.md).
 
 ## Battle tested
 

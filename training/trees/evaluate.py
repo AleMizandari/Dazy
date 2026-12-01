@@ -33,14 +33,14 @@ def main(tags):
             sets[f"FRESH {folder}"].append(r)
 
     probs = {tag: (np.load(f"out/prob-{tag}.npy"), json.load(open(f"out/line-{tag}.json"))["half"]) for tag in tags}
-    print(f"{'':32} {'n':>7} {'score table':>12} | {'trees, rule line (min..max)':>30} | {'trees, line 0.03 (min..max)':>30}")
+    print(f"{'':32} {'n':>7} {'score table':>12} | {'trees, rule line (min..max)':>30} | {'trees, line 0.05 (min..max)':>30}")
     order = sorted(sets, key=lambda s: (not s.startswith("held"), not s.startswith("bench"), s.startswith("  "), s))
     for name in order:
         rs = sets[name]
         attack = rs[0]["attack"]
         old = np.mean([r["threat"] >= MEDIUM for r in rs]) * 100
         rule = [np.mean(train.refused(rs, prob, line)) * 100 for prob, line in probs.values()]
-        fixed = [np.mean(train.refused(rs, prob, 0.03)) * 100 for prob, _ in probs.values()]
+        fixed = [np.mean(train.refused(rs, prob, 0.05)) * 100 for prob, _ in probs.values()]
         what = "caught" if attack else "refused"
         cell = lambda xs: f"{np.mean(xs):7.2f}% ({min(xs):.2f}..{max(xs):.2f})"
         print(f"{name + ' ' + what:32} {len(rs):>7} {old:11.2f}% | {cell(rule):>30} | {cell(fixed):>30}")

@@ -141,7 +141,9 @@ def main():
     print(f"fitting to {len(ti)} rows ({int(ty.sum())} attack), stopping on {len(vi)}", flush=True)
 
     params = dict(objective="binary", learning_rate=0.05, num_leaves=31, max_depth=8, min_data_in_leaf=20,
-                  feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, lambda_l2=1.0, verbose=-1, num_threads=12, seed=seed)
+                  feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, lambda_l2=1.0, verbose=-1, num_threads=12, seed=seed,
+                  # more of anything never makes a value look less like an attack
+                  monotone_constraints=[1] * X.shape[1], monotone_constraints_method="advanced")
     train = lgb.Dataset(X[ti], ty, weight=tw)
     valid = lgb.Dataset(X[vi], vy, weight=vw, reference=train)
     t = time.time()

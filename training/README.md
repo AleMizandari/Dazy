@@ -137,7 +137,9 @@ From the repository's root:
     cd training/trees
     for s in 101 102 103 104 105; do .venv/bin/python train.py --docs-weight=0.1 --seed=$s; done
     .venv/bin/python evaluate.py w0.1-s101 w0.1-s102 w0.1-s103 w0.1-s104 w0.1-s105
-    .venv/bin/python export.py w0.1-s101,w0.1-s102,w0.1-s103,w0.1-s104,w0.1-s105 ../models/waap-trees.json
+    .venv/bin/python export.py w0.1-s101,w0.1-s102,w0.1-s103,w0.1-s104,w0.1-s105 ../models/waap-trees.json 0.05
+    # every held-out attack wrapped in prose: the trees must hold as the table does
+    .venv/bin/python pad.py ../data/padded
     cd ../..
     # the Rust engine with them gives the same counts
     $W score $M --trees=training/models/waap-trees.json --legit $D/fresh/sets/csic $D/fresh/sets/readmes --attacks $D/fresh/sets/seclists
@@ -153,8 +155,17 @@ What was learned getting there:
   `q` (`patt`, the benchmark), so given the name, the trees learned the name.
 - Without the doc requests the trees refuse 37% of documentation-like text,
   more than the score table. The recorded sites have almost none of it.
-- The line (0.03) is fixed. Chosen anew from the validation sites, as "half
-  the score table's false alarms", it ranged from 0.008 to 0.93 over five fits:
+- Nothing a value's text can dilute is a feature. Shares of the value (its
+  letters, its spaces), its length, its entropy and its count of words made
+  the trees refuse fewer ordinary requests, and let a paragraph of prose
+  around an attack take them from catching 98% of attacks to 19%. Every
+  feature now only grows as text is added (counts, not shares), and LightGBM's
+  monotone constraints keep each from ever lowering the score. Run
+  `waf-train score MODEL --trees=FILE --attacks data/padded/1500` after any
+  change to the features.
+- The line (0.05) is fixed. Chosen anew from the validation sites, as "half
+  the score table's false alarms", it ranged from 0.008 to 0.93 over five fits
+  of the first features:
   a few hundred refusals decide it.
 - Most attacks both engines miss on fresh data have no value the signatures
   find anything in: no scorer catches those.
