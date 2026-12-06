@@ -176,6 +176,8 @@ pub struct ServerSection {
     pub grace_period_seconds: u64,
     pub graceful_shutdown_timeout_seconds: u64,
     pub pid_file: Option<String>,
+    /// Where a new instance takes the listening sockets over from this one.
+    pub upgrade_sock: Option<String>,
     pub error_log: Option<String>,
     /// Drop privileges to this user/group after binding (daemon mode only).
     pub user: Option<String>,
@@ -194,6 +196,7 @@ impl Default for ServerSection {
             grace_period_seconds: 10,
             graceful_shutdown_timeout_seconds: 10,
             pid_file: None,
+            upgrade_sock: None,
             error_log: None,
             user: None,
             group: None,

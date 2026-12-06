@@ -161,6 +161,9 @@ set -a; . ./.env; set +a
 ./target/release/waf-proxy -c config/waf.yaml
 ```
 
+On a server, `dazy install` runs it as a service, tunes the kernel and upgrades
+without dropping connections: see [Deployment](docs/deployment.md).
+
 The browser sensor is built separately:
 
 ```sh
@@ -184,6 +187,7 @@ protection, and operations.
 ## Layout
 
 ```
+crates/dazy/       the installer: service, upgrades, kernel tuning
 crates/proxy/      the binary: Pingora, TLS, routing, config, actions
 crates/security/   fingerprints, IP reputation, sensor, behaviour, bot score, challenges
 crates/shield/     DDoS protection

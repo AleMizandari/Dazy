@@ -6,7 +6,7 @@
 //! whatever the firewall has not caught up with, it still refuses.
 //!
 //! The proxy keeps a table of its own, made afresh at start and removed at
-//! shutdown; only its listening ports are filtered, so a ban never reaches
+//! shutdown, unless a newer instance has made it again by then; only its listening ports are filtered, so a ban never reaches
 //! anything else on the machine (SSH included). Needs the `nft` command and
 //! CAP_NET_ADMIN.
 
@@ -63,7 +63,7 @@ fn set_of(addr: IpAddr, prefix: u8) -> Option<(&'static str, String)> {
 
 /// Makes the table afresh: its sets of banned addresses and networks, and the
 /// chain that drops what comes from them to `ports`.
-fn setup_script(table: &str, ports: &[u16]) -> String {
+fn setup_script(table: &str, chain: &str, ports: &[u16]) -> String {
     let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
     format!(
         "add table inet {table}\n\
@@ -71,7 +71,7 @@ fn setup_script(table: &str, ports: &[u16]) -> String {
          table inet {table} {{\n\
          \tset a4 {{ type ipv4_addr; flags timeout; }}\n\
          \tset c6 {{ type ipv6_addr; flags timeout; }}\n\
-         \tchain banned {{\n\
+         \tchain {chain} {{\n\
          \t\ttype filter hook prerouting priority raw; policy accept;\n\
          \t\ttcp dport != {{ {ports} }} accept\n\
          \t\tip saddr @a4 counter drop\n\
@@ -132,7 +132,8 @@ impl Firewall {
 impl BackgroundService for Firewall {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let table = &self.cfg.table;
-        if let Err(e) = self.apply(setup_script(table, &self.ports)).await {
+        let chain = format!("banned_{}", std::process::id());
+        if let Err(e) = self.apply(setup_script(table, &chain, &self.ports)).await {
             warn!("firewall: off, the table could not be made ({e}); the shield refuses banned clients itself");
             return;
         }
@@ -171,8 +172,9 @@ impl BackgroundService for Firewall {
                 summed = Instant::now();
             }
         }
-        if let Err(e) = self.apply(format!("delete table inet {table}\n")).await {
-            warn!("firewall: table inet {table} not removed: {e}");
+        // one transaction: it fails, and removes nothing, when the chain is another instance's
+        if let Err(e) = self.apply(format!("flush chain inet {table} {chain}\ndelete table inet {table}\n")).await {
+            info!("firewall: table inet {table} left in place: {e}");
         }
     }
 }
@@ -187,7 +189,8 @@ mod tests {
 
     #[test]
     fn the_table_filters_only_the_proxy_s_ports() {
-        let script = setup_script("waf", &[80, 443]);
+        let script = setup_script("waf", "banned_7", &[80, 443]);
+        assert!(script.contains("chain banned_7 {"));
         assert!(script.starts_with("add table inet waf\ndelete table inet waf\ntable inet waf {"));
         assert!(script.contains("tcp dport != { 80, 443 } accept"));
         assert!(script.contains("type filter hook prerouting priority raw; policy accept;"));

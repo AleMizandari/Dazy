@@ -5,6 +5,7 @@ server:
   work_stealing: true
   upstream_keepalive_pool_size: 4096
   access_log: false         # a text line per request in the process log; slow, for debugging (see `events`)
+  # upgrade_sock: /run/dazy/upgrade.sock   # where `--upgrade` takes the sockets over
   # user: nobody            # drop privileges after binding :80/:443 (with --daemon)
   # group: nogroup
 
@@ -248,6 +249,7 @@ cache:
 #     POST /cache/development {"host": "example.com", "minutes": 30} at most 1440
 #     POST /cache/development {"host": "example.com", "minutes": 0}  off
 #     GET  /cache/development                                         what is on
+# `GET /health` needs no token and says only that the proxy is alive.
 # admin:
 #   listen: "127.0.0.1:9900"          # keep it on a private address
 #   token_env: WAF_ADMIN_TOKEN        # at least 16 characters

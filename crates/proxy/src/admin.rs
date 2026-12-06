@@ -1,5 +1,6 @@
-//! The admin listener: operating the proxy from outside it. For now, the cache:
+//! The admin listener: operating the proxy from outside it.
 //!
+//!     GET  /health                         alive, version, uptime; no token
 //!     GET  /cache                          what each tier holds
 //!     POST /cache/purge {"url": "https://shop.example/a.css"}
 //!     POST /cache/purge {"url": "shop.example/a.css"}      http and https
@@ -16,8 +17,8 @@
 //! A URL is matched the way the cache keys it: with the query as the site's
 //! `cache.query` setting keeps it (none for `ignore`). Tags are the ones the
 //! origin sent in `Cache-Tag`, matched without regard to case. Development
-//! mode is for the whole site any of whose hosts is named. Every request
-//! carries `Authorization: Bearer <token>`.
+//! mode is for the whole site any of whose hosts is named. Every request but
+//! `/health` carries `Authorization: Bearer <token>`.
 
 use async_trait::async_trait;
 use http::{Response, StatusCode};
@@ -37,6 +38,7 @@ const MAX_NAMES: usize = 100;
 
 pub struct Admin {
     pub token: String,
+    pub started: Instant,
     pub cache: Option<CacheAdmin>,
 }
 
@@ -167,6 +169,9 @@ async fn json_body<T: serde::de::DeserializeOwned>(session: &mut ServerSession) 
 #[async_trait]
 impl ServeHttp for Admin {
     async fn response(&self, session: &mut ServerSession) -> Response<Vec<u8>> {
+        if session.req_header().uri.path() == "/health" {
+            return reply(StatusCode::OK, json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "uptime_secs": self.started.elapsed().as_secs()}));
+        }
         if !self.authorized(session) {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "missing or wrong token"}));
         }

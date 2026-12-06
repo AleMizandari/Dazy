@@ -3,6 +3,7 @@
 | Page | What it covers |
 |---|---|
 | [Getting started](getting-started.md) | Build, configure and run Dazy, and keep it running |
+| [Deployment](deployment.md) | Installing on a server with `dazy`: service, upgrades without downtime, kernel tuning |
 | [IP reputation](ip-reputation.md) | Setting up the ipgeolocation.io key for address reputation |
 | [Bot detection](bot-detection.md) | Fingerprints, the browser sensor, behaviour, and the bot score |
 | [Challenges](challenges.md) | The check page, proof of work, and how difficulty is set |

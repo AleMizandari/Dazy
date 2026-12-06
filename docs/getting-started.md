@@ -59,32 +59,8 @@ set -a; . ./.env; set +a                           # load the secrets
 
 ## As a service
 
-A systemd unit, with the secrets in a root-only file:
-
-```ini
-[Unit]
-Description=Dazy
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=dazy
-Group=dazy
-WorkingDirectory=/opt/dazy
-EnvironmentFile=/etc/dazy/env
-ExecStart=/opt/dazy/waf-proxy -c /etc/dazy/waf.yaml
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
-LimitNOFILE=1048576
-Restart=always
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`CAP_NET_BIND_SERVICE` lets it bind ports 80 and 443, and `CAP_NET_ADMIN` lets
-the shield put bans in nftables. `/etc/dazy/env` holds the same lines as
-`.env`; make it readable by root only (`chmod 600`).
+`dazy install` sets Dazy up as a systemd service, tunes the kernel, and
+upgrades without dropping connections: see [Deployment](deployment.md).
 
 Rules are reloaded when the rules file changes, without a restart. Other
 config changes need a restart.

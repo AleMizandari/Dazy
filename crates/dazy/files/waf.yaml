@@ -1,0 +1,40 @@
+# Dazy's configuration, written by `dazy install`. Every option is explained in
+# https://github.com/AleMizandari/Dazy/blob/development/config/waf.example.yaml
+# After a change: `dazy reload`.
+
+server:
+  upgrade_sock: /run/dazy/upgrade.sock
+
+listeners:
+  http: ["0.0.0.0:80"]
+  # https: ["0.0.0.0:443"]            # needs `tls` on a site below
+
+waap:
+  model: model/waap.data
+  engine: trees
+  trees: model/waap-trees.json
+  mode: prevent
+  learning:
+    enabled: true
+    state_file: /var/lib/dazy/waap-learning.json
+
+cache:
+  disk:
+    path: /var/cache/dazy
+    size_gb: 10
+
+firewall: {}
+
+admin:
+  listen: "127.0.0.1:9900"
+
+events:
+  dir: /var/lib/dazy/events
+
+sites:
+  - hosts: ["example.com"]
+    default: true
+    upstreams: ["127.0.0.1:8080"]
+    # tls:
+    #   cert: /etc/dazy/certs/example.com/fullchain.pem
+    #   key: /etc/dazy/certs/example.com/privkey.pem

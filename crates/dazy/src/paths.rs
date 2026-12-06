@@ -1,0 +1,19 @@
+pub const ROOT: &str = "/opt/dazy";
+pub const RELEASES: &str = "/opt/dazy/releases";
+pub const PREVIOUS: &str = "/opt/dazy/previous";
+pub const ETC: &str = "/etc/dazy";
+pub const CONFIG: &str = "/etc/dazy/waf.yaml";
+pub const ENV: &str = "/etc/dazy/env";
+pub const STATE: &str = "/var/lib/dazy";
+pub const CACHE: &str = "/var/cache/dazy";
+pub const RUN: &str = "/run/dazy";
+pub const UPGRADE_SOCK: &str = "/run/dazy/upgrade.sock";
+pub const CLI: &str = "/usr/local/bin/dazy";
+pub const USER: &str = "dazy";
+
+pub const SYSCTL: &str = "/etc/sysctl.d/90-dazy.conf";
+pub const SYSCTL_BEFORE: &str = "/var/lib/dazy/sysctl.before";
+pub const MODULES: &str = "/etc/modules-load.d/dazy.conf";
+pub const TMPFILES: &str = "/etc/tmpfiles.d/dazy.conf";
+pub const PROXY_UNIT: &str = "/etc/systemd/system/dazy@.service";
+pub const TUNE_UNIT: &str = "/etc/systemd/system/dazy-tune.service";

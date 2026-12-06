@@ -11,6 +11,7 @@ mod hostmap;
 mod logger;
 mod proxy;
 mod services;
+mod systemd;
 mod tls;
 mod uploads;
 mod waap;
@@ -102,6 +103,9 @@ fn server_conf(cfg: &Config) -> ServerConf {
     conf.group = s.group.clone();
     if let Some(pid_file) = &s.pid_file {
         conf.pid_file = pid_file.clone();
+    }
+    if let Some(upgrade_sock) = &s.upgrade_sock {
+        conf.upgrade_sock = upgrade_sock.clone();
     }
     conf
 }
@@ -457,18 +461,20 @@ fn run(cli: Cli) -> Result<(), String> {
         cfg.listeners.https,
         cfg.sites.len()
     );
-    server.add_service(service);
+    let listening = server.add_service(service);
     if let Some(ac) = &cfg.admin {
         let token = std::env::var(&ac.token_env).unwrap_or_default();
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        let app = admin::Admin { token, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
+        let app = admin::Admin { token, started: std::time::Instant::now(), cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);
         server.add_service(admin);
     }
+    // ready is said once the listeners are bound
+    server.add_service(background_service("systemd", systemd::Notifier)).add_dependency(&listening);
     server.run_forever();
 }
 

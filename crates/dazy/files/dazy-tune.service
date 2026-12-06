@@ -1,0 +1,11 @@
+[Unit]
+Description=Dazy kernel and network card tuning
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dazy tune
+
+[Install]
+WantedBy=multi-user.target
