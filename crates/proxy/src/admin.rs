@@ -3,6 +3,7 @@
 //!     GET  /health                         alive, version, uptime; no token
 //!     GET  /fleet                          this server and the others, and which are connected
 //!     POST /fleet/leave                    tells the others this server is leaving
+//!     POST /fleet/remove {"id": "…"}       takes another server out of the fleet
 //!     GET  /cache                          what each tier holds
 //!     POST /cache/purge {"url": "https://shop.example/a.css"}
 //!     POST /cache/purge {"url": "shop.example/a.css"}      http and https
@@ -72,6 +73,12 @@ struct Development {
     host: String,
     /// Left out: three hours. Zero: off.
     minutes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remove {
+    id: String,
 }
 
 fn reply(status: StatusCode, body: serde_json::Value) -> Response<Vec<u8>> {
@@ -144,7 +151,7 @@ impl Admin {
         reply(StatusCode::OK, json!({"purged": purged}))
     }
 
-    fn fleet(&self, method: &str, path: &str) -> Response<Vec<u8>> {
+    async fn fleet(&self, method: &str, path: &str, session: &mut ServerSession) -> Response<Vec<u8>> {
         let Some(fleet) = &self.fleet else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "this server is in no fleet"}));
         };
@@ -156,11 +163,23 @@ impl Admin {
                     .iter()
                     .map(|(m, connected)| json!({"id": m.id, "address": format!("{}:{}", m.addr, m.port), "left": m.left, "connected": connected}))
                     .collect();
-                reply(StatusCode::OK, json!({"id": status.id, "members": members}))
+                let c = status.counts;
+                let counts = json!({
+                    "bans_sent": c.bans_sent, "bans_received": c.bans_received, "bans_over_limit": c.bans_over_limit,
+                    "lookups_asked": c.lookups_asked, "lookups_answered": c.lookups_answered, "messages_dropped": c.messages_dropped,
+                });
+                reply(StatusCode::OK, json!({"id": status.id, "members": members, "counts": counts}))
             }
             ("POST", "/fleet/leave") => match fleet.leave() {
                 Ok(()) => reply(StatusCode::OK, json!({"left": true})),
                 Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+            },
+            ("POST", "/fleet/remove") => match json_body::<Remove>(session).await {
+                Ok(request) => match fleet.remove(&request.id) {
+                    Ok(()) => reply(StatusCode::OK, json!({"removed": request.id})),
+                    Err(e) => reply(StatusCode::NOT_FOUND, json!({"error": e})),
+                },
+                Err(refused) => *refused,
             },
             _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),
         }
@@ -203,7 +222,7 @@ impl ServeHttp for Admin {
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_string();
         if path.starts_with("/fleet") {
-            return self.fleet(method.as_str(), &path);
+            return self.fleet(method.as_str(), &path, session).await;
         }
         let Some(cache) = &self.cache else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "the cache is off"}));

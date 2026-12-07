@@ -21,6 +21,14 @@ pub fn server_name(id: &str) -> String {
     format!("{id}.fleet.dazy")
 }
 
+/// Whether `cert`, already checked against the authority, was issued to server `id`.
+pub fn certifies(cert: &CertificateDer, id: &str) -> bool {
+    let (Ok(cert), Ok(name)) = (webpki::EndEntityCert::try_from(cert), ServerName::try_from(server_name(id))) else {
+        return false;
+    };
+    cert.verify_is_valid_for_subject_name(&name).is_ok()
+}
+
 #[derive(Clone)]
 pub struct Authority {
     pub cert: String,
@@ -155,5 +163,19 @@ impl ServerCertVerifier for PinnedAuthority {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_names_one_server() {
+        let authority = Authority::create().unwrap();
+        let issued = authority.issue("0123456789abcdef").unwrap();
+        let cert = der(&issued.cert).unwrap();
+        assert!(certifies(&cert, "0123456789abcdef"));
+        assert!(!certifies(&cert, "fedcba9876543210"));
     }
 }

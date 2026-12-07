@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{split, AsyncRead, AsyncWrite, ReadHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::time::{interval, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
@@ -27,6 +27,7 @@ const SHARE_EVERY: Duration = Duration::from_millis(250);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const ASK_FOR: Duration = Duration::from_millis(300);
 const PING_EVERY: Duration = Duration::from_secs(10);
+const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// Silence after which a connection is taken for dead.
 const SILENCE: Duration = Duration::from_secs(35);
 /// Connections not yet known to be from a member, at once.
@@ -66,6 +67,46 @@ pub trait Host: Send + Sync + 'static {
 pub struct Status {
     pub id: String,
     pub members: Vec<(Member, bool)>,
+    pub counts: Counts,
+}
+
+/// What the fleet has done since this server started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub bans_sent: u64,
+    pub bans_received: u64,
+    pub bans_over_limit: u64,
+    pub lookups_asked: u64,
+    pub lookups_answered: u64,
+    pub messages_dropped: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    bans_sent: AtomicU64,
+    bans_received: AtomicU64,
+    bans_over_limit: AtomicU64,
+    lookups_asked: AtomicU64,
+    lookups_answered: AtomicU64,
+    messages_dropped: AtomicU64,
+}
+
+impl Counters {
+    fn add(counter: &AtomicU64, n: usize) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> Counts {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Counts {
+            bans_sent: read(&self.bans_sent),
+            bans_received: read(&self.bans_received),
+            bans_over_limit: read(&self.bans_over_limit),
+            lookups_asked: read(&self.lookups_asked),
+            lookups_answered: read(&self.lookups_answered),
+            messages_dropped: read(&self.messages_dropped),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -88,12 +129,17 @@ struct Inner {
     serial: AtomicU64,
     strangers: Semaphore,
     stopping: watch::Sender<bool>,
+    /// The member list to be written to disk, off the connections' threads.
+    unsaved: watch::Sender<Vec<Member>>,
+    counters: Counters,
 }
 
 #[derive(Clone)]
 struct Link {
     serial: u64,
     queue: mpsc::Sender<Message>,
+    /// Ends the connection.
+    close: Arc<Notify>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,10 +177,12 @@ impl Fleet {
         let identity = store.identity()?;
         let acceptor = TlsAcceptor::from(Arc::new(identity::server_config(&identity, &authority)?));
         let connector = TlsConnector::from(Arc::new(identity::client_config(&identity, &authority)?));
+        let members = store.members()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 id: store.node()?.id,
-                members: Mutex::new(store.members()?),
+                unsaved: watch::Sender::new(members.clone()),
+                members: Mutex::new(members),
                 store,
                 port,
                 authority,
@@ -147,6 +195,7 @@ impl Fleet {
                 serial: AtomicU64::new(1),
                 strangers: Semaphore::new(STRANGERS),
                 stopping: watch::Sender::new(false),
+                counters: Counters::default(),
             }),
         })
     }
@@ -159,7 +208,7 @@ impl Fleet {
         let links = self.inner.links.lock().expect("links");
         let members = self.inner.members.lock().expect("members");
         let members = members.iter().filter(|m| m.id != self.inner.id).map(|m| (m.clone(), links.contains_key(&m.id))).collect();
-        Status { id: self.inner.id.clone(), members }
+        Status { id: self.inner.id.clone(), members, counts: self.inner.counters.read() }
     }
 
     pub async fn run(&self, listen: SocketAddr, mut shutdown: watch::Receiver<bool>) {
@@ -168,7 +217,9 @@ impl Fleet {
             Err(e) => return warn!("fleet: off, cannot listen on {listen}: {e}"),
         };
         info!("fleet: server {} on {listen}, {} other server(s) known", self.inner.id, self.others().len());
-        let (mut dial, mut share) = (interval(DIAL_EVERY), interval(SHARE_EVERY));
+        tokio::spawn(save_members(self.inner.store.clone(), self.inner.unsaved.subscribe()));
+        let (mut dial, mut share, mut report) = (interval(DIAL_EVERY), interval(SHARE_EVERY), interval(REPORT_EVERY));
+        let mut reported = self.inner.counters.read();
         loop {
             tokio::select! {
                 accepted = listener.accept() => if let Ok((stream, peer)) = accepted {
@@ -177,6 +228,7 @@ impl Fleet {
                 },
                 _ = dial.tick() => self.dial_missing(),
                 _ = share.tick() => self.share_bans(),
+                _ = report.tick() => reported = self.report(reported),
                 _ = shutdown.changed() => break,
             }
         }
@@ -193,8 +245,9 @@ impl Fleet {
         let query = self.inner.serial.fetch_add(1, Ordering::Relaxed);
         let (answers, mut received) = mpsc::unbounded_channel();
         self.inner.queries.lock().expect("queries").insert(query, answers);
+        Counters::add(&self.inner.counters.lookups_asked, ips.len());
         for link in &links {
-            let _ = link.queue.try_send(Message::Ask { query, ips: ips.clone() });
+            self.send(link, Message::Ask { query, ips: ips.clone() });
         }
         let mut found: HashMap<IpAddr, String> = HashMap::new();
         let collect = async {
@@ -208,6 +261,7 @@ impl Fleet {
         };
         let _ = timeout(ASK_FOR, collect).await;
         self.inner.queries.lock().expect("queries").remove(&query);
+        Counters::add(&self.inner.counters.lookups_answered, found.len());
         found.into_iter().collect()
     }
 
@@ -218,19 +272,38 @@ impl Fleet {
         }
     }
 
-    /// Marks this server as gone, and tells the others.
-    pub fn leave(&self) -> Result<(), String> {
+    /// Takes a server out of the fleet, this one or another, and tells the
+    /// others. Its certificate is refused from then on.
+    pub fn remove(&self, id: &str) -> Result<(), String> {
         let members = {
             let mut members = self.inner.members.lock().expect("members");
-            match members.iter_mut().find(|m| m.id == self.inner.id) {
-                Some(me) => me.left = true,
-                None => members.push(Member { id: self.inner.id.clone(), addr: IpAddr::from([0, 0, 0, 0]), port: self.inner.port, left: true }),
+            match members.iter_mut().find(|m| m.id == id) {
+                Some(member) => member.left = true,
+                None if id == self.inner.id => members.push(Member { id: id.to_string(), addr: IpAddr::from([0, 0, 0, 0]), port: self.inner.port, left: true }),
+                None => return Err(format!("no server {id} in this fleet")),
             }
             members.clone()
         };
-        self.inner.store.save_members(&members)?;
+        self.drop_links(|link| link == id);
+        self.inner.unsaved.send_replace(members.clone());
         self.broadcast(&Message::Members(members));
         Ok(())
+    }
+
+    pub fn leave(&self) -> Result<(), String> {
+        self.remove(&self.inner.id.clone())
+    }
+
+    /// Says once a minute what went wrong in it, rather than every time.
+    fn report(&self, before: Counts) -> Counts {
+        let now = self.inner.counters.read();
+        if now.messages_dropped > before.messages_dropped {
+            warn!("fleet: {} messages to slow servers dropped in the last minute", now.messages_dropped - before.messages_dropped);
+        }
+        if now.bans_over_limit > before.bans_over_limit {
+            warn!("fleet: {} bans from other servers over their limit and not applied in the last minute", now.bans_over_limit - before.bans_over_limit);
+        }
+        now
     }
 
     fn others(&self) -> Vec<Member> {
@@ -238,20 +311,35 @@ impl Fleet {
         members.iter().filter(|m| m.id != self.inner.id && !m.left).cloned().collect()
     }
 
+    fn drop_links(&self, which: impl Fn(&str) -> bool) {
+        self.inner.links.lock().expect("links").retain(|id, link| {
+            let dropped = which(id);
+            if dropped {
+                link.close.notify_one();
+            }
+            !dropped
+        });
+    }
+
     fn links(&self) -> Vec<Link> {
         self.inner.links.lock().expect("links").values().cloned().collect()
     }
 
+    fn send(&self, link: &Link, message: Message) {
+        if link.queue.try_send(message).is_err() {
+            Counters::add(&self.inner.counters.messages_dropped, 1);
+        }
+    }
+
     fn broadcast(&self, message: &Message) {
         for link in self.links() {
-            if link.queue.try_send(message.clone()).is_err() {
-                warn!("fleet: a server is not keeping up; a message to it was dropped");
-            }
+            self.send(&link, message.clone());
         }
     }
 
     fn share_bans(&self) {
         let bans = self.inner.host.take_bans();
+        Counters::add(&self.inner.counters.bans_sent, bans.len());
         for chunk in bans.chunks(CHUNK) {
             self.broadcast(&Message::Bans(chunk.to_vec()));
         }
@@ -325,19 +413,22 @@ impl Fleet {
         let _ = stream.set_nodelay(true);
         let opening = async {
             let tls = self.inner.acceptor.accept(stream).await.ok()?;
-            let member = tls.get_ref().1.peer_certificates().is_some();
+            let cert = tls.get_ref().1.peer_certificates().and_then(|chain| chain.first()).map(|cert| cert.clone().into_owned());
             let mut tls = TlsStream::Server(tls);
             let first = wire::read(&mut tls).await.ok()?;
-            Some((tls, member, first))
+            Some((tls, cert, first))
         };
-        let Ok(Some((mut stream, member, first))) = timeout(HANDSHAKE, opening).await else { return };
+        let Ok(Some((mut stream, cert, first))) = timeout(HANDSHAKE, opening).await else { return };
         let ip = peer.ip().to_canonical();
-        match first {
-            Message::Join { secret, id, port } if !member => {
+        match (first, cert) {
+            (Message::Join { secret, id, port }, None) => {
                 let _ = timeout(HANDSHAKE, self.welcome(&mut stream, ip, secret, id, port)).await;
             }
-            Message::Hello { id, port } if member => {
+            (Message::Hello { id, port }, Some(cert)) => {
                 drop(stranger);
+                if !identity::certifies(&cert, &id) {
+                    return warn!("fleet: refused {ip}: its certificate is not for server {id}");
+                }
                 if !self.admits(&id) || wire::write(&mut stream, &self.hello()).await.is_err() {
                     return;
                 }
@@ -354,7 +445,9 @@ impl Fleet {
 
     async fn welcome<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: &mut S, ip: IpAddr, secret: [u8; 32], id: String, port: u16) {
         let fresh = crate::is_id(&id) && !self.inner.members.lock().expect("members").iter().any(|m| m.id == id) && id != self.inner.id;
-        let invited = fresh && self.inner.store.invitations(|outstanding| outstanding.redeem(&secret)).unwrap_or(false);
+        let store = self.inner.store.clone();
+        let redeem = tokio::task::spawn_blocking(move || store.invitations(|outstanding| outstanding.redeem(&secret)));
+        let invited = fresh && matches!(redeem.await, Ok(Ok(true)));
         if !invited {
             warn!("fleet: refused a server joining from {ip}: no valid invitation");
             let _ = wire::write(stream, &Message::Refused("the invitation is not valid: used, expired, or for another fleet".into())).await;
@@ -383,10 +476,8 @@ impl Fleet {
             let left: Vec<String> = members.iter().filter(|m| m.left).map(|m| m.id.clone()).collect();
             (members.clone(), left)
         };
-        self.inner.links.lock().expect("links").retain(|id, _| !left.contains(id));
-        if let Err(e) = self.inner.store.save_members(&members) {
-            warn!("fleet: {e}");
-        }
+        self.drop_links(|id| left.iter().any(|gone| gone == id));
+        self.inner.unsaved.send_replace(members.clone());
         self.broadcast(&Message::Members(members));
     }
 
@@ -410,15 +501,18 @@ impl Fleet {
                 }
             }
         });
+        let link = Link { serial, queue, close: Arc::default() };
         let members = self.inner.members.lock().expect("members").clone();
-        let _ = queue.try_send(Message::Members(members));
+        self.send(&link, Message::Members(members));
         for chunk in self.inner.host.active_bans().chunks(CHUNK) {
-            let _ = queue.try_send(Message::Bans(chunk.to_vec()));
+            self.send(&link, Message::Bans(chunk.to_vec()));
         }
         self.merge(std::slice::from_ref(&peer));
-        self.inner.links.lock().expect("links").insert(peer.id.clone(), Link { serial, queue: queue.clone() });
+        if let Some(replaced) = self.inner.links.lock().expect("links").insert(peer.id.clone(), link.clone()) {
+            replaced.close.notify_one();
+        }
         info!("fleet: connected to server {} at {}", peer.id, peer.addr);
-        self.listen(reader, &queue).await;
+        self.listen(reader, &link).await;
         let mut links = self.inner.links.lock().expect("links");
         if links.get(&peer.id).is_some_and(|link| link.serial == serial) {
             links.remove(&peer.id);
@@ -428,9 +522,8 @@ impl Fleet {
         writing.abort();
     }
 
-    async fn listen(&self, mut reader: ReadHalf<TlsStream<TcpStream>>, reply: &mpsc::Sender<Message>) {
+    async fn listen(&self, mut reader: ReadHalf<TlsStream<TcpStream>>, reply: &Link) {
         let mut budget = Budget::new();
-        let mut dropped = 0usize;
         let mut stopping = self.inner.stopping.subscribe();
         loop {
             let message = tokio::select! {
@@ -439,15 +532,16 @@ impl Fleet {
                     _ => break,
                 },
                 _ = stopping.wait_for(|stop| *stop) => break,
+                _ = reply.close.notified() => break,
             };
             match message {
                 Message::Ping => {}
                 Message::Members(list) => self.merge(&list),
-                Message::Bans(bans) => dropped += self.take_bans(bans, &mut budget),
+                Message::Bans(bans) => self.take_bans(bans, &mut budget),
                 Message::Ask { query, mut ips } => {
                     ips.truncate(MAX_IPS);
                     let found = ips.into_iter().filter_map(|ip| Some((ip, self.inner.host.known(ip)?))).collect();
-                    let _ = reply.try_send(Message::Answer { query, found });
+                    self.send(reply, Message::Answer { query, found });
                 }
                 Message::Answer { query, found } => {
                     if let Some(asker) = self.inner.queries.lock().expect("queries").get(&query) {
@@ -462,15 +556,13 @@ impl Fleet {
                 _ => break,
             }
         }
-        if dropped > 0 {
-            warn!("fleet: {dropped} bans from one server were over its limit and not applied");
-        }
     }
 
-    /// Imposes a peer's bans, but none of a fleet server and none past the budget; returns how many were dropped.
-    fn take_bans(&self, bans: Vec<Ban>, budget: &mut Budget) -> usize {
+    /// Imposes a peer's bans, but none of a fleet server and none past the budget.
+    fn take_bans(&self, bans: Vec<Ban>, budget: &mut Budget) {
         let servers: Vec<IpAddr> = self.inner.members.lock().expect("members").iter().map(|m| m.addr).collect();
-        let mut dropped = 0;
+        let counters = &self.inner.counters;
+        Counters::add(&counters.bans_received, bans.len());
         for ban in bans {
             if servers.iter().any(|server| self.inner.host.covers(ban, *server)) {
                 continue;
@@ -478,9 +570,19 @@ impl Fleet {
             if budget.take() {
                 self.inner.host.impose(ban);
             } else {
-                dropped += 1;
+                Counters::add(&counters.bans_over_limit, 1);
             }
         }
-        dropped
+    }
+}
+
+/// Writes the member list whenever it changes, the latest only.
+async fn save_members(store: Store, mut unsaved: watch::Receiver<Vec<Member>>) {
+    while unsaved.changed().await.is_ok() {
+        let members = unsaved.borrow_and_update().clone();
+        let store = store.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || store.save_members(&members)).await {
+            warn!("fleet: {e}");
+        }
     }
 }

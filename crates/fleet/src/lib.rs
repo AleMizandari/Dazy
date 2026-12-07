@@ -11,7 +11,7 @@ mod store;
 mod wire;
 
 pub use invite::Invite;
-pub use node::{Fleet, Host, Status, SHARED_ENV};
+pub use node::{Counts, Fleet, Host, Status, SHARED_ENV};
 pub use store::{Node, Store};
 pub use wire::{Ban, Member, Welcome};
 
@@ -40,8 +40,8 @@ pub fn found(store: &Store) -> Result<Node, String> {
     let authority = Authority::create()?;
     store.save_authority(&authority)?;
     store.save_identity(&authority.issue(&node.id)?)?;
-    store.save_members(&[])?;
     store.save_node(&node)?;
+    store.save_members(&[])?;
     Ok(node)
 }
 
@@ -83,6 +83,6 @@ pub fn settle(store: &Store, id: &str, invite: &Invite, inviter: SocketAddr, wel
     let members: Vec<Member> = std::iter::once(inviting).chain(others).collect();
     store.save_authority(&authority)?;
     store.save_identity(&authority.issue(id)?)?;
-    store.save_members(&members)?;
-    store.save_node(&Node { id: id.to_string() })
+    store.save_node(&Node { id: id.to_string() })?;
+    store.save_members(&members)
 }

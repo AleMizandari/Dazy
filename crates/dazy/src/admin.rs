@@ -14,10 +14,18 @@ fn token() -> Result<String, String> {
 
 /// The answer's body, if the proxy said yes.
 pub fn request(method: &str, path: &str) -> Result<String, String> {
+    send(method, path, "")
+}
+
+pub fn send(method: &str, path: &str, body: &str) -> Result<String, String> {
     let address = settings::listen_of(&settings::config()?, "admin").ok_or(format!("no admin listener in {}", paths::CONFIG))?;
     let mut stream = TcpStream::connect(&address).map_err(|e| format!("the proxy's admin listener at {address}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", token()?);
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        token()?,
+        body.len()
+    );
     stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
     let mut response = String::new();
     stream.read_to_string(&mut response).map_err(|e| e.to_string())?;

@@ -203,3 +203,63 @@ async fn a_new_instance_takes_over_while_the_old_one_still_runs() {
     let _ = old.send(true);
     eventually("the new instance to connect and catch up", || b.host.imposed.lock().unwrap().contains(&ban(10))).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_only_speaks_for_its_own_server() {
+    let mut a = Server::new();
+    waf_fleet::found(&a.store()).unwrap();
+    a.start();
+    let mut b = Server::new();
+    b.join(&a).await;
+    eventually("the link", || a.connected() == 1).await;
+
+    let mut rogue = Server::new();
+    std::fs::create_dir_all(rogue.store().dir()).unwrap();
+    for file in ["authority.pem", "authority.key", "node.pem", "node.key", "members.json"] {
+        std::fs::copy(b.store().dir().join(file), rogue.store().dir().join(file)).unwrap();
+    }
+    rogue.store().save_node(&waf_fleet::Node { id: "0000000000000000".into() }).unwrap();
+    rogue.start();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(rogue.connected(), 0, "b's certificate does not let it in as another server");
+    assert_eq!(a.connected(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_server_is_kept_out() {
+    let mut a = Server::new();
+    waf_fleet::found(&a.store()).unwrap();
+    a.start();
+    let (mut b, mut c) = (Server::new(), Server::new());
+    b.join(&a).await;
+    c.join(&a).await;
+    eventually("a full mesh", || a.connected() == 2 && b.connected() == 2 && c.connected() == 2).await;
+    let c_id = c.store().node().unwrap().id;
+    a.fleet().remove(&c_id).unwrap();
+    eventually("both others to drop it", || a.connected() == 1 && b.connected() == 1).await;
+    eventually("its connections to be closed", || c.connected() == 0).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!((a.connected(), b.connected(), c.connected()), (1, 1, 0), "it is not let back in");
+    c.host.made.lock().unwrap().push(ban(11));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!a.host.imposed.lock().unwrap().contains(&ban(11)), "and its bans are not taken");
+    assert!(a.fleet().remove("ffffffffffffffff").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_fleet_does_is_counted() {
+    let mut a = Server::new();
+    waf_fleet::found(&a.store()).unwrap();
+    a.start();
+    let mut b = Server::new();
+    b.join(&a).await;
+    eventually("the link", || a.connected() == 1).await;
+    a.host.made.lock().unwrap().extend([ban(1), ban(2)]);
+    eventually("the bans", || b.fleet().status().counts.bans_received == 2).await;
+    assert_eq!(a.fleet().status().counts.bans_sent, 2);
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    b.host.learn(ip, "0:0:DE:1:0:0");
+    a.fleet().ask(vec![ip, "203.0.113.6".parse().unwrap()]).await;
+    let counts = a.fleet().status().counts;
+    assert_eq!((counts.lookups_asked, counts.lookups_answered), (2, 1));
+}

@@ -31,8 +31,9 @@ The invitation works once, within an hour. For each further server, run
 | `dazy fleet init` | starts a fleet with this server and invites the next |
 | `dazy fleet invite` | invites another server |
 | `dazy fleet join ADDRESS TOKEN` | joins the fleet of the server that invited this one |
-| `dazy fleet status` | the other servers, and which are connected |
+| `dazy fleet status` | the other servers, which are connected, and how many bans and lookups went between them |
 | `dazy fleet leave` | leaves the fleet, and tells the others |
+| `dazy fleet remove ID` | takes another server out, such as one that was taken over |
 
 Servers connect on TCP port 7700 (`--port` to change it), which must be open
 between them. `dazy` opens it in `ufw` when that firewall is on; a provider's
@@ -62,12 +63,15 @@ A server cannot use the fleet to harm the others:
 - past a burst of 200,000, bans from one server are taken at 5,000 a second at
   most.
 
+What goes over the limit, and messages to a server too slow to take them, are
+counted (`dazy fleet status`) and logged once a minute.
+
 ## Security
 
 Every server has a certificate signed by the fleet's own authority, made at
-`dazy fleet init`. Every connection between servers is TLS 1.3 with both
-certificates checked, so nobody else can read what they say or speak for one
-of them.
+`dazy fleet init`, and naming that server's id. Every connection between
+servers is TLS 1.3 with both certificates checked, so nobody else can read
+what they say, and no server can speak for another.
 
 An invitation carries a one-time secret and the fingerprint of the fleet's
 authority. The joining server checks the fingerprint before it says anything,
@@ -77,9 +81,12 @@ connection the invitation opens, the new server receives the authority and the
 shared secrets. A connection without a certificate can do nothing but present
 an invitation, and only 8 such connections are served at a time.
 
-Any server can invite, so any server holds the authority's key: a server that
-is taken over can let others in. Remove such a server with `dazy fleet leave`
-on it, or by founding a new fleet.
+A server that leaves or is removed stays on every server's list as gone, and
+its certificate is refused from then on. Any server can invite, though, so
+any server holds the authority's key: a server that is taken over could have
+issued certificates or invitations before it was removed. After removing one,
+the safe course is a new fleet: `dazy fleet leave` everywhere, then
+`dazy fleet init` again.
 
 The fleet's files are in `/var/lib/dazy/fleet`, readable by the `dazy` user
 only.

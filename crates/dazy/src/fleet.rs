@@ -119,6 +119,21 @@ pub fn status() -> Result<(), String> {
         let state = if member["connected"] == true { "connected" } else { "not connected" };
         println!("{}  {:<24} {state}", member["id"].as_str().unwrap_or("?"), member["address"].as_str().unwrap_or("?"));
     }
+    let counts = &status["counts"];
+    let count = |name: &str| counts[name].as_u64().unwrap_or(0);
+    println!("\nsince this server started:");
+    println!("  bans       {} sent, {} received, {} over the limit", count("bans_sent"), count("bans_received"), count("bans_over_limit"));
+    println!("  lookups    {} asked of the others, {} answered by them", count("lookups_asked"), count("lookups_answered"));
+    if count("messages_dropped") > 0 {
+        println!("  dropped    {} messages to servers that did not keep up", count("messages_dropped"));
+    }
+    Ok(())
+}
+
+pub fn remove(id: &str) -> Result<(), String> {
+    require_member(&store())?;
+    admin::send("POST", "/fleet/remove", &serde_json::json!({ "id": id }).to_string())?;
+    println!("Server {id} is out of the fleet; the others refuse it from now on.");
     Ok(())
 }
 

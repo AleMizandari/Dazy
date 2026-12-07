@@ -15,6 +15,7 @@ pub struct Node {
     pub id: String,
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -98,8 +99,12 @@ impl Store {
         }
     }
 
+    /// Does nothing once the fleet's files are gone: the server has left.
     pub fn save_members(&self, members: &[Member]) -> Result<(), String> {
-        self.write_json("members.json", &members)
+        match self.is_set_up() {
+            true => self.write_json("members.json", &members),
+            false => Ok(()),
+        }
     }
 
     /// Changes the outstanding invitations under a lock: the command line adds

@@ -72,6 +72,8 @@ enum FleetCommand {
     Status,
     /// Leave the fleet
     Leave,
+    /// Take another server out of the fleet, such as one that was taken over
+    Remove { id: String },
 }
 
 fn own_folder() -> Result<PathBuf, String> {
@@ -95,11 +97,14 @@ fn run(command: Command) -> Result<(), String> {
         Command::Fleet(FleetCommand::Join { address, token, port }) => fleet::join(&address, &token, port),
         Command::Fleet(FleetCommand::Status) => fleet::status(),
         Command::Fleet(FleetCommand::Leave) => fleet::leave(),
+        Command::Fleet(FleetCommand::Remove { id }) => fleet::remove(&id),
         Command::Uninstall { purge } => install::uninstall(purge),
     }
 }
 
 fn main() {
+    // SAFETY: restores the default before any output; a closed pipe then ends the program quietly
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     if let Err(e) = run(Cli::parse().command) {
         eprintln!("error: {e}");
         std::process::exit(1);
