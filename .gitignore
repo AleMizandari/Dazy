@@ -11,3 +11,4 @@ widget-sdk/
 /open-appsec-advanced-model.tgz
 # the response cache's default disk folder
 /cache
+.DS_Store
