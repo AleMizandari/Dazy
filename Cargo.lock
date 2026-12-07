@@ -717,7 +717,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dazy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "libc",
@@ -3283,7 +3283,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "waf-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "brotli",
@@ -3300,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "waf-events"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "waf-fleet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "waf-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3360,14 +3360,14 @@ dependencies = [
 
 [[package]]
 name = "waf-ratelimit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick_cache",
 ]
 
 [[package]]
 name = "waf-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http",
  "serde",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "waf-security"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "waf-shield"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "quick_cache",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "waf-stats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "serde",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "waf-train"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "waf-waap",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "waf-waap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "aho-corasick",

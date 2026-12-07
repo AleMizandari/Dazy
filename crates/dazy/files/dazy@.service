@@ -10,6 +10,7 @@ Type=notify
 User=dazy
 Group=dazy
 WorkingDirectory=/opt/dazy/%i
+Environment=HANDOFF=
 EnvironmentFile=-/etc/dazy/env
 EnvironmentFile=-/run/dazy/%i.handoff
 ExecStart=/opt/dazy/%i/waf-proxy -c /etc/dazy/waf.yaml $HANDOFF
