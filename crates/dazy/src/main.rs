@@ -1,10 +1,13 @@
+mod admin;
 mod cmd;
 mod doctor;
+mod fleet;
 mod host;
 mod install;
 mod paths;
 mod release;
 mod service;
+mod settings;
 mod setup;
 mod slot;
 mod tune;
@@ -37,12 +40,38 @@ enum Command {
     Doctor,
     /// Apply the kernel and network card settings (done at install and at every boot)
     Tune,
+    /// Work with other Dazy servers: shared bans and IP lookups
+    #[command(subcommand)]
+    Fleet(FleetCommand),
     /// Remove Dazy and put the kernel settings back
     Uninstall {
         /// Also remove the configuration, learned state and cache
         #[arg(long)]
         purge: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum FleetCommand {
+    /// Start a fleet with this server, and invite the next
+    Init {
+        #[arg(long, default_value_t = waf_fleet::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Invite another server
+    Invite,
+    /// Join the fleet of the server that invited this one
+    Join {
+        /// The inviting server, as the invitation printed it
+        address: String,
+        token: String,
+        #[arg(long, default_value_t = waf_fleet::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// The other servers, and which are connected
+    Status,
+    /// Leave the fleet
+    Leave,
 }
 
 fn own_folder() -> Result<PathBuf, String> {
@@ -61,6 +90,11 @@ fn run(command: Command) -> Result<(), String> {
         Command::Status => install::status(),
         Command::Doctor => doctor::run(),
         Command::Tune => tune::apply(),
+        Command::Fleet(FleetCommand::Init { port }) => fleet::init(port),
+        Command::Fleet(FleetCommand::Invite) => fleet::invite(),
+        Command::Fleet(FleetCommand::Join { address, token, port }) => fleet::join(&address, &token, port),
+        Command::Fleet(FleetCommand::Status) => fleet::status(),
+        Command::Fleet(FleetCommand::Leave) => fleet::leave(),
         Command::Uninstall { purge } => install::uninstall(purge),
     }
 }

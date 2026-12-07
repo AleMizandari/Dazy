@@ -1,0 +1,22 @@
+[package]
+name = "waf-fleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+log = "0.4"
+postcard = { version = "1", features = ["use-std"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }

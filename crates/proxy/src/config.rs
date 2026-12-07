@@ -52,6 +52,10 @@ pub struct Config {
     /// A listener for operating the proxy (purging the cache). Off unless set.
     #[serde(default)]
     pub admin: Option<AdminConfig>,
+    /// Working with the other Dazy servers of a fleet: shared bans and IP
+    /// lookups. Written by `dazy fleet`; off unless set.
+    #[serde(default)]
+    pub fleet: Option<crate::fleet::FleetConfig>,
     /// Traffic counters per site: requests, visitors, what the WAF did, by
     /// country, path, client and more. Off unless set.
     #[serde(default)]

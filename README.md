@@ -196,6 +196,7 @@ crates/rules/      rule engine
 crates/ratelimit/  rate limiter
 crates/cache/      response cache
 crates/events/     event log
+crates/fleet/      servers sharing bans and IP lookups
 crates/stats/      traffic counters
 sensor/            the browser sensor script
 training/          fitting and measuring the detection model

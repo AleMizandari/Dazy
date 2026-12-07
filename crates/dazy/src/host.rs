@@ -7,14 +7,18 @@ pub struct Host {
     pub memory_gb: u64,
     /// The card the default route leaves by.
     pub interface: Option<String>,
+    /// This card's first IPv4 address: the one other servers likely reach.
+    pub public_address: Option<std::net::Ipv4Addr>,
 }
 
 impl Host {
     pub fn read() -> Self {
+        let interface = default_interface();
         Self {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             memory_gb: memory_kb().unwrap_or(0) >> 20,
-            interface: default_interface(),
+            public_address: interface.as_deref().and_then(address_of),
+            interface,
         }
     }
 }
@@ -31,6 +35,12 @@ fn default_interface() -> Option<String> {
         let (interface, destination) = (fields.next()?, fields.next()?);
         (destination == "00000000").then(|| interface.to_string())
     })
+}
+
+fn address_of(interface: &str) -> Option<std::net::Ipv4Addr> {
+    let listing = crate::cmd::output("ip", &["-4", "-o", "address", "show", "dev", interface]).ok()?;
+    let address = listing.split_whitespace().skip_while(|word| *word != "inet").nth(1)?;
+    address.split('/').next()?.parse().ok()
 }
 
 pub fn is_root() -> bool {

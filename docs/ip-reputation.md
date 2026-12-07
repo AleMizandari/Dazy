@@ -49,7 +49,8 @@ or commit it.
 Requests never wait for the provider. A request only reads a cache in memory;
 an address not seen before is queued and scored on reputation from its next
 request on. One background worker takes the queue in batches, checks Redis,
-asks the provider for the rest, and saves the answers to Redis and memory.
+asks the other servers of its [fleet](fleet.md), asks the provider for the
+rest, and saves the answers to Redis and memory and gives them to the fleet.
 
 - `ram_ttl_secs` and `redis_ttl_secs`: how long an answer is reused (an hour in
   memory, a week in Redis by default).

@@ -294,6 +294,13 @@ cache:
 #   nft: nft
 #   table: waf
 
+# Working with the other Dazy servers of a fleet: bans and IP lookups are
+# shared. Written by `dazy fleet init` and `dazy fleet join` (docs/fleet.md);
+# off unless set.
+# fleet:
+#   dir: /var/lib/dazy/fleet           # the fleet's certificates and members
+#   listen: "0.0.0.0:7700"             # other servers connect here
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with

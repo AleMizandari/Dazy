@@ -104,4 +104,4 @@ by `dazy uninstall`.
 
 Tuning raises what one machine takes. It does not help when a provider cuts
 the address off upstream during a flood: that needs a provider that filters
-floods, or more than one server.
+floods, or more than one server: see [Fleet](fleet.md).

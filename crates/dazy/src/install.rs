@@ -118,9 +118,10 @@ pub fn rollback() -> Result<(), String> {
 }
 
 pub fn uninstall(purge: bool) -> Result<(), String> {
+    crate::fleet::leave_quietly();
     service::remove_units()?;
     tune::undo()?;
-    let mut removed = vec![paths::ROOT, paths::CLI, paths::RUN];
+    let mut removed = vec![paths::ROOT, paths::CLI, paths::RUN, crate::fleet::DIR];
     if purge {
         removed.extend([paths::ETC, paths::STATE, paths::CACHE]);
     }

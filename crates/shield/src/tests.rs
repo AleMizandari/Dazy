@@ -1021,3 +1021,39 @@ fn one_address_over_its_limit_is_not_an_attack() {
     assert!(s.client_status(loud, sim.at(706_000)).banned_for.is_some());
     assert!(!s.under_attack(Some("example.com")), "{:?}", s.status(Some("example.com")));
 }
+
+#[test]
+fn bans_made_here_are_shared_and_bans_from_elsewhere_are_not() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    assert!(s.take_shared_bans().is_empty(), "nothing is kept before the first take");
+    let banned_at = strike_until_banned(&s, &sim, v4(1), 0);
+    s.ban(v4(2), true, Some(Duration::from_secs(90)), sim.at(banned_at));
+    let shared = s.take_shared_bans();
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared[0], SharedBan { addr: v4(1), network: false, secs: 60 });
+    assert!(shared[1].network && shared[1].secs == 90);
+
+    s.take_ban_changes();
+    let remote = SharedBan { addr: v4(3), network: false, secs: 120 };
+    assert!(s.impose_shared(remote, sim.at(banned_at)));
+    assert_eq!(reason(s.check(&get(v4(3)), sim.at(banned_at + 1000))), "banned");
+    assert!(s.take_shared_bans().is_empty(), "a peer's ban is not sent back out");
+    assert_eq!(s.take_ban_changes(), [BanChange::Imposed { addr: v4(3), prefix: 32, secs: 120 }], "but the firewall applies it");
+}
+
+#[test]
+fn a_shared_ban_is_bounded() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.allow = vec!["10.0.0.0/8".into()];
+    let s = sim.shield(cfg);
+    let ban = |addr: &str, secs| SharedBan { addr: ip(addr), network: false, secs };
+    assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0)), "never the allow list");
+    assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0)));
+    assert!(s.impose_shared(ban("192.0.2.9", u32::MAX), sim.at(0)));
+    let held = s.active_bans(sim.at(0));
+    assert_eq!(held, [ban("192.0.2.9", 6 * 3600)], "no longer than the longest ban here");
+    assert!(!s.impose_shared(ban("192.0.2.9", 60), sim.at(1000)), "a shorter ban does not shorten it");
+    assert!(s.active_bans(sim.at(6 * 3600 * 1000)).is_empty());
+}

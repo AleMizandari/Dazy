@@ -4,6 +4,7 @@ mod balancer;
 mod config;
 mod filter;
 mod firewall;
+mod fleet;
 mod h2_capture;
 mod handshakes;
 mod inject;
@@ -381,6 +382,14 @@ fn run(cli: Cli) -> Result<(), String> {
         server.add_service(background_service("ip-intel", services::IpIntelService(worker)));
         intel
     });
+    let fleet = match &cfg.fleet {
+        Some(fc) => {
+            let fleet = fleet::load(fc, shield.clone(), ip_intel.clone())?;
+            server.add_service(background_service("fleet", fleet::FleetService { fleet: fleet.clone(), listen: fc.listen }));
+            Some(fleet)
+        }
+        None => None,
+    };
 
     let policy = rules.map(|(policy, loaded)| {
         let rc = cfg.rules.as_ref().expect("rules imply their config");
@@ -467,7 +476,7 @@ fn run(cli: Cli) -> Result<(), String> {
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        let app = admin::Admin { token, started: std::time::Instant::now(), cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
+        let app = admin::Admin { token, started: std::time::Instant::now(), fleet, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);

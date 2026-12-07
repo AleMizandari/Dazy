@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     fn host(cores: usize, memory_gb: u64) -> Host {
-        Host { cores, memory_gb, interface: None }
+        Host { cores, memory_gb, interface: None, public_address: None }
     }
 
     fn value(settings: &[Setting], key: &str) -> String {

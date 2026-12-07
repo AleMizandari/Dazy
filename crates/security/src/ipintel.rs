@@ -1,16 +1,19 @@
 //! IP reputation from ipgeolocation.io, kept out of the request path.
 //!
 //! Requests only ever read the in-process cache. Unknown IPs go on a queue; a single
-//! background worker drains it in batches, asks Redis first (another node may already
-//! know) and the provider last, then stores the answer in both.
+//! background worker drains it in batches, asks Redis and the other servers of the
+//! fleet first (one may already know) and the provider last, then tells them the
+//! answer.
 
 use log::{info, warn};
 use quick_cache::sync::Cache;
 use redis::aio::ConnectionManager;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -128,8 +131,9 @@ impl IpInfo {
         std::str::from_utf8(&self.country).ok().filter(|c| c.bytes().all(|b| b.is_ascii_uppercase()))
     }
 
-    /// Redis value: `flags:threat:country:asn:tz:dst`, e.g. `221:95:DE:60729:60:60`.
-    fn encode(&self) -> String {
+    /// As Redis and other servers keep it: `flags:threat:country:asn:tz:dst`,
+    /// e.g. `221:95:DE:60729:60:60`.
+    pub fn encode(&self) -> String {
         format!(
             "{:x}:{}:{}:{}:{}:{}",
             self.flags,
@@ -141,7 +145,7 @@ impl IpInfo {
         )
     }
 
-    fn decode(s: &str) -> Option<Self> {
+    pub fn decode(s: &str) -> Option<Self> {
         let mut parts = s.split(':');
         let flags = u16::from_str_radix(parts.next()?, 16).ok()?;
         let threat = parts.next()?.parse().ok()?;
@@ -261,10 +265,21 @@ struct Entry {
     expires: Instant,
 }
 
+pub type Answers<'a> = Pin<Box<dyn Future<Output = Vec<(IpAddr, IpInfo)>> + Send + 'a>>;
+
+/// Other servers that look addresses up too.
+pub trait Peers: Send + Sync {
+    /// What they already know of these addresses; whatever comes back in time.
+    fn ask(&self, ips: Vec<IpAddr>) -> Answers<'_>;
+    fn tell(&self, found: &[(IpAddr, IpInfo)]);
+}
+
 /// Request-path handle: a cache read, and at worst a non-blocking queue push.
 pub struct IpIntel {
     cache: Cache<IpAddr, Entry>,
     queue: mpsc::Sender<IpAddr>,
+    ttl: Duration,
+    peers: OnceLock<Arc<dyn Peers>>,
 }
 
 impl IpIntel {
@@ -287,6 +302,8 @@ impl IpIntel {
         let intel = Arc::new(Self {
             cache: Cache::new(cfg.cache_entries.max(1)),
             queue,
+            ttl: Duration::from_secs(cfg.ram_ttl_secs),
+            peers: OnceLock::new(),
         });
         let worker = Worker {
             intel: intel.clone(),
@@ -317,8 +334,26 @@ impl IpIntel {
         stale
     }
 
-    fn store(&self, key: IpAddr, info: IpInfo, ttl: Duration) {
-        self.cache.insert(key, Entry { info: Some(info), expires: Instant::now() + ttl });
+    fn store(&self, key: IpAddr, info: IpInfo) {
+        self.cache.insert(key, Entry { info: Some(info), expires: Instant::now() + self.ttl });
+    }
+
+    /// The answer held for an address, without asking for one.
+    pub fn known(&self, ip: IpAddr) -> Option<IpInfo> {
+        let entry = self.cache.get(&cache_key(ip)?)?;
+        (entry.expires > Instant::now()).then_some(entry.info).flatten()
+    }
+
+    /// An answer another server found.
+    pub fn learn(&self, ip: IpAddr, info: IpInfo) {
+        if let Some(key) = cache_key(ip) {
+            self.store(key, info);
+        }
+    }
+
+    /// Asked before the provider; set once.
+    pub fn share_with(&self, peers: Arc<dyn Peers>) {
+        let _ = self.peers.set(peers);
     }
 }
 
@@ -359,7 +394,6 @@ impl Worker {
         let Some(mut rx) = self.rx.lock().unwrap().take() else {
             return;
         };
-        let ram_ttl = Duration::from_secs(self.cfg.ram_ttl_secs);
         let linger = Duration::from_millis(self.cfg.batch_linger_ms);
         let batch_size = self.cfg.batch_size.clamp(1, 1000);
         let mut budget = Budget {
@@ -413,12 +447,21 @@ impl Worker {
                     let mut misses = Vec::new();
                     for (ip, value) in unknown.iter().zip(found) {
                         match value.as_deref().and_then(IpInfo::decode) {
-                            Some(info) => self.intel.store(*ip, info, ram_ttl),
+                            Some(info) => self.intel.store(*ip, info),
                             None => misses.push(*ip),
                         }
                     }
                     unknown = misses;
                 }
+            }
+
+            if let (Some(peers), false) = (self.intel.peers.get(), unknown.is_empty()) {
+                let mut found = HashSet::new();
+                for (ip, info) in peers.ask(unknown.clone()).await {
+                    self.intel.learn(ip, info);
+                    found.insert(ip);
+                }
+                unknown.retain(|ip| !found.contains(ip));
             }
 
             // Whatever the budget does not cover stays pending and is retried later
@@ -437,8 +480,11 @@ impl Worker {
 
             let mut pipe = redis::pipe();
             for (ip, info) in &fresh {
-                self.intel.store(*ip, *info, ram_ttl);
+                self.intel.store(*ip, *info);
                 pipe.cmd("SET").arg(redis_key(ip)).arg(info.encode()).arg("EX").arg(self.cfg.redis_ttl_secs).ignore();
+            }
+            if let Some(peers) = self.intel.peers.get() {
+                peers.tell(&fresh);
             }
             if let (Some(conn), false) = (&mut redis, fresh.is_empty()) {
                 let saved = timeout(REDIS_TIMEOUT, pipe.query_async::<()>(conn)).await;

@@ -1,6 +1,8 @@
 //! The admin listener: operating the proxy from outside it.
 //!
 //!     GET  /health                         alive, version, uptime; no token
+//!     GET  /fleet                          this server and the others, and which are connected
+//!     POST /fleet/leave                    tells the others this server is leaving
 //!     GET  /cache                          what each tier holds
 //!     POST /cache/purge {"url": "https://shop.example/a.css"}
 //!     POST /cache/purge {"url": "shop.example/a.css"}      http and https
@@ -39,6 +41,7 @@ const MAX_NAMES: usize = 100;
 pub struct Admin {
     pub token: String,
     pub started: Instant,
+    pub fleet: Option<waf_fleet::Fleet>,
     pub cache: Option<CacheAdmin>,
 }
 
@@ -141,6 +144,28 @@ impl Admin {
         reply(StatusCode::OK, json!({"purged": purged}))
     }
 
+    fn fleet(&self, method: &str, path: &str) -> Response<Vec<u8>> {
+        let Some(fleet) = &self.fleet else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "this server is in no fleet"}));
+        };
+        match (method, path) {
+            ("GET", "/fleet") => {
+                let status = fleet.status();
+                let members: Vec<_> = status
+                    .members
+                    .iter()
+                    .map(|(m, connected)| json!({"id": m.id, "address": format!("{}:{}", m.addr, m.port), "left": m.left, "connected": connected}))
+                    .collect();
+                reply(StatusCode::OK, json!({"id": status.id, "members": members}))
+            }
+            ("POST", "/fleet/leave") => match fleet.leave() {
+                Ok(()) => reply(StatusCode::OK, json!({"left": true})),
+                Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+            },
+            _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),
+        }
+    }
+
     fn development(cache: &CacheAdmin, request: Development) -> Response<Vec<u8>> {
         let Some(site) = cache.sites.get(request.host.trim()) else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "no site has that host"}));
@@ -177,6 +202,9 @@ impl ServeHttp for Admin {
         }
         let method = session.req_header().method.clone();
         let path = session.req_header().uri.path().to_string();
+        if path.starts_with("/fleet") {
+            return self.fleet(method.as_str(), &path);
+        }
         let Some(cache) = &self.cache else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "the cache is off"}));
         };

@@ -246,6 +246,15 @@ pub enum BanChange {
     Lifted { addr: IpAddr, prefix: u8 },
 }
 
+/// A ban as other servers are told of it: an address, or a network at this
+/// shield's prefix length, for `secs` more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedBan {
+    pub addr: IpAddr,
+    pub network: bool,
+    pub secs: u32,
+}
+
 /// A value seen often in the last heavy-hitter window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeavyHitter {
@@ -479,6 +488,9 @@ pub struct Shield {
     /// Bans imposed and lifted since they were last taken, for a firewall to
     /// follow; `None` until one asks.
     ban_changes: Mutex<Option<Vec<BanChange>>>,
+    /// Bans this shield imposed itself since they were last taken, for other
+    /// servers; `None` until one asks.
+    shared_bans: Mutex<Option<Vec<SharedBan>>>,
     accepts: Bucket,
     global: Scope,
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
@@ -525,6 +537,7 @@ impl Shield {
             open: Arc::default(),
             ban_lock: Mutex::new(()),
             ban_changes: Mutex::new(None),
+            shared_bans: Mutex::new(None),
             accepts: Bucket::default(),
             global: Scope::new(0, calm_sample),
             sites: ArcSwap::from_pointee(HashMap::new()),
@@ -847,6 +860,7 @@ impl Shield {
             if entry.strikes.strike(now_s, b.strike_window_secs).is_some_and(|n| n >= b.strikes) {
                 entry.strikes.clear();
                 self.impose(key, now_ms, None);
+                self.share(key, now_ms);
                 let reason = if key.1 { Reason::NetworkBanned } else { Reason::Banned };
                 return Decision::Drop { reason };
             }
@@ -892,6 +906,19 @@ impl Shield {
         (net::to_ip(addr), prefix)
     }
 
+    fn share(&self, key: BanKey, now_ms: u64) {
+        let Some(ban) = self.bans.get(&key) else { return };
+        let mut shared = self.shared_bans.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = shared.as_mut().filter(|s| s.len() < MAX_BAN_CHANGES) {
+            shared.push(self.shared(key, ban, now_ms));
+        }
+    }
+
+    fn shared(&self, (addr, network): BanKey, ban: Ban, now_ms: u64) -> SharedBan {
+        let secs = (ban.until_ms.saturating_sub(now_ms)).div_ceil(1000);
+        SharedBan { addr: net::to_ip(addr), network, secs: secs.min(u32::MAX as u64) as u32 }
+    }
+
     fn ban_changed(&self, change: BanChange) {
         let mut changes = self.ban_changes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(changes) = changes.as_mut().filter(|c| c.len() < MAX_BAN_CHANGES) {
@@ -906,17 +933,61 @@ impl Shield {
         changes.replace(Vec::new()).unwrap_or_default()
     }
 
+    /// The bans imposed here, not by other servers, since the last call. The
+    /// first call starts the record.
+    pub fn take_shared_bans(&self) -> Vec<SharedBan> {
+        let mut shared = self.shared_bans.lock().unwrap_or_else(|e| e.into_inner());
+        shared.replace(Vec::new()).unwrap_or_default()
+    }
+
+    /// Every ban in force, for a server that has just connected.
+    pub fn active_bans(&self, now: Instant) -> Vec<SharedBan> {
+        let now_ms = self.ms(now);
+        self.bans.iter().filter(|(_, ban)| now_ms < ban.until_ms).map(|(key, ban)| self.shared(key, ban, now_ms)).collect()
+    }
+
+    /// A ban another server imposed. Never one of the allow list, never longer
+    /// than this shield's longest, and never shortening a ban already here.
+    /// Returns whether it was imposed.
+    pub fn impose_shared(&self, ban: SharedBan, now: Instant) -> bool {
+        let addr = net::canonical(ban.addr);
+        if self.allow.contains(addr) || ban.secs == 0 || (ban.network && !self.cfg.bans.ban_networks) {
+            return false;
+        }
+        let key = self.key_of(addr, ban.network);
+        let now_ms = self.ms(now);
+        let ms = u64::from(ban.secs).min(self.cfg.bans.max_secs) * 1000;
+        if self.bans.get(&key).is_some_and(|held| held.until_ms >= now_ms + ms) {
+            return false;
+        }
+        self.impose(key, now_ms, Some(Duration::from_millis(ms)));
+        true
+    }
+
+    /// Whether `ban` takes in `ip`, at this shield's network size.
+    pub fn covers(&self, ban: SharedBan, ip: IpAddr) -> bool {
+        self.key_of(net::canonical(ban.addr), ban.network) == self.key_of(net::canonical(ip), ban.network)
+    }
+
+    fn key_of(&self, addr: u128, network: bool) -> BanKey {
+        if network {
+            (self.prefixes.network(addr), true)
+        } else {
+            (net::client(addr), false)
+        }
+    }
+
     /// Bans an address, or its whole network. `None` escalates like an automatic ban.
     pub fn ban(&self, ip: IpAddr, network: bool, duration: Option<Duration>, now: Instant) {
-        let addr = net::canonical(ip);
-        let key = if network { (self.prefixes.network(addr), true) } else { (net::client(addr), false) };
-        self.impose(key, self.ms(now), duration);
+        let key = self.key_of(net::canonical(ip), network);
+        let now_ms = self.ms(now);
+        self.impose(key, now_ms, duration);
+        self.share(key, now_ms);
     }
 
     /// Lifts a ban and forgets the offences behind it.
     pub fn unban(&self, ip: IpAddr, network: bool) {
-        let addr = net::canonical(ip);
-        let key = if network { (self.prefixes.network(addr), true) } else { (net::client(addr), false) };
+        let key = self.key_of(net::canonical(ip), network);
         {
             let _lock = self.ban_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.bans.remove(&key);
