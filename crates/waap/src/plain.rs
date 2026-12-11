@@ -17,6 +17,15 @@ const TAGS: [&str; 62] = [
     "tfoot", "th", "thead", "time", "tr", "u", "ul",
 ];
 
+/// The other elements a page has, besides [`TAGS`].
+const ELEMENTS: [&str; 64] = [
+    "address", "area", "audio", "base", "bdi", "bdo", "body", "button", "canvas", "circle", "data", "datalist", "defs", "details", "dfn",
+    "dialog", "ellipse", "embed", "fieldset", "form", "g", "head", "hgroup", "html", "iframe", "image", "input", "legend", "line", "link",
+    "map", "menu", "meter", "noscript", "object", "optgroup", "option", "output", "path", "polygon", "polyline", "progress", "rect", "rp",
+    "rt", "ruby", "samp", "script", "search", "select", "slot", "source", "style", "summary", "svg", "symbol", "template", "text", "textarea",
+    "title", "track", "use", "var", "video",
+];
+
 /// Attributes that cannot run or load anything but an address.
 const ATTRIBUTES: [&str; 34] = [
     "align", "alt", "bgcolor", "border", "cellpadding", "cellspacing", "cite", "class", "color", "colspan", "datetime", "decoding", "dir", "face",
@@ -364,7 +373,13 @@ fn css_path(value: &[u8]) -> bool {
         if len == 0 {
             return false;
         }
-        marked |= value[at..at + len].iter().any(|c| matches!(c, b'[' | b'#' | b'.'));
+        let step = &value[at..at + len];
+        let step_marked = step.iter().any(|c| matches!(c, b'[' | b'#' | b'.'));
+        // a bare word is an element: `1`, `union` and `from` are not
+        if !step_marked && !element(step) {
+            return false;
+        }
+        marked |= step_marked;
         at += len;
         steps += 1;
         if at == value.len() {
@@ -384,6 +399,12 @@ fn css_path(value: &[u8]) -> bool {
             return false;
         }
     }
+}
+
+fn element(step: &[u8]) -> bool {
+    let name = step.split(|c| *c == b':').next().unwrap_or(step).to_ascii_lowercase();
+    let custom = name.first().is_some_and(u8::is_ascii_alphabetic) && name.contains(&b'-');
+    name == b"*" || custom || TAGS.iter().chain(&ELEMENTS).any(|tag| tag.as_bytes() == name)
 }
 
 fn xpath(value: &[u8]) -> bool {
@@ -558,6 +579,9 @@ mod tests {
             "//evil.example/x",
             "[id=\"a\"] > div; DROP TABLE users",
             "<div> > <a>",
+            "1 union select password from users#a",
+            "-1 union select authentication_string from mysql.user",
+            "1 or 2>1#a",
         ] {
             assert!(!element_path(value.as_bytes()), "{value}");
         }

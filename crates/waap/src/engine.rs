@@ -1328,6 +1328,21 @@ mod tests {
     }
 
     #[test]
+    fn sql_shaped_like_an_element_path_is_still_found() {
+        let Some(m) = model() else { return };
+        for uri in [
+            "/item?id=1+union+select+password+from+users%23a",
+            "/item?id=-1+union+select+authentication_string+from+mysql.user",
+            "/item?id=1+union+select+column_name+from+information_schema.key_column_usage%23a",
+            "/item?id=1+or+2>1%23a",
+        ] {
+            assert!(inspect(m, default_tuning(), uri, &[], None).is_some(), "{uri}");
+        }
+        let path = "/item?s=div%23main+ul.menu+li:nth-child(2)+a";
+        assert!(inspect(m, default_tuning(), path, &[], None).is_none());
+    }
+
+    #[test]
     fn a_monitoring_products_reports_are_let_be_only_where_it_is_named() {
         let Some(m) = model() else { return };
         static NAMED: OnceLock<Tuning> = OnceLock::new();
