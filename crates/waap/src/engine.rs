@@ -1337,6 +1337,7 @@ mod tests {
             "/item?id=-1+union+select+authentication_string+from+mysql.user",
             "/item?id=1+union+select+column_name+from+information_schema.key_column_usage%23a",
             "/item?id=1+or+2>1%23a",
+            "/item?id=1+and+password>0x61%23a",
         ] {
             assert!(inspect(m, default_tuning(), uri, &[], None).is_some(), "{uri}");
         }

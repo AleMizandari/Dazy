@@ -183,7 +183,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
         calls_for: Vec<u64>,
     }
     static TABLE: LazyLock<Table> = LazyLock::new(|| {
-        let table: [(Construct, &[&str], &str); 31] = [
+        let table: [(Construct, &[&str], &str); 32] = [
             // -- addresses a server must not be made to fetch
             // the metadata services of the clouds, however the address is written around them
             (("ssrf_cloud_metadata", SSRF, 9.0), &["169.254.", "100.100.100.200", "metadata.google", "fd00:ec2", "a9fe:a9fe", "/meta-data", "/computemetadata", "kubernetes.default"], r"(?i)\b169\.254\.169\.254\b|\b169\.254\.170\.2\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b|\bfd00:ec2::254\b|::ffff:a9fe:a9fe|/latest/meta-data\b|/computeMetadata/v1\b|\bkubernetes\.default\.svc\b"),
@@ -241,6 +241,8 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
             (("sql_privilege", SQL, 7.0), &["grant", "identified"], r"(?i)\bgrant\s+(?:connect|resource|dba)\b(?:\s*,\s*\w+)*\s+to\s+\w|\bgrant\s+all\s+privileges\s+on\b|\bcreate\s+user\s+\S+\s+identified\s+by\b"),
             // a comparison that is always true, at the end of what the query was given
             (("sql_tautology", SQL, 6.0), &["or", "and"], r#"(?i)\b(?:or|and)\s+(?:(['"]?)(\w{1,20})\1\s*=\s*\1\2\1|true|not\s+false)\s*(?:--|#|/\*|;)"#),
+            // a column compared with a hex literal, as blind injection reads data a byte at a time
+            (("sql_hex_comparison", SQL, 6.0), &["0x"], r"(?i)\b(?:or|and)\s+\w{1,30}\s*(?:[<>]=?|<>|!?=)\s*0x[0-9a-f]{2,}\b"),
             // a filter closed and another opened: `*)(uid=*`, `)(|(a=b`
             (("ldap_filter", LDAP, 6.0), &[")("], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)"),
             // an LDAP filter that matches every entry
@@ -837,6 +839,8 @@ mod tests {
             ("'create user name identified by 'pass123' --", "sql_privilege"),
             ("1 OR x=x--", "sql_tautology"),
             ("' or true--", "sql_tautology"),
+            ("1 and password>0x61#a", "sql_hex_comparison"),
+            ("1 AND password >= 0x6162", "sql_hex_comparison"),
             ("admin)(&)", "ldap_true_filter"),
             ("(|(objectclass=*))", "ldap_true_filter"),
         ] {
@@ -858,6 +862,8 @@ mod tests {
             "logs/2026-11-30.txt",
             "/blog/how-we-cut-our-error-logs-in-half",
             "windows 11 or macos",
+            "0x61 is the letter a",
+            "colors and 0x1f1f1f backgrounds",
             "my .bashrc and .zshrc dotfiles explained",
             "web.config vs appsettings.json in asp.net",
             "../assets/img/logo.png",
