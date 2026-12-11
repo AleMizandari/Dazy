@@ -676,7 +676,9 @@ impl ValueReceiver for Sink<'_> {
         let is = |part: &str| location == part;
 
         // Cookies set by analytics scripts: random-looking, and on every site
-        if is("cookie") && ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].iter().any(|name| param.contains(name)) {
+        let analytics = ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].contains(&param.as_ref())
+            || ["_ga_", "_gac_", "_gat_"].iter().any(|prefix| param.starts_with(prefix));
+        if is("cookie") && analytics {
             return 0;
         }
         if is("cookie") && extra::client_side_cookie(&param) {
@@ -1340,6 +1342,16 @@ mod tests {
         }
         let path = "/item?s=div%23main+ul.menu+li:nth-child(2)+a";
         assert!(inspect(m, default_tuning(), path, &[], None).is_none());
+    }
+
+    #[test]
+    fn only_analytics_cookies_by_name_are_skipped() {
+        let Some(m) = model() else { return };
+        for cookie in ["user_game=1' union select password from users--", "is_gateway=<script>alert(1)</script>"] {
+            assert!(inspect(m, default_tuning(), "/", &[("Cookie", cookie)], None).is_some(), "{cookie}");
+        }
+        let analytics = "_ga_ABC123=1' union select password from users--; _gat_UA-1=<script>alert(1)</script>";
+        assert!(inspect(m, default_tuning(), "/", &[("Cookie", analytics)], None).is_none());
     }
 
     #[test]
