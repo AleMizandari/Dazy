@@ -112,8 +112,9 @@ category, in `crates/security/data/bots.txt`:
 Anyone can write `Googlebot` in a User-Agent, so Dazy checks the address, by
 itself and without the IP reputation provider:
 
-- **Published lists.** Google, Bing, OpenAI, Perplexity and Apple publish the
-  addresses their bots use. Dazy fetches them in the background once a day and
+- **Published lists.** Google, Bing, OpenAI, Perplexity, Apple, DuckDuckGo,
+  Common Crawl, Ahrefs, Mistral, UptimeRobot, Pingdom, StatusCake and Stripe
+  publish the addresses their bots use. Dazy fetches them in the background once a day and
   keeps them in `lists_file`; a request looks its address up in memory. A bot
   with a list is judged by it alone, and Google's crawlers each by the list of
   their own kind: Googlebot's name from an AdsBot address is not Googlebot.

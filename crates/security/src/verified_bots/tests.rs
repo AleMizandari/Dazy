@@ -109,6 +109,25 @@ fn prefixes_are_read_as_operators_publish_them() {
 }
 
 #[test]
+fn lists_are_read_as_text_and_as_any_json() {
+    assert_eq!(prefixes(b"# probes\n3.10.222.182\n\n2001:19f0:200:125d::426\n91.108.56.0/22\n"), ["3.10.222.182", "2001:19f0:200:125d::426", "91.108.56.0/22"]);
+    let servers = br#"{"1":{"guid":"27","servercode":"NL4","ip":"146.190.20.113","ipv6":"2a03:b0c0:2:d0::12d1:1","status":"Up"},"2":{"guid":"76","ip":"159.223.1.2","ipv6":""}}"#;
+    assert_eq!(prefixes(servers), ["146.190.20.113", "2a03:b0c0:2:d0::12d1:1", "159.223.1.2"]);
+    // a page in place of the list, with an address somewhere in it
+    assert!(prefixes(b"<html><body>\nblocked\n203.0.113.5\n</body></html>").is_empty());
+    assert!(prefixes(b"203.0.113.5\nsee https://example.com/ips\n").is_empty());
+}
+
+#[test]
+fn a_prefix_too_wide_to_be_a_bots_is_not_taken() {
+    for wide in ["0.0.0.0/0", "64.0.0.0/2", "::/0", "2000::/3"] {
+        assert!(span(wide).is_none(), "{wide}");
+    }
+    assert!(span("17.0.0.0/8").is_some());
+    assert!(span("2a0a:f280::/32").is_some());
+}
+
+#[test]
 fn spans_hold_their_addresses_and_merge() {
     let ranges = Ranges(vec![Some(spans(&["66.249.64.0/27".into(), "66.249.64.32/27".into(), "2001:4860:4801:10::/64".into(), "192.0.2.7".into()]))]);
     let has = |text: &str| ranges.contains(0, key(ip(text)));

@@ -244,11 +244,12 @@ fn key(ip: IpAddr) -> u128 {
 fn span(prefix: &str) -> Option<(u128, u128)> {
     let (addr, len) = prefix.trim().split_once('/').unwrap_or((prefix.trim(), ""));
     let addr: IpAddr = addr.parse().ok()?;
+    // no bot has a sixteenth of the internet: a prefix that wide is a mistake in the list
     let len = match (addr, len) {
         (IpAddr::V4(_), "") => 128,
-        (IpAddr::V4(_), len) => len.parse::<u32>().ok().filter(|len| *len <= 32)? + 96,
+        (IpAddr::V4(_), len) => len.parse::<u32>().ok().filter(|len| (8..=32).contains(len))? + 96,
         (IpAddr::V6(_), "") => 128,
-        (IpAddr::V6(_), len) => len.parse::<u32>().ok().filter(|len| *len <= 128)?,
+        (IpAddr::V6(_), len) => len.parse::<u32>().ok().filter(|len| (16..=128).contains(len))?,
     };
     let host = u128::MAX.checked_shr(len).unwrap_or(0);
     let bits = key(addr);
@@ -268,26 +269,30 @@ fn spans(prefixes: &[String]) -> Vec<(u128, u128)> {
     merged
 }
 
+/// The addresses and prefixes of a published list: JSON that holds them as
+/// strings, wherever in it, or text with one to a line and nothing else. A
+/// page that is neither, such as an error page, holds none.
 fn prefixes(body: &[u8]) -> Vec<String> {
     fn collect(value: &serde_json::Value, found: &mut Vec<String>) {
         match value {
-            serde_json::Value::Object(map) => {
-                for (key, value) in map {
-                    match (key.as_str(), value.as_str()) {
-                        ("ipv4Prefix" | "ipv6Prefix", Some(prefix)) => found.push(prefix.to_string()),
-                        _ => collect(value, found),
-                    }
-                }
-            }
+            serde_json::Value::String(text) if span(text).is_some() => found.push(text.clone()),
+            serde_json::Value::Object(map) => map.values().for_each(|value| collect(value, found)),
             serde_json::Value::Array(items) => items.iter().for_each(|item| collect(item, found)),
             _ => {}
         }
     }
-    let mut found = Vec::new();
     if let Ok(json) = serde_json::from_slice(body) {
+        let mut found = Vec::new();
         collect(&json, &mut found);
+        return found;
     }
-    found
+    let text = std::str::from_utf8(body).unwrap_or("");
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+    if lines.iter().all(|line| span(line).is_some()) {
+        lines.into_iter().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 fn unix_now() -> u64 {

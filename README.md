@@ -29,8 +29,8 @@ following rules you write.
 **Verified bots**: about 90 crawlers, AI bots, SEO tools, link previews and
 monitors, each with a category (`search-engine`, `ai-crawler`, `seo`, ...).
 Whether a request really comes from the bot it names is checked by Dazy itself,
-against the address lists Google, Bing, OpenAI, Perplexity and Apple publish,
-or by reverse DNS. Verified bots are not challenged during an attack; ones
+against the address lists their operators publish (Google, Bing, OpenAI,
+Perplexity, Apple, DuckDuckGo, Ahrefs, Stripe and others), or by reverse DNS. Verified bots are not challenged during an attack; ones
 using a name that is not theirs score 1.
 
 The address only decides where a visitor starts. A real person on a VPN can

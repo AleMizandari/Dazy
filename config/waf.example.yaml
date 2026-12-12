@@ -316,7 +316,8 @@ behaviour:
 # Bots that name themselves in their User-Agent (search engines, AI crawlers,
 # SEO tools, link previews, monitoring, ...): which one a request names, its
 # category, and whether its address is really that bot's. Checked against the
-# address lists the operators publish (Google, Bing, OpenAI, Perplexity, Apple),
+# address lists the operators publish (Google, Bing, OpenAI, Perplexity, Apple,
+# DuckDuckGo, Ahrefs, UptimeRobot, Pingdom, Stripe, ...),
 # fetched in the background, or by reverse DNS confirmed forward (Yandex, Baidu,
 # Ahrefs, ...), looked up once per address and kept. A verified bot scores 50
 # (`verified-bot`) and is spared the challenge during an attack; per-address

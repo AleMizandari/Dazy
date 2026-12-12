@@ -12,8 +12,10 @@
 # `SogouMobileBrowser`. `^token` is found only where the User-Agent begins.
 # Where several start at the same place, the longest wins.
 #
-# A list line is: `list`, a name, and a URL of JSON with `ipv4Prefix` and
-# `ipv6Prefix` entries, as Google publishes them. Lines of one name add up.
+# A list line is: `list`, a name, and the URL of a list of addresses and
+# prefixes: JSON that holds them as strings, or text with one to a line.
+# Lines of one name add up. A bot whose list is here is judged by it alone, so
+# only lists that hold every address the bot uses belong in this file.
 #
 # Categories: search-engine ai-crawler ai-search ai-assistant seo advertising
 # page-preview feed-fetcher monitoring archiver accessibility webhooks
@@ -31,6 +33,16 @@ list chatgpt     https://openai.com/chatgpt-user.json
 list perplexity  https://www.perplexity.ai/perplexitybot.json
 list perplexity-user https://www.perplexity.ai/perplexity-user.json
 list apple       https://search.developer.apple.com/applebot.json
+list duckduckbot https://duckduckgo.com/duckduckbot.json
+list duckassist  https://duckduckgo.com/duckassistbot.json
+list ccbot       https://index.commoncrawl.org/ccbot.json
+list ahrefs      https://api.ahrefs.com/v3/public/crawler-ip-ranges
+list mistral     https://mistral.ai/mistralai-user-ips.json
+list uptimerobot https://uptimerobot.com/inc/files/ips/IPv4andIPv6.txt
+list pingdom     https://my.pingdom.com/probes/ipv4
+list pingdom     https://my.pingdom.com/probes/ipv6
+list statuscake  https://app.statuscake.com/Workfloor/Locations.php?format=json
+list stripe      https://stripe.com/files/ips/ips_webhooks.txt
 
 # Search engines
 googlebot                Googlebot                search-engine  ranges:google rdns:googlebot.com
@@ -53,7 +65,7 @@ yandexdirect             YandexDirect             advertising    rdns:yandex.ru,
 yandexmetrika            YandexMetrika            monitoring     rdns:yandex.ru,yandex.net,yandex.com
 baiduspider              Baiduspider              search-engine  rdns:baidu.com,baidu.jp
 applebot                 Applebot                 search-engine  ranges:apple rdns:applebot.apple.com
-duckduckbot              DuckDuckBot              search-engine  -
+duckduckbot              DuckDuckBot              search-engine  ranges:duckduckbot
 petalbot                 PetalBot                 search-engine  rdns:petalsearch.com
 seznambot                SeznamBot                search-engine  rdns:seznam.cz
 yeti                     Yeti                     search-engine  rdns:naver.com
@@ -67,7 +79,7 @@ coccocbot                coccocbot                search-engine  -
 gptbot                   GPTBot                   ai-crawler     ranges:gptbot
 claudebot                ClaudeBot                ai-crawler     -
 anthropic-ai             anthropic-ai             ai-crawler     -
-ccbot                    CCBot                    ai-crawler     -
+ccbot                    CCBot                    ai-crawler     ranges:ccbot rdns:crawl.commoncrawl.org
 bytespider               Bytespider               ai-crawler     -
 amazonbot                Amazonbot                ai-crawler     rdns:crawl.amazonbot.amazon
 meta-externalagent       Meta-ExternalAgent       ai-crawler     -
@@ -89,12 +101,12 @@ youbot                   YouBot                   ai-search      -
 chatgpt-user             ChatGPT-User             ai-assistant   ranges:chatgpt
 perplexity-user          Perplexity-User          ai-assistant   ranges:perplexity-user
 claude-user              Claude-User              ai-assistant   -
-mistralai-user           MistralAI-User           ai-assistant   -
+mistralai-user           MistralAI-User           ai-assistant   ranges:mistral
 meta-externalfetcher     Meta-ExternalFetcher     ai-assistant   -
-duckassistbot            DuckAssistBot            ai-assistant   -
+duckassistbot            DuckAssistBot            ai-assistant   ranges:duckassist
 
 # SEO tools
-ahrefsbot                AhrefsBot                seo            rdns:ahrefs.com,ahrefs.net
+ahrefsbot                AhrefsBot                seo            ranges:ahrefs rdns:ahrefs.com,ahrefs.net
 ahrefssiteaudit          AhrefsSiteAudit          seo            rdns:ahrefs.com,ahrefs.net
 semrushbot               SemrushBot               seo            rdns:semrush.com
 siteauditbot             SiteAuditBot             seo            rdns:semrush.com
@@ -137,9 +149,9 @@ newsblur                 NewsBlur                 feed-fetcher   -
 inoreader                Inoreader                feed-fetcher   -
 
 # Uptime and performance monitoring
-uptimerobot              UptimeRobot              monitoring     -
-pingdom                  Pingdom                  monitoring     -
-statuscake               StatusCake               monitoring     -
+uptimerobot              UptimeRobot              monitoring     ranges:uptimerobot
+pingdom                  Pingdom                  monitoring     ranges:pingdom
+statuscake               StatusCake               monitoring     ranges:statuscake
 site24x7                 Site24x7                 monitoring     -
 newrelicpinger           NewRelicPinger           monitoring     -
 datadogsynthetics        Datadog-Synthetics       monitoring     -
@@ -154,7 +166,7 @@ google-site-verification Google-Site-Verification other          ranges:google-f
 
 # Webhooks and push notifications
 apis-google              APIs-Google              webhooks       ranges:google-special rdns:google.com
-^stripe                  Stripe                   webhooks       -
+^stripe                  Stripe                   webhooks       ranges:stripe
 github-hookshot          GitHub-Hookshot          webhooks       -
 
 # Security scanners that say who they are
