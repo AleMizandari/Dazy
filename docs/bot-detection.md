@@ -6,7 +6,8 @@ Cloudflare's scale, and a **class** naming the verdict (`browser`,
 full list is in `crates/security/src/bot.rs`). Rules read them as `bot.score`
 and `bot.class`; the origin gets them as `X-Bot-Score` and `X-Bot-Class`.
 
-The score is built from four layers.
+The score is built from four layers, and bots that name themselves are
+checked apart: see [Verified bots](#verified-bots).
 
 ## 1. Fingerprints
 
@@ -90,6 +91,76 @@ Each needs many requests before it counts. Two or more lower the score to 10
 (`bot-behaviour`); one alone is left to rules, as `behaviour.findings`.
 Verified crawlers and API endpoints are not recorded, and a client that passed
 a challenge is believed.
+
+## Verified bots
+
+Search engines, AI crawlers, SEO tools, link previews and monitoring name
+themselves in their User-Agent. Dazy knows about 90 of them, each with a
+category, in `crates/security/data/bots.txt`:
+
+| Category | For example |
+|---|---|
+| `search-engine` | Googlebot, Bingbot, YandexBot, Baiduspider, Applebot, DuckDuckBot |
+| `ai-crawler` | GPTBot, ClaudeBot, CCBot, Bytespider, Meta-ExternalAgent |
+| `ai-search` | OAI-SearchBot, PerplexityBot, Claude-SearchBot |
+| `ai-assistant` | ChatGPT-User, Perplexity-User, Claude-User |
+| `seo` | AhrefsBot, SemrushBot, MJ12bot, DotBot |
+| `advertising` | AdsBot-Google, Mediapartners-Google |
+| `page-preview` | facebookexternalhit, Twitterbot, Slackbot, Discordbot, WhatsApp |
+| `feed-fetcher`, `monitoring`, `archiver`, `accessibility`, `webhooks`, `security`, `other` | Feedly, UptimeRobot, archive.org_bot, ... |
+
+Anyone can write `Googlebot` in a User-Agent, so Dazy checks the address, by
+itself and without the IP reputation provider:
+
+- **Published lists.** Google, Bing, OpenAI, Perplexity and Apple publish the
+  addresses their bots use. Dazy fetches them in the background once a day and
+  keeps them in `lists_file`; a request looks its address up in memory. A bot
+  with a list is judged by it alone, and Google's crawlers each by the list of
+  their own kind: Googlebot's name from an AdsBot address is not Googlebot.
+- **Reverse DNS.** For bots whose operators say to (Yandex, Baidu, Ahrefs,
+  Semrush, ...), and for the others until their list has arrived, the
+  address's name must be under their domain and resolve back to the address.
+  Each address is looked up once and remembered for a day. When DNS does not
+  answer, the bot stays unverified and is asked about again five minutes later.
+
+A name counts only where it stands apart in the User-Agent: `YandexSearch`
+and `SogouMobileBrowser` are apps people use, and are not taken for bots.
+
+| Outcome | Score | Class |
+|---|---|---|
+| The address is the bot's | 50 | `verified-bot` |
+| The address is not the bot's | 1 | `spoofed-bot` |
+| No way to tell (the bot publishes nothing) | 5 | `declared-bot` |
+
+A verified bot is spared what the shield does to unproven clients during an
+attack (the challenge and the throttling of heavy hitters), and its behaviour
+is not recorded. Per-address limits still apply. On [API endpoints](#api-endpoints)
+a bot that cannot be checked, such as a webhook, keeps the neutral 50 of an
+API client.
+
+Checking costs a request nothing once its address is known. Reverse lookups
+are capped (`dns_per_sec`, `dns_at_once`): a flood of addresses claiming to be
+Googlebot costs no more than that, and past the cap a claim stays unverified
+without waiting.
+
+Rules see `bot.name`, `bot.category` and `bot.verified`. `bot.verified` is
+true for a bot Dazy verified, and for one the IP reputation provider vouches
+for. Anyone can use the name of a bot that cannot be checked, so a rule that
+lets a category through should ask for `bot.verified` as well:
+
+```yaml
+- id: fake-bots
+  expression: bot.class eq "spoofed-bot"
+  action: block
+- id: no-ai-training
+  expression: bot.category eq "ai-crawler"
+  action: block
+- id: doubtful-visitors
+  expression: bot.score lt 50 and not bot.verified
+  action: challenge
+```
+
+Add bots of your own with `verified_bots.file`, in the format of `bots.txt`.
 
 ## API endpoints
 
