@@ -40,6 +40,11 @@ pub struct Config {
     /// turns it off.
     #[serde(default = "default_behaviour")]
     pub behaviour: Option<waf_security::behaviour::BehaviourConfig>,
+    /// Bots that name themselves, and whether each request really comes from
+    /// the one it names. On with its defaults when the section is left out;
+    /// `verified_bots: null` turns it off.
+    #[serde(default = "default_verified_bots")]
+    pub verified_bots: Option<waf_security::verified_bots::VerifiedBotsConfig>,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -478,6 +483,10 @@ fn default_shield() -> Option<waf_shield::ShieldConfig> {
 }
 
 fn default_behaviour() -> Option<waf_security::behaviour::BehaviourConfig> {
+    Some(Default::default())
+}
+
+fn default_verified_bots() -> Option<waf_security::verified_bots::VerifiedBotsConfig> {
     Some(Default::default())
 }
 

@@ -42,6 +42,12 @@
 #   ip.src.is_tor  ip.src.is_proxy  ip.src.is_vpn  ip.src.is_relay
 #   ip.src.is_datacenter  ip.src.is_attacker  ip.src.is_bot  ip.src.is_verified_bot
 #   bot.score (1 = automated, 99 = human)  bot.class
+#   bot.name  bot.category  bot.verified     the bot the User-Agent names (Googlebot,
+#       GPTBot, ...), its category, and whether its address was checked to be its own,
+#       by Dazy or by the IP reputation provider. A name that cannot be checked can be
+#       anyone's: to let a category through, ask for bot.verified as well.
+#       Categories: search-engine ai-crawler ai-search ai-assistant seo advertising
+#       page-preview feed-fetcher monitoring archiver accessibility webhooks security other
 #   tls.ja3  tls.ja4  http2.fingerprint
 #   tls.client.kind (browser library tool bot unknown)  tls.client.name
 #       what the JA4 database knows the TLS stack to be, e.g. "Go crypto/tls (Go 1.27)"
@@ -73,6 +79,16 @@ rules:
       or starts_with(http.request.uri.path, "/wp-admin")
     action: block
 
+  - id: fake-bots
+    description: Names a crawler, from an address that is not that crawler's
+    expression: bot.class eq "spoofed-bot"
+    action: block
+
+  - id: ai-training
+    description: Crawlers that collect pages to train AI models
+    expression: bot.category eq "ai-crawler"
+    action: block
+
   - id: fake-browsers
     description: Says it is a browser, proven otherwise by its TLS or HTTP/2 stack
     expression: bot.class eq "spoofed-browser"
@@ -81,7 +97,7 @@ rules:
 
   - id: doubtful-visitors
     description: Anything that does not look like a person's browser proves itself first
-    expression: bot.score lt 50 and not ip.src.is_verified_bot
+    expression: bot.score lt 50 and not bot.verified
     action: challenge
 
   - id: login-needs-a-click
@@ -124,7 +140,7 @@ rules:
 
   - id: bots-slow-lane
     description: Likely-automated clients get a much smaller budget than people
-    expression: bot.score lt 30 and not http.request.is_api and not ip.src.is_verified_bot
+    expression: bot.score lt 30 and not http.request.is_api and not bot.verified
     action: rate_limit
     params: { requests: 30, period: 60 }
 
@@ -136,7 +152,7 @@ rules:
 
   - id: everyone
     description: Ceiling for any single client
-    expression: not ip.src.is_verified_bot
+    expression: not bot.verified
     action: rate_limit
     params: { requests: 1200, period: 60 }
 

@@ -206,6 +206,9 @@ fn run(cli: Cli) -> Result<(), String> {
         info!("shield: on");
     }
     let behaviour = cfg.behaviour.as_ref().map(|c| Arc::new(waf_security::behaviour::Behaviour::new(c)));
+    // Lives as long as the process: requests keep the bot they name
+    let verified_bots: Option<&'static waf_security::verified_bots::VerifiedBots> =
+        cfg.verified_bots.as_ref().map(waf_security::verified_bots::VerifiedBots::new).transpose()?.map(|b| &*Box::leak(Box::new(b)));
     if behaviour.is_some() {
         info!("behaviour: on");
     }
@@ -378,6 +381,9 @@ fn run(cli: Cli) -> Result<(), String> {
         server.add_service(background_service("waap-learning", services::WaapLearning(waap)));
     }
 
+    if let Some(bots) = verified_bots {
+        server.add_service(background_service("verified-bots", services::VerifiedBotsLists(bots)));
+    }
     let ip_intel = ip_intel.map(|(intel, worker)| {
         server.add_service(background_service("ip-intel", services::IpIntelService(worker)));
         intel
@@ -417,6 +423,7 @@ fn run(cli: Cli) -> Result<(), String> {
         sensor,
         shield: shield.clone(),
         behaviour,
+        verified_bots,
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),

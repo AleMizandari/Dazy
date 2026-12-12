@@ -34,6 +34,12 @@ pub struct Facts<'a> {
     /// 1 = automated, 99 = human.
     pub bot_score: u8,
     pub bot_class: &'a str,
+    /// The bot the User-Agent names, and its category (`search-engine`,
+    /// `ai-crawler`, ...); empty when it names none.
+    pub bot_name: &'a str,
+    pub bot_category: &'a str,
+    /// The address was checked to be that bot's.
+    pub bot_verified: bool,
     /// Empty on plain-HTTP connections.
     pub ja3: &'a str,
     pub ja4: &'a str,
@@ -173,6 +179,9 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "ip.src.is_verified_bot", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_verified_bot)) },
     FieldDef { name: "bot.score", ty: int, get: |f| LhsValue::Int(f.bot_score.into()) },
     FieldDef { name: "bot.class", ty: bytes, get: |f| text(f.bot_class) },
+    FieldDef { name: "bot.name", ty: bytes, get: |f| text(f.bot_name) },
+    FieldDef { name: "bot.category", ty: bytes, get: |f| text(f.bot_category) },
+    FieldDef { name: "bot.verified", ty: boolean, get: |f| LhsValue::Bool(f.bot_verified) },
     FieldDef { name: "tls.ja3", ty: bytes, get: |f| text(f.ja3) },
     FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
     FieldDef { name: "tls.client.kind", ty: bytes, get: |f| text(f.tls_client_kind) },

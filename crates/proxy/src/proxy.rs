@@ -29,6 +29,7 @@ use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
+use waf_security::verified_bots::{Bot as NamedBot, Verification, VerifiedBots};
 use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, Shield};
 use waf_stats::Stats;
 
@@ -60,6 +61,7 @@ pub struct WafProxy {
     pub shield: Option<Arc<Shield>>,
     /// Remembers what each client does across its requests.
     pub behaviour: Option<Arc<Behaviour>>,
+    pub verified_bots: Option<&'static VerifiedBots>,
     pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
@@ -93,6 +95,8 @@ pub struct Ctx {
     /// The client carries a challenge pass.
     has_pass: bool,
     bot: Option<Verdict>,
+    /// The bot the User-Agent names, and whether its address was checked to be its own.
+    named_bot: Option<(&'static NamedBot, Verification)>,
     /// This request as the client's behaviour record took it.
     behaviour: Option<behaviour::Observed>,
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
@@ -762,6 +766,10 @@ impl WafProxy {
             ip_info: ctx.ip.as_ref().map(ip_facts),
             bot_score: ctx.bot.map_or(0, |b| b.score),
             bot_class: ctx.bot.map_or("", |b| b.class),
+            bot_name: ctx.named_bot.map_or("", |(named, _)| named.name.as_str()),
+            bot_category: ctx.named_bot.map_or("", |(named, _)| named.category),
+            // by our own check, or by the provider's word for the address
+            bot_verified: ctx.bot == Some(bot::VERIFIED_BOT),
             ja3: tls.map_or("", |t| &t.ja3),
             ja4: tls.map_or("", |t| &t.ja4),
             tls_client_kind: tls.and_then(|t| t.known).map_or("unknown", |k| k.kind.name()),
@@ -1279,6 +1287,20 @@ impl ProxyHttp for WafProxy {
                     && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, client_ip, ja4, user_agent) || (!page && sensor.runs_in(sid, client_ip, ja4, user_agent))));
         }
 
+        // A bot that names itself is checked to be the one it names. A verified
+        // one is spared what the shield does to unproven clients in an attack.
+        if let (Some(bots), Some(ip)) = (self.verified_bots, client_ip) {
+            if let Some(named) = user_agent.and_then(|ua| bots.identify(ua)) {
+                // a banned client is about to be dropped: no lookup is spent on it
+                let now = Instant::now();
+                let banned = self.shield.as_ref().is_some_and(|shield| shield.client_status(ip, now).banned_for.is_some());
+                let verification = bots.verify(named, ip, now, !banned).await;
+                verdict = bot::known_bot(verdict, verification);
+                ctx.verified |= verification == Verification::Verified;
+                ctx.named_bot = Some((named, verification));
+            }
+        }
+
         // 1. The shield: floods and abusive clients are turned away before
         //    anything else is spent on them.
         if let Some(shield) = &self.shield {
@@ -1292,7 +1314,7 @@ impl ProxyHttp for WafProxy {
         // 2. Who the client is: its stack, its address, what its browser
         //    reported, how it behaved so far. Verified crawlers and API
         //    callers are programs by right: their behaviour is not recorded.
-        let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT));
+        let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT)) || ctx.named_bot.is_some_and(|(_, v)| v == Verification::Verified);
         if let (Some(behaviour), Some(site), Some(ip), false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot) {
             let header = |name| req.headers.get(name).and_then(|v: &http::HeaderValue| v.to_str().ok());
             let path = req.uri.path();
@@ -1325,6 +1347,10 @@ impl ProxyHttp for WafProxy {
         }
 
         ctx.signals.push_str(verdict.class);
+        if let Some((named, _)) = ctx.named_bot {
+            ctx.signals.push(',');
+            ctx.signals.push_str(&named.name);
+        }
         if let Some(ip) = &ctx.ip {
             ctx.signals.push(',');
             ctx.signals.push_str(bot::IpKind::of(ip).name());

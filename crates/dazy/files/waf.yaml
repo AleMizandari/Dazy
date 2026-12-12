@@ -18,6 +18,9 @@ waap:
     enabled: true
     state_file: /var/lib/dazy/waap-learning.json
 
+verified_bots:
+  lists_file: /var/lib/dazy/bot-lists.json
+
 cache:
   disk:
     path: /var/cache/dazy

@@ -313,6 +313,27 @@ behaviour:
   clients: 100000                    # remembered at once, ~250 bytes each
   idle_secs: 1800                    # unseen this long: starts over
 
+# Bots that name themselves in their User-Agent (search engines, AI crawlers,
+# SEO tools, link previews, monitoring, ...): which one a request names, its
+# category, and whether its address is really that bot's. Checked against the
+# address lists the operators publish (Google, Bing, OpenAI, Perplexity, Apple),
+# fetched in the background, or by reverse DNS confirmed forward (Yandex, Baidu,
+# Ahrefs, ...), looked up once per address and kept. A verified bot scores 50
+# (`verified-bot`) and is spared the challenge during an attack; per-address
+# limits still apply. One whose address is not its own scores 1 (`spoofed-bot`).
+# Rules see bot.name, bot.category and bot.verified. The list of bots is
+# crates/security/data/bots.txt. On with these defaults when left out;
+# `verified_bots: null` turns it off.
+verified_bots:
+  # file: /etc/waf/bots.txt           # your own entries, in the same format; they win
+  lists_file: /var/lib/waf/bot-lists.json   # the fetched lists, kept across restarts
+  refresh_hours: 24
+  dns_per_sec: 20                     # reverse lookups at most, per second...
+  dns_at_once: 32                     # ...and under way at once; past either, a
+                                      # claim stays unverified, and nothing waits
+  dns_timeout_ms: 2000
+  dns_cache: 100000                   # addresses whose name is kept
+
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:
   max_keys: 1000000

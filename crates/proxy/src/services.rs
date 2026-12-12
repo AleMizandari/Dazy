@@ -177,6 +177,15 @@ impl BackgroundService for UploadWatch {
 }
 
 /// Drains the IP lookup queue.
+pub struct VerifiedBotsLists(pub &'static waf_security::verified_bots::VerifiedBots);
+
+#[async_trait]
+impl BackgroundService for VerifiedBotsLists {
+    async fn start(&self, shutdown: ShutdownWatch) {
+        self.0.run(shutdown).await
+    }
+}
+
 pub struct IpIntelService(pub waf_security::ipintel::Worker);
 
 #[async_trait]
