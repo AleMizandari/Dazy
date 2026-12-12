@@ -33,7 +33,7 @@ fn requests_are_counted_by_site_and_broken_down() {
     let s = stats();
     s.record(&request("shop", "203.0.113.1", "/product/123"));
     s.record(&request("shop", "203.0.113.1", "/product/456"));
-    s.record(&Request { rules: "r1,r2", attacks: &["SQL Injection".to_string()], action: "waf-blocked", status: 403, ..request("shop", "198.51.100.7", "/search") });
+    s.record(&Request { rules: "r1,r2", attacks: &["SQL Injection".to_string()], action: "waf-blocked", status: 403, bot_name: "GPTBot", bot_category: "ai-crawler", ..request("shop", "198.51.100.7", "/search") });
     s.record(&request("", "198.51.100.7", "/"));
     s.handshake("shop", None);
     s.handshake("shop", Some("handshake-rate"));
@@ -53,6 +53,8 @@ fn requests_are_counted_by_site_and_broken_down() {
     assert_eq!(top(minute, "rule"), [("r1", 1), ("r2", 1)]);
     assert_eq!(top(minute, "attack"), [("SQL Injection", 1)]);
     assert_eq!(top(minute, "refused"), [("handshake-rate", 1)]);
+    assert_eq!(top(minute, "bot_name"), [("GPTBot", 1)]);
+    assert_eq!(top(minute, "bot_category"), [("ai-crawler", 1)]);
     assert!(!minute.top.contains_key("ja4"), "empty values are left out");
     assert_eq!(minute.took_ms.p50, Some(5.0));
     assert_eq!(shop.seconds.last().unwrap().actions.get("waf-blocked"), Some(&1));

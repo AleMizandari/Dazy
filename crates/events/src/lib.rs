@@ -106,6 +106,9 @@ pub struct Event<'a> {
     pub visitor: &'a str,
     pub bot_score: Option<u8>,
     pub bot: &'a str,
+    /// The bot the User-Agent names, and its category; empty when it names none.
+    pub bot_name: &'a str,
+    pub bot_category: &'a str,
     /// The layers behind the bot score.
     pub signals: &'a str,
     /// What the WAF did; "passed" for nothing.
@@ -208,6 +211,8 @@ pub struct Record {
     pub visitor: String,
     pub bot_score: Option<u8>,
     pub bot: String,
+    pub bot_name: String,
+    pub bot_category: String,
     pub signals: String,
     pub action: String,
     pub shield: String,
@@ -406,6 +411,8 @@ fn encode(buf: &mut Vec<u8>, e: &Event, time: u64, weight: u32) {
     put_joined(buf, 512, " ", |take| e.waf_keywords.iter().for_each(|k| take(k)));
     put(buf, e.waf_value, 512);
     put(buf, e.response_type, 64);
+    put(buf, e.bot_name, 40);
+    put(buf, e.bot_category, 24);
     let len = (buf.len() - start - 2) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_le_bytes());
 }
@@ -520,6 +527,8 @@ fn decode(body: &[u8], node: &str) -> Record {
         waf_keywords: f.string(),
         waf_value: f.string(),
         response_type: f.string(),
+        bot_name: f.string(),
+        bot_category: f.string(),
     }
 }
 

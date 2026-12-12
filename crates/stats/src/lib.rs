@@ -69,6 +69,9 @@ pub enum Dim {
     Visitor,
     /// The bot score's class.
     Bot,
+    /// The bot the User-Agent names, and its category.
+    BotName,
+    BotCategory,
     /// What the WAF did.
     Action,
     /// Why the shield stepped in.
@@ -85,7 +88,7 @@ pub enum Dim {
     Refused,
 }
 
-const DIMS: usize = 21;
+const DIMS: usize = 23;
 
 impl Dim {
     pub const ALL: [Dim; DIMS] = [
@@ -102,6 +105,8 @@ impl Dim {
         Dim::UserAgent,
         Dim::Visitor,
         Dim::Bot,
+        Dim::BotName,
+        Dim::BotCategory,
         Dim::Action,
         Dim::Shield,
         Dim::Rule,
@@ -127,6 +132,8 @@ impl Dim {
             Dim::UserAgent => "user_agent",
             Dim::Visitor => "visitor",
             Dim::Bot => "bot",
+            Dim::BotName => "bot_name",
+            Dim::BotCategory => "bot_category",
             Dim::Action => "action",
             Dim::Shield => "shield",
             Dim::Rule => "rule",
@@ -162,6 +169,8 @@ pub struct Request<'a> {
     pub user_agent: &'a str,
     pub visitor: &'a str,
     pub bot: &'a str,
+    pub bot_name: &'a str,
+    pub bot_category: &'a str,
     pub action: &'a str,
     pub shield: &'a str,
     /// Ids of the rules matched, comma-separated.
@@ -646,6 +655,8 @@ impl Stats {
             t.add(Dim::UserAgent, cut(r.user_agent, 160));
             t.add(Dim::Visitor, r.visitor);
             t.add(Dim::Bot, r.bot);
+            t.add(Dim::BotName, r.bot_name);
+            t.add(Dim::BotCategory, r.bot_category);
             t.add(Dim::Action, r.action);
             t.add(Dim::Shield, r.shield);
             for rule in r.rules.split(',') {

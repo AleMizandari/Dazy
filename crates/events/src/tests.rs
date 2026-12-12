@@ -70,6 +70,8 @@ fn a_request_is_read_back_as_it_was_recorded() {
         visitor: "likely-automated",
         bot_score: Some(12),
         bot: "tls-mismatch",
+        bot_name: "GPTBot",
+        bot_category: "ai-crawler",
         signals: "tls-mismatch,datacenter",
         action: "waf-blocked",
         shield: "rate",
@@ -112,6 +114,7 @@ fn a_request_is_read_back_as_it_was_recorded() {
     assert_eq!(r.h2, "1:65536;4:6291456|15663105|0|m,a,s,p");
     assert_eq!((r.user_agent.as_str(), r.referer.as_str(), r.visitor.as_str()), ("Mozilla/5.0", "https://shop.test/", "likely-automated"));
     assert_eq!((r.bot_score, r.bot.as_str(), r.signals.as_str()), (Some(12), "tls-mismatch", "tls-mismatch,datacenter"));
+    assert_eq!((r.bot_name.as_str(), r.bot_category.as_str()), ("GPTBot", "ai-crawler"));
     assert_eq!((r.action.as_str(), r.shield.as_str(), r.rules.as_str()), ("waf-blocked", "rate", "r1,r2"));
     assert_eq!((r.attacks.as_str(), r.waf_score, r.waf_location.as_str(), r.waf_param.as_str()), ("sql injection,xss", 91, "body", "q"));
     assert_eq!((r.behaviour.as_str(), r.sensor.as_str(), r.sensor_findings.as_str()), ("scan", "automation", "webdriver+signals-missing"));
@@ -124,9 +127,21 @@ fn a_request_is_read_back_as_it_was_recorded() {
     assert!(r.time > 1_700_000_000_000);
 
     let r = &records[1];
-    assert_eq!((r.path.as_str(), r.bot_score, r.took_us), ("/", None, None));
+    assert_eq!((r.path.as_str(), r.bot_score, r.took_us, r.bot_name.as_str()), ("/", None, None, ""));
     assert_eq!(r.ip, Some("2001:db8::1".parse().unwrap()));
     assert_eq!(events.counts().written, 2);
+}
+
+#[test]
+fn a_record_from_before_bots_were_named_reads_with_no_bot() {
+    let mut buf = Vec::new();
+    encode(&mut buf, &Event { bot_name: "GPTBot", bot_category: "ai-crawler", response_type: "text/html", ..passed("/") }, 1, 1);
+    let r = decode(&buf[2..], "test");
+    assert_eq!((r.bot_name.as_str(), r.bot_category.as_str()), ("GPTBot", "ai-crawler"));
+    // as an older proxy wrote it: the record ends with the response's type
+    let older = &buf[2..buf.len() - 2 - "GPTBot".len() - "ai-crawler".len()];
+    let r = decode(older, "test");
+    assert_eq!((r.response_type.as_str(), r.bot_name.as_str(), r.bot_category.as_str()), ("text/html", "", ""));
 }
 
 #[test]

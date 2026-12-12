@@ -256,7 +256,8 @@ cache:
 
 # Traffic counters per site: requests, bytes, unique addresses, response times,
 # and the largest values by host, path (ids as {id}), country, ASN, IP, JA4, TLS
-# client, user agent, person or program, bot class, what the WAF did and why
+# client, user agent, person or program, bot class, bot name and category
+# (Googlebot, ai-crawler, ...), what the WAF did and why
 # (shield, rules, attacks, behaviour, sensor), cache, status, and refused
 # connections and handshakes. Per second for the last two minutes, per minute
 # for `minutes`. Fixed memory: at most `top` values per breakdown and minute,
