@@ -10,3 +10,4 @@ pub mod ja4db;
 pub mod sensor;
 pub mod tls_fingerprint;
 pub mod ua;
+pub mod verified_bots;

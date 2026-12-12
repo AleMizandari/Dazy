@@ -45,9 +45,11 @@ pub const UNVERIFIED: Verdict = verdict(50, "unverified");
 /// TLS and HTTP/2 both match the claimed browser. Not 99: good impersonation tools exist.
 pub const BROWSER: Verdict = verdict(80, "browser");
 
-/// Self-declared bot coming from an address the provider knows as a legitimate crawler
-/// (Googlebot and the like). Automated, but usually welcome: scored neutral.
+/// Self-declared bot whose address was checked to be its own (Googlebot and the
+/// like), by us or by the provider. Automated, but usually welcome: scored neutral.
 pub const VERIFIED_BOT: Verdict = verdict(50, "verified-bot");
+/// Names a bot from an address that is checked not to be that bot's.
+pub const SPOOFED_BOT: Verdict = verdict(1, "spoofed-bot");
 /// The provider rates it 80+ out of 100, or lists it as an attack source and rates it 50+.
 /// The attacker flag alone is not trusted: it is set on some harmless public services.
 pub const BAD_IP: Verdict = verdict(1, "bad-ip");
@@ -355,6 +357,18 @@ pub fn apply_behaviour(base: Verdict, findings: crate::behaviour::Findings) -> V
     }
 }
 
+/// Folds in whether the bot the User-Agent names was verified.
+pub fn known_bot(identity: Verdict, verification: crate::verified_bots::Verification) -> Verdict {
+    use crate::verified_bots::Verification::*;
+    match verification {
+        Verified => VERIFIED_BOT,
+        Spoofed => SPOOFED_BOT,
+        // on an API endpoint a program is expected, whatever it calls itself
+        Unknown if identity == API_CLIENT => identity,
+        Unknown => lower(identity, DECLARED_BOT),
+    }
+}
+
 /// What kind of network an address belongs to, worst finding first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IpKind {
@@ -430,6 +444,8 @@ pub fn combine(identity: Verdict, ip: &IpInfo) -> Verdict {
     use IpKind::*;
     let kind = IpKind::of(ip);
     match (identity, kind) {
+        // what we checked ourselves stands
+        (VERIFIED_BOT | SPOOFED_BOT, _) => identity,
         (BROWSER, Bad) => BAD_IP_BROWSER,
         (_, Bad) => BAD_IP,
         (DECLARED_BOT, _) if ip.has(flag::GOOD_BOT) => VERIFIED_BOT,
@@ -746,9 +762,25 @@ mod tests {
         assert_eq!(combine(UNVERIFIED, &ip(flag::TOR, 95)), BAD_IP);
         assert_eq!(combine(BROWSER, &ip(flag::BOT, 40)), BOT_IP_BROWSER);
         assert_eq!(combine(BROWSER, &ip(flag::SPAM, 30)), RISKY_BROWSER);
-        assert_eq!(combine(VERIFIED_BOT, &ip(0, 90)), BAD_IP);
+        // a bot verified by its operator's list or DNS is that bot, whatever its address's record
+        assert_eq!(combine(VERIFIED_BOT, &ip(0, 90)), VERIFIED_BOT);
+        assert_eq!(combine(SPOOFED_BOT, &crawler), SPOOFED_BOT);
         assert_eq!(combine(SPOOFED_BROWSER, &clean), SPOOFED_BROWSER);
         assert_eq!(combine(LIBRARY, &clean), LIBRARY);
+    }
+
+    #[test]
+    fn a_named_bot_is_what_its_verification_says() {
+        use crate::verified_bots::Verification::*;
+        assert_eq!(known_bot(DECLARED_BOT, Verified), VERIFIED_BOT);
+        assert_eq!(known_bot(DECLARED_BOT, Spoofed), SPOOFED_BOT);
+        assert_eq!(known_bot(DECLARED_BOT, Unknown), DECLARED_BOT);
+        // a name like WhatsApp's, with no bot or crawler in it, is a bot's all the same
+        assert_eq!(known_bot(UNKNOWN, Unknown), DECLARED_BOT);
+        assert_eq!(known_bot(BROWSER, Spoofed), SPOOFED_BOT);
+        // a webhook on an API endpoint stays an API client, unless its name is proven false
+        assert_eq!(known_bot(API_CLIENT, Unknown), API_CLIENT);
+        assert_eq!(known_bot(API_CLIENT, Spoofed), SPOOFED_BOT);
     }
 
     #[test]

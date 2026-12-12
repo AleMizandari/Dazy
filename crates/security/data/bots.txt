@@ -1,0 +1,161 @@
+# Bots that say who they are in their User-Agent: what each is for, and how to
+# check that a request comes from it and not from someone using its name.
+# Our own list.
+#
+# A bot line is: token, name, category, and how it is verified:
+#   ranges:<list>,...   its address is in a list its operator publishes (below)
+#   rdns:<domain>,...   its address's reverse DNS name is under one of these
+#                       domains, and that name resolves back to the address
+#   -                   no way to check: it counts as a declared bot only
+# The token is found anywhere in the User-Agent, in any case, standing apart:
+# no letter or digit right before or after it, so `sogou` is not found in
+# `SogouMobileBrowser`. `^token` is found only where the User-Agent begins.
+# Where several start at the same place, the longest wins.
+#
+# A list line is: `list`, a name, and a URL of JSON with `ipv4Prefix` and
+# `ipv6Prefix` entries, as Google publishes them. Lines of one name add up.
+#
+# Categories: search-engine ai-crawler ai-search ai-assistant seo advertising
+# page-preview feed-fetcher monitoring archiver accessibility webhooks
+# security other
+
+# Google's crawlers each use the addresses of their own kind only
+list google          https://developers.google.com/static/search/apis/ipranges/googlebot.json
+list google-special  https://developers.google.com/static/search/apis/ipranges/special-crawlers.json
+list google-fetchers https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers.json
+list google-fetchers https://developers.google.com/static/search/apis/ipranges/user-triggered-fetchers-google.json
+list bing        https://www.bing.com/toolbox/bingbot.json
+list gptbot      https://openai.com/gptbot.json
+list oai-search  https://openai.com/searchbot.json
+list chatgpt     https://openai.com/chatgpt-user.json
+list perplexity  https://www.perplexity.ai/perplexitybot.json
+list perplexity-user https://www.perplexity.ai/perplexity-user.json
+list apple       https://search.developer.apple.com/applebot.json
+
+# Search engines
+googlebot                Googlebot                search-engine  ranges:google rdns:googlebot.com
+storebot-google          Storebot-Google          search-engine  ranges:google rdns:googlebot.com
+google-inspectiontool    Google-InspectionTool    search-engine  ranges:google rdns:googlebot.com
+googleother              GoogleOther              other          ranges:google rdns:googlebot.com
+bingbot                  Bingbot                  search-engine  ranges:bing rdns:search.msn.com
+msnbot                   msnbot                   search-engine  rdns:search.msn.com
+yandexbot                YandexBot                search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandeximages             YandexImages             search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexvideo              YandexVideo              search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexmedia              YandexMedia              search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexnews               YandexNews               search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexmobilebot          YandexMobileBot          search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexrenderresourcesbot YandexRenderResourcesBot search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexaccessibilitybot   YandexAccessibilityBot   search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexfavicons           YandexFavicons           search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexwebmaster          YandexWebmaster          search-engine  rdns:yandex.ru,yandex.net,yandex.com
+yandexdirect             YandexDirect             advertising    rdns:yandex.ru,yandex.net,yandex.com
+yandexmetrika            YandexMetrika            monitoring     rdns:yandex.ru,yandex.net,yandex.com
+baiduspider              Baiduspider              search-engine  rdns:baidu.com,baidu.jp
+applebot                 Applebot                 search-engine  ranges:apple rdns:applebot.apple.com
+duckduckbot              DuckDuckBot              search-engine  -
+petalbot                 PetalBot                 search-engine  rdns:petalsearch.com
+seznambot                SeznamBot                search-engine  rdns:seznam.cz
+yeti                     Yeti                     search-engine  rdns:naver.com
+slurp                    Yahoo-Slurp              search-engine  rdns:crawl.yahoo.net
+sogou                    Sogou                    search-engine  -
+qwantbot                 Qwantbot                 search-engine  -
+mojeekbot                MojeekBot                search-engine  -
+coccocbot                coccocbot                search-engine  -
+
+# AI crawlers: collect pages to train models
+gptbot                   GPTBot                   ai-crawler     ranges:gptbot
+claudebot                ClaudeBot                ai-crawler     -
+anthropic-ai             anthropic-ai             ai-crawler     -
+ccbot                    CCBot                    ai-crawler     -
+bytespider               Bytespider               ai-crawler     -
+amazonbot                Amazonbot                ai-crawler     rdns:crawl.amazonbot.amazon
+meta-externalagent       Meta-ExternalAgent       ai-crawler     -
+google-cloudvertexbot    Google-CloudVertexBot    ai-crawler     ranges:google rdns:googlebot.com
+cohere-ai                cohere-ai                ai-crawler     -
+diffbot                  Diffbot                  ai-crawler     -
+ai2bot                   AI2Bot                   ai-crawler     -
+imagesiftbot             ImagesiftBot             ai-crawler     -
+timpibot                 Timpibot                 ai-crawler     -
+omgilibot                omgilibot                ai-crawler     -
+
+# AI search: index pages for an AI's answers
+oai-searchbot            OAI-SearchBot            ai-search      ranges:oai-search
+perplexitybot            PerplexityBot            ai-search      ranges:perplexity
+claude-searchbot         Claude-SearchBot         ai-search      -
+youbot                   YouBot                   ai-search      -
+
+# AI assistants: fetch a page because a person asked
+chatgpt-user             ChatGPT-User             ai-assistant   ranges:chatgpt
+perplexity-user          Perplexity-User          ai-assistant   ranges:perplexity-user
+claude-user              Claude-User              ai-assistant   -
+mistralai-user           MistralAI-User           ai-assistant   -
+meta-externalfetcher     Meta-ExternalFetcher     ai-assistant   -
+duckassistbot            DuckAssistBot            ai-assistant   -
+
+# SEO tools
+ahrefsbot                AhrefsBot                seo            rdns:ahrefs.com,ahrefs.net
+ahrefssiteaudit          AhrefsSiteAudit          seo            rdns:ahrefs.com,ahrefs.net
+semrushbot               SemrushBot               seo            rdns:semrush.com
+siteauditbot             SiteAuditBot             seo            rdns:semrush.com
+mj12bot                  MJ12bot                  seo            -
+dotbot                   DotBot                   seo            -
+rogerbot                 rogerbot                 seo            -
+dataforseobot            DataForSeoBot            seo            -
+serpstatbot              serpstatbot              seo            -
+barkrowler               Barkrowler               seo            -
+blexbot                  BLEXBot                  seo            -
+
+# Advertising
+adsbot-google            AdsBot-Google            advertising    ranges:google-special rdns:google.com
+mediapartners-google     Mediapartners-Google     advertising    ranges:google-special rdns:google.com
+adidxbot                 AdIdxBot                 advertising    ranges:bing rdns:search.msn.com
+facebookcatalog          facebookcatalog          advertising    -
+
+# Link previews in chats and social networks
+facebookexternalhit      facebookexternalhit      page-preview   -
+twitterbot               Twitterbot               page-preview   -
+linkedinbot              LinkedInBot              page-preview   -
+slackbot                 Slackbot                 page-preview   -
+slack-imgproxy           Slack-ImgProxy           page-preview   -
+discordbot               Discordbot               page-preview   -
+telegrambot              TelegramBot              page-preview   -
+^whatsapp                WhatsApp                 page-preview   -
+pinterestbot             Pinterestbot             page-preview   -
+redditbot                redditbot                page-preview   -
+skypeuripreview          SkypeUriPreview          page-preview   -
+bingpreview              BingPreview              page-preview   rdns:search.msn.com
+embedly                  Embedly                  page-preview   -
+iframely                 Iframely                 page-preview   -
+mastodon                 Mastodon                 page-preview   -
+
+# Feed readers
+feedfetcher-google       FeedFetcher-Google       feed-fetcher   ranges:google-fetchers
+feedly                   Feedly                   feed-fetcher   -
+feedbin                  Feedbin                  feed-fetcher   -
+newsblur                 NewsBlur                 feed-fetcher   -
+inoreader                Inoreader                feed-fetcher   -
+
+# Uptime and performance monitoring
+uptimerobot              UptimeRobot              monitoring     -
+pingdom                  Pingdom                  monitoring     -
+statuscake               StatusCake               monitoring     -
+site24x7                 Site24x7                 monitoring     -
+newrelicpinger           NewRelicPinger           monitoring     -
+datadogsynthetics        Datadog-Synthetics       monitoring     -
+
+# Archives
+archive.org_bot          archive.org_bot          archiver       -
+ia_archiver              ia_archiver              archiver       -
+
+# Fetch on a person's behalf: reading aloud, site checks
+google-read-aloud        Google-Read-Aloud        accessibility  ranges:google-fetchers
+google-site-verification Google-Site-Verification other          ranges:google-fetchers
+
+# Webhooks and push notifications
+apis-google              APIs-Google              webhooks       ranges:google-special rdns:google.com
+^stripe                  Stripe                   webhooks       -
+github-hookshot          GitHub-Hookshot          webhooks       -
+
+# Security scanners that say who they are
+censysinspect            CensysInspect            security       -
