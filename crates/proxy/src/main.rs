@@ -299,12 +299,14 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut default_site = None;
     for (i, sc) in cfg.sites.iter().enumerate() {
         let sni = sc.upstream_sni.clone().unwrap_or_else(|| sc.hosts[0].clone());
+        let mut check = if sc.upstream_tls {
+            TcpHealthCheck::new_tls(&sni)
+        } else {
+            TcpHealthCheck::new()
+        };
+        check.peer_template.options.connection_timeout = Some(Duration::from_millis(cfg.upstream.connect_timeout_ms));
         let health = balancer::HealthCheck {
-            check: if sc.upstream_tls {
-                TcpHealthCheck::new_tls(&sni)
-            } else {
-                TcpHealthCheck::new()
-            },
+            check,
             interval: Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)),
         };
         let name = format!("health-check-{i}");
