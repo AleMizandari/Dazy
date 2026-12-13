@@ -22,6 +22,7 @@ use pingora::protocols::{GetProxyDigest, GetSocketDigest};
 use pingora::upstreams::peer::{Tracer, Tracing};
 use pingora::{Error, ErrorType, OrErr, Result};
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,6 +55,7 @@ pub fn reset_on_close(fd: RawFd) {
 #[derive(Debug)]
 pub struct Pending {
     since: Instant,
+    ip: Option<IpAddr>,
     /// The connection's socket, for as long as it is open.
     fd: Mutex<Option<RawFd>>,
     /// The handshake is over, one way or the other.
@@ -102,17 +104,28 @@ pub struct Handshakes {
     waiting: AtomicUsize,
     timed_out: AtomicU64,
     pushed_out: AtomicU64,
+    /// Told of the addresses whose handshakes come to nothing.
+    shield: Option<Arc<Shield>>,
 }
 
 impl Handshakes {
-    pub fn new(timeout: Option<Duration>, max: usize) -> Self {
-        Self { timeout, max, queue: Mutex::default(), waiting: AtomicUsize::new(0), timed_out: AtomicU64::new(0), pushed_out: AtomicU64::new(0) }
+    pub fn new(timeout: Option<Duration>, max: usize, shield: Option<Arc<Shield>>) -> Self {
+        Self { timeout, max, queue: Mutex::default(), waiting: AtomicUsize::new(0), timed_out: AtomicU64::new(0), pushed_out: AtomicU64::new(0), shield }
+    }
+
+    /// A connection that was opened and never got through its handshake: what
+    /// was sent was not TLS, or stopped, or the client went away. One is
+    /// nothing; an address that keeps at it is banned like any other.
+    fn failed(&self, pending: &Pending, now: Instant) {
+        if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
+            shield.strike(ip, waf_shield::Reason::Handshake, now);
+        }
     }
 
     /// A connection just accepted. When this is one too many, the one that has
     /// waited longest is closed.
-    fn begin(&self, fd: RawFd, now: Instant) -> Arc<Pending> {
-        let pending = Arc::new(Pending { since: now, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false) });
+    fn begin(&self, fd: RawFd, ip: Option<IpAddr>, now: Instant) -> Arc<Pending> {
+        let pending = Arc::new(Pending { since: now, ip, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false) });
         let mut queue = lock(&self.queue);
         queue.push_back(pending.clone());
         let waiting = self.waiting.fetch_add(1, Relaxed) + 1;
@@ -166,6 +179,7 @@ impl Handshakes {
         self.timed_out.fetch_add(late.len() as u64, Relaxed);
         for pending in late {
             pending.cut();
+            self.failed(&pending, now);
         }
     }
 
@@ -213,7 +227,10 @@ impl Tracing for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.handshakes.end(&self.pending);
+        // still under way when the connection went: it never finished
+        if self.handshakes.end(&self.pending) {
+            self.handshakes.failed(&self.pending, Instant::now());
+        }
     }
 }
 
@@ -254,7 +271,7 @@ impl PreTlsProcess for Gate {
             },
             _ => None,
         };
-        let pending = self.handshakes.begin(stream.as_raw_fd(), Instant::now());
+        let pending = self.handshakes.begin(stream.as_raw_fd(), peer, Instant::now());
         stream.tracer = Some(Tracer(Box::new(Held { pending: pending.clone(), handshakes: self.handshakes.clone(), _open: open })));
         // the way to find the handshake again from the connection, once TLS is around it
         let unused = pingora::http::ResponseHeader::build(200, Some(0))?;
@@ -301,15 +318,43 @@ mod tests {
     }
 
     #[test]
+    fn an_address_whose_handshakes_come_to_nothing_is_banned() {
+        let start = Instant::now();
+        let shield = Arc::new(Shield::new(waf_shield::ShieldConfig::default(), start).unwrap());
+        let handshakes = Arc::new(Handshakes::new(Some(Duration::from_secs(1)), 0, Some(shield.clone())));
+        let (stalls, finishes, leaves): (IpAddr, IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap(), "192.0.2.3".parse().unwrap());
+        let banned = |ip, at| shield.client_status(ip, at).banned_for.is_some();
+        for second in 0..5 {
+            let now = start + Duration::from_secs(second);
+            let (stalled, _client) = pair();
+            handshakes.begin(stalled.as_raw_fd(), Some(stalls), now);
+            let (good, _client) = pair();
+            let done = handshakes.begin(good.as_raw_fd(), Some(finishes), now);
+            handshakes.finished(&done);
+            assert!(!banned(stalls, now), "one that stalls now and then is not banned");
+            handshakes.sweep(now + Duration::from_secs(1));
+        }
+        let after = start + Duration::from_secs(6);
+        assert!(banned(stalls, after));
+        assert!(!banned(finishes, after));
+
+        // gone before its handshake was done: the connection's end says so
+        let (gone, _client) = pair();
+        let pending = handshakes.begin(gone.as_raw_fd(), Some(leaves), Instant::now());
+        drop(Held { pending, handshakes: handshakes.clone(), _open: None });
+        assert_eq!(shield.client_status(leaves, Instant::now()).strikes, 1);
+    }
+
+    #[test]
     fn a_handshake_that_takes_too_long_is_cut() {
-        let handshakes = Handshakes::new(Some(Duration::from_secs(10)), 0);
+        let handshakes = Handshakes::new(Some(Duration::from_secs(10)), 0, None);
         let start = Instant::now();
         let (slow, mut slow_client) = pair();
         let (quick, mut quick_client) = pair();
         let (late, mut late_client) = pair();
-        let _slow = handshakes.begin(slow.as_raw_fd(), start);
-        let done = handshakes.begin(quick.as_raw_fd(), start);
-        let _late = handshakes.begin(late.as_raw_fd(), start + Duration::from_secs(5));
+        let _slow = handshakes.begin(slow.as_raw_fd(), None, start);
+        let done = handshakes.begin(quick.as_raw_fd(), None, start);
+        let _late = handshakes.begin(late.as_raw_fd(), None, start + Duration::from_secs(5));
         handshakes.finished(&done);
         assert_eq!(handshakes.waiting(), 2);
 
@@ -329,18 +374,18 @@ mod tests {
 
     #[test]
     fn one_too_many_pushes_out_the_one_waiting_longest() {
-        let handshakes = Handshakes::new(Some(Duration::from_secs(10)), 2);
+        let handshakes = Handshakes::new(Some(Duration::from_secs(10)), 2, None);
         let now = Instant::now();
         let (first, mut first_client) = pair();
         let (second, mut second_client) = pair();
         let (third, mut third_client) = pair();
-        let first_pending = handshakes.begin(first.as_raw_fd(), now);
-        let _second = handshakes.begin(second.as_raw_fd(), now);
+        let first_pending = handshakes.begin(first.as_raw_fd(), None, now);
+        let _second = handshakes.begin(second.as_raw_fd(), None, now);
         // the first is through: it is not the one to go
         handshakes.finished(&first_pending);
         let (fourth, mut fourth_client) = pair();
-        let _third = handshakes.begin(third.as_raw_fd(), now);
-        let _fourth = handshakes.begin(fourth.as_raw_fd(), now);
+        let _third = handshakes.begin(third.as_raw_fd(), None, now);
+        let _fourth = handshakes.begin(fourth.as_raw_fd(), None, now);
         assert!(!ended(&mut first_client));
         assert!(ended(&mut second_client));
         assert!(!ended(&mut third_client) && !ended(&mut fourth_client));
@@ -349,10 +394,10 @@ mod tests {
 
     #[test]
     fn a_closed_connection_is_left_alone() {
-        let handshakes = Handshakes::new(Some(Duration::from_secs(1)), 0);
+        let handshakes = Handshakes::new(Some(Duration::from_secs(1)), 0, None);
         let now = Instant::now();
         let (server, mut client) = pair();
-        let pending = handshakes.begin(server.as_raw_fd(), now);
+        let pending = handshakes.begin(server.as_raw_fd(), None, now);
         // As when the stream is dropped: told first, closed after. Its number
         // then goes to the next socket opened, which must not be touched; the
         // socket is kept open here to stand for that one.
@@ -364,12 +409,12 @@ mod tests {
 
     #[test]
     fn what_is_kept_stays_bounded_whatever_arrives() {
-        let handshakes = Handshakes::new(Some(Duration::from_secs(3600)), 100);
+        let handshakes = Handshakes::new(Some(Duration::from_secs(3600)), 100, None);
         let now = Instant::now();
         let (server, _client) = pair();
         // one that never finishes at the front, and a flood behind it that does
         for i in 0..200_000 {
-            let pending = handshakes.begin(server.as_raw_fd(), now);
+            let pending = handshakes.begin(server.as_raw_fd(), None, now);
             if i > 0 {
                 handshakes.finished(&pending);
             }
@@ -378,7 +423,7 @@ mod tests {
         assert_eq!(handshakes.waiting(), 1);
         // and a flood that never finishes: all but the newest hundred are cut
         for _ in 0..200_000 {
-            handshakes.begin(server.as_raw_fd(), now);
+            handshakes.begin(server.as_raw_fd(), None, now);
         }
         assert_eq!(handshakes.waiting(), 100);
         assert!(lock(&handshakes.queue).len() <= 1024 * 4 + 1);

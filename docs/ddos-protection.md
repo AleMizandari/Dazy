@@ -15,6 +15,11 @@ off. Every field is explained in `config/waf.example.yaml` and
   handshakes from all addresses together.
 - **Requests:** per address and per network. Over the limit is a 429, and
   repeated offences become bans that grow longer each time.
+- **Connections that come to nothing:** what is sent is not TLS, the
+  handshake stalls, or the client goes away in the middle of it. Each counts
+  against the address like going over a limit, so a flood of them ends in
+  bans. A handshake costs the server far more than the client, and cannot be
+  made cheap: the address has to be kept from starting more.
 - **IPv6** clients count per /64, whatever address in their block they take.
 - `allow` lists networks that are never limited: your monitoring, your own
   services.

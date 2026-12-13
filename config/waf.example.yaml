@@ -200,6 +200,9 @@ shield:
     per_ip: { per_sec: 50, burst: 250 }  # over this: 429, and repeated offences ban
     per_network: { per_sec: 500, burst: 2500 }
   bans: { strikes: 5, strike_window_secs: 60, base_secs: 60, max_secs: 21600 }
+                                      # a strike is a second in which the address went over a
+                                      # limit, held a request body back, or opened a connection
+                                      # that never finished its TLS handshake
   attack:                             # "under attack": the rate jumps past
     multiple: 4                       #   4x its usual level and past `floor`
     floor: 100                        #   requests per second, per site

@@ -450,7 +450,7 @@ fn run(cli: Cli) -> Result<(), String> {
     http.h2_options = Some(h2_limits());
     let first_request = (limits.header_timeout_secs > 0).then(|| Duration::from_secs(limits.header_timeout_secs));
     let handshake_timeout = (limits.handshake_timeout_secs > 0).then(|| Duration::from_secs(limits.handshake_timeout_secs));
-    let handshakes = Arc::new(handshakes::Handshakes::new(handshake_timeout, limits.handshakes_max));
+    let handshakes = Arc::new(handshakes::Handshakes::new(handshake_timeout, limits.handshakes_max, shield.clone()));
     let blocked = cfg.blocked_ips.iter().map(|ip| ip.to_canonical()).collect();
     let admission = Arc::new(filter::Admission { blocked, shield: shield.clone(), stats: stats.clone() });
     let app = h2_capture::FingerprintApp { app: Arc::new(http), shield: shield.clone(), admission: admission.clone(), handshakes: handshakes.clone(), first_request };

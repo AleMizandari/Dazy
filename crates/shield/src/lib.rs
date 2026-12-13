@@ -83,6 +83,8 @@ pub enum Reason {
     CacheBusting,
     /// The address sent a request body too slowly, or stopped sending it.
     SlowBody,
+    /// The address opened a connection and did not finish its TLS handshake.
+    Handshake,
 }
 
 impl Reason {
@@ -107,6 +109,7 @@ impl Reason {
             Self::CacheMissRate => "cache-miss-rate",
             Self::CacheBusting => "cache-busting",
             Self::SlowBody => "slow-body",
+            Self::Handshake => "handshake",
         }
     }
 
