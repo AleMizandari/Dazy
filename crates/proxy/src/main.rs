@@ -24,7 +24,8 @@ use log::{info, warn};
 use pingora::apps::HttpServerOptions;
 use pingora::lb::health_check::TcpHealthCheck;
 use pingora::listeners::tls::TlsSettings;
-use pingora::listeners::TcpSocketOptions;
+use pingora::listeners::{ListenerConfig, TcpSocketOptions};
+use pingora::protocols::l4::stream::L4BufferSettings;
 use pingora::services::listening::Service;
 use pingora::server::configuration::{Opt, ServerConf};
 use pingora::server::Server;
@@ -154,6 +155,14 @@ fn check_ips(cfg: &Config, ips: &[std::net::IpAddr]) -> Result<(), String> {
 /// HTTP/2 limits against the attacks of the protocol itself: rapid reset
 /// (CVE-2023-44487) and made-you-reset (CVE-2025-8671) floods, oversized
 /// header lists, and clients that read responses too slowly.
+/// The read buffer every accepted connection gets, zeroed. Pingora's own is
+/// 64 KB: from 16 KB up the allocator zeroes by giving the pages back to the
+/// kernel, which stops every core to flush its page tables, once per
+/// connection. A connection flood then costs more in that than in anything else.
+fn read_buffer() -> L4BufferSettings {
+    L4BufferSettings::default().read(14 * 1024)
+}
+
 fn h2_limits() -> pingora::protocols::http::v2::server::H2Options {
     let mut options = pingora::protocols::http::v2::server::default_h2_options();
     options
@@ -457,7 +466,7 @@ fn run(cli: Cli) -> Result<(), String> {
     sock_opt.tcp_fastopen = cfg.listeners.tcp_fastopen;
 
     for addr in &cfg.listeners.http {
-        service.add_tcp_with_settings(addr, sock_opt.clone());
+        service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).l4_buffer(read_buffer()));
     }
     let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), sites: site_hosts(&cfg), stats: stats.clone() });
     for addr in &cfg.listeners.https {
@@ -467,7 +476,7 @@ fn run(cli: Cli) -> Result<(), String> {
         settings.enable_h2();
         let guard = guard.clone();
         settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
-        service.add_tls_with_settings(addr, Some(sock_opt.clone()), settings);
+        service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
     }
 
     info!(
