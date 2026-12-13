@@ -1657,7 +1657,10 @@ impl ProxyHttp for WafProxy {
             waf_cache::compress::vary_on_encoding(resp)?;
         }
         self.inject(session, resp, ctx)?;
-        if let Some(settings) = compress.filter(|_| session.req_header().method != http::Method::HEAD) {
+        // A copy the origin has just confirmed is handed over without the
+        // call that ends a body: an encoder would be left holding the page.
+        let ends = session.cache.phase() != CachePhase::Revalidated;
+        if let Some(settings) = compress.filter(|_| ends && session.req_header().method != http::Method::HEAD) {
             ctx.page_encoder = waf_cache::compress::Encoder::start(resp, waf_cache::policy::encoding(session.req_header()), &settings, false)?;
         }
         Ok(())
