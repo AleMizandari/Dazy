@@ -408,6 +408,43 @@ fn attack_mode_tightens_and_challenges() {
 }
 
 #[test]
+fn during_an_attack_whoever_keeps_being_refused_is_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(3);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    let (hammers, waits, proven) = (ip("192.0.2.90"), ip("192.0.2.91"), ip("192.0.2.92"));
+
+    // ten requests a second, under its own limit, and never an answer to the check
+    let mut banned_after = None;
+    for tenth in 0..200u64 {
+        let now = sim.at(711_000 + tenth * 100);
+        match s.check(&get(hammers), now) {
+            Decision::Challenge { .. } => {}
+            Decision::Drop { reason } => {
+                assert_eq!(reason, Reason::Banned);
+                banned_after = Some(tenth / 10);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+        // the same pace from a client that has passed the check
+        assert!(s.check(&Request { verified: true, ..get(proven) }, now).is_allow());
+    }
+    // thirty refusals of patience, then five seconds of strikes
+    assert_eq!(banned_after, Some(7));
+    assert!(s.client_status(hammers, sim.at(720_000)).banned_for.is_some());
+
+    // someone who looks at the check page now and then is never struck
+    for third in 0..40u64 {
+        assert!(matches!(s.check(&get(waits), sim.at(711_000 + third * 3000)), Decision::Challenge { .. }));
+    }
+    assert_eq!(s.client_status(waits, sim.at(831_000)).strikes, 0);
+}
+
+#[test]
 fn banned_attackers_do_not_keep_the_attack_going() {
     let sim = Sim::new();
     let s = sim.shield(ShieldConfig::default());

@@ -320,6 +320,8 @@ struct Entry {
     /// Requests the cache should have answered and did not.
     miss: Bucket,
     strikes: Strikes,
+    /// Refusals during an attack that the client may still take without a strike.
+    unproven: Bucket,
     open: AtomicU32,
 }
 
@@ -703,7 +705,7 @@ impl Shield {
                 if let Err(retry_after) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
                     return Decision::Throttle { retry_after, reason: Reason::NetworkRate };
                 }
-                return Decision::Challenge { reason: Reason::NetworkBanned };
+                return self.unproven(&client, addr, now_ms, Decision::Challenge { reason: Reason::NetworkBanned });
             }
         } else {
             let network = self.network(net);
@@ -720,15 +722,32 @@ impl Shield {
             let flags = scope.flags.load();
             for flag in flags.iter() {
                 if self.key(flag.dim, req, addr, net) == flag.key && random() > flag.admit {
-                    return Decision::Throttle {
+                    let throttle = Decision::Throttle {
                         retry_after: Duration::from_secs_f64(self.cfg.heavy_hitters.window_secs),
                         reason: Reason::of(flag.dim),
                     };
+                    return self.unproven(&client, addr, now_ms, throttle);
                 }
             }
         }
-        Decision::Challenge {
+        let challenge = Decision::Challenge {
             reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
+        };
+        self.unproven(&client, addr, now_ms, challenge)
+    }
+
+    /// What a client that has not proven itself is told during an attack. One
+    /// that goes on being told, more often than someone who means to pass the
+    /// check, is struck for it: a ban drops its packets in the kernel, where
+    /// answering each request costs a response.
+    fn unproven(&self, client: &Entry, addr: u128, now_ms: u64, refusal: Decision) -> Decision {
+        let patience = self.cfg.attack.patience;
+        if client.unproven.take(now_ms, patience.per_sec, patience.burst, 1.0).is_ok() {
+            return refusal;
+        }
+        match self.refuse(client, (addr, false), now_ms, Duration::ZERO, Reason::Attack) {
+            banned @ Decision::Drop { .. } => banned,
+            _ => refusal,
         }
     }
 

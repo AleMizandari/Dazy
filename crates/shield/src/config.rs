@@ -253,6 +253,10 @@ pub struct AttackConfig {
     pub warmup_secs: f64,
     /// During an attack, per-address and per-network limits are divided by this.
     pub tighten_factor: f64,
+    /// Refusals (challenges, throttles) an address may be given during an
+    /// attack without proving itself. Past that, each second with another one
+    /// is a strike towards a ban.
+    pub patience: Rate,
 }
 
 impl Default for AttackConfig {
@@ -271,6 +275,7 @@ impl Default for AttackConfig {
             min_duration_secs: 60.0,
             warmup_secs: 60.0,
             tighten_factor: 4.0,
+            patience: Rate::new(0.5, 30.0),
         }
     }
 }
@@ -393,6 +398,7 @@ impl ShieldConfig {
             return Err("bans: base_secs must be positive and max_secs at least base_secs".into());
         }
         let a = &self.attack;
+        a.patience.validate("attack.patience")?;
         let positive = [
             ("baseline_secs", a.baseline_secs),
             ("fast_secs", a.fast_secs),

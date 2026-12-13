@@ -209,6 +209,9 @@ shield:
     ceiling: 5000                     #   or past this, whatever the usual level
     tighten_factor: 4                 # limits divided by this during an attack, and
                                       # visitors without a challenge pass are challenged
+    patience: { per_sec: 0.5, burst: 30 }   # refusals an address may be given during an
+                                      # attack without passing the check; past that,
+                                      # each second with another is a strike towards a ban
   heavy_hitters:                      # during an attack, a TLS fingerprint, User-Agent,
     enabled: true                     # path or network carrying most of the surge is
                                       # throttled by itself: botnets on many addresses
