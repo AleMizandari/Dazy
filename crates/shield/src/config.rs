@@ -254,8 +254,7 @@ pub struct AttackConfig {
     /// During an attack, per-address and per-network limits are divided by this.
     pub tighten_factor: f64,
     /// Refusals (challenges, throttles) an address may be given during an
-    /// attack without proving itself. Past that, each second with another one
-    /// is a strike towards a ban.
+    /// attack without proving itself. Past that, it is banned.
     pub patience: Rate,
 }
 

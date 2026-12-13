@@ -683,6 +683,10 @@ impl Shield {
         };
         let client = self.client(addr);
         if let Err(wait) = client.req.take(now_ms, r.per_ip.per_sec / f, r.per_ip.burst / f, cost) {
+            if attack && !req.verified {
+                let throttle = Decision::Throttle { retry_after: wait, reason: Reason::IpRate };
+                return self.unproven(&client, addr, now_ms, throttle);
+            }
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::IpRate);
         }
         // What one address sends over its own limit is dealt with above, and
@@ -738,17 +742,17 @@ impl Shield {
 
     /// What a client that has not proven itself is told during an attack. One
     /// that goes on being told, more often than someone who means to pass the
-    /// check, is struck for it: a ban drops its packets in the kernel, where
-    /// answering each request costs a response.
+    /// check, is banned at once: a botnet moves on to new addresses within
+    /// seconds, before strikes would add up, and a ban drops its packets in
+    /// the kernel, where answering each request costs a response.
     fn unproven(&self, client: &Entry, addr: u128, now_ms: u64, refusal: Decision) -> Decision {
         let patience = self.cfg.attack.patience;
         if client.unproven.take(now_ms, patience.per_sec, patience.burst, 1.0).is_ok() {
             return refusal;
         }
-        match self.refuse(client, (addr, false), now_ms, Duration::ZERO, Reason::Attack) {
-            banned @ Decision::Drop { .. } => banned,
-            _ => refusal,
-        }
+        self.impose((addr, false), now_ms, None);
+        self.share((addr, false), now_ms);
+        Decision::Drop { reason: Reason::Banned }
     }
 
     /// A TLS handshake, when its ClientHello arrives. `Drop` means abort it: the

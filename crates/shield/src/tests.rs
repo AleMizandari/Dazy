@@ -389,11 +389,12 @@ fn attack_mode_tightens_and_challenges() {
     assert!(s.status(Some("example.com")).unwrap().attack_since.is_some());
     assert_eq!(reason(*during.last().unwrap()), "attack");
 
-    // limits are a quarter: 62 of the 250 burst, then throttled
+    // an unproven client is challenged thirty times, then banned
     let now = sim.at(711_000);
     let a = ip("192.0.2.77");
-    let allowed = (0..300).take_while(|_| !matches!(s.check(&get(a), now), Decision::Throttle { .. })).count();
-    assert_eq!(allowed, 62);
+    let challenged = (0..300).take_while(|_| matches!(s.check(&get(a), now), Decision::Challenge { .. })).count();
+    assert_eq!(challenged, 30);
+    assert_eq!(reason(s.check(&get(a), now)), "banned");
     // a verified client is let through, not challenged
     let b = ip("192.0.2.78");
     assert!(s.check(&Request { verified: true, ..get(b) }, now).is_allow());
@@ -433,8 +434,8 @@ fn during_an_attack_whoever_keeps_being_refused_is_banned() {
         // the same pace from a client that has passed the check
         assert!(s.check(&Request { verified: true, ..get(proven) }, now).is_allow());
     }
-    // thirty refusals of patience, then five seconds of strikes
-    assert_eq!(banned_after, Some(7));
+    // thirty refusals of patience
+    assert_eq!(banned_after, Some(3));
     assert!(s.client_status(hammers, sim.at(720_000)).banned_for.is_some());
 
     // someone who looks at the check page now and then is never struck
@@ -442,6 +443,30 @@ fn during_an_attack_whoever_keeps_being_refused_is_banned() {
         assert!(matches!(s.check(&get(waits), sim.at(711_000 + third * 3000)), Decision::Challenge { .. }));
     }
     assert_eq!(s.client_status(waits, sim.at(831_000)).strikes, 0);
+}
+
+#[test]
+fn during_an_attack_a_short_burst_over_the_address_limit_is_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(5);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+
+    // 166 requests in two seconds, then on to the next address
+    let burst = ip("192.0.2.93");
+    let answered = (0..166u64)
+        .take_while(|i| !matches!(s.check(&get(burst), sim.at(711_000 + i * 12)), Decision::Drop { .. }))
+        .count();
+    assert!(answered < 60, "{answered}");
+    assert!(s.client_status(burst, sim.at(712_000)).banned_for.is_some());
+
+    // one that has passed the check keeps the ordinary limit and its strikes
+    let proven = ip("192.0.2.94");
+    for i in 0..166u64 {
+        assert!(!matches!(s.check(&Request { verified: true, ..get(proven) }, sim.at(711_000 + i * 12)), Decision::Drop { .. }));
+    }
 }
 
 #[test]
@@ -694,7 +719,7 @@ fn botnet_sharing_a_fingerprint_is_throttled_by_it() {
 
     // the last 30 seconds: bots throttled by fingerprint, the crowd only challenged
     let late_bots = &bots[bots.len() / 2..];
-    let throttled = count(late_bots, "attack-ja4");
+    let throttled = count(late_bots, "attack-ja4") + count(late_bots, "banned");
     assert!(
         throttled * 100 >= late_bots.len() * 95,
         "{throttled} of {} bot requests throttled",

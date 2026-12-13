@@ -38,9 +38,9 @@ past a floor), or past a fixed ceiling. Then:
 - a page's own calls (fetch, XHR) from a browser the sensor ran in still go
   through, so an open tab keeps working;
 - an address that is refused again and again and never passes the check is
-  banned (`attack.patience`): a botnet whose members each stay under every
-  limit is then dropped in the kernel instead of being answered one request
-  at a time;
+  banned (`attack.patience`, 30 refusals): a botnet whose members each stay
+  under every limit, or each send a short burst and move on, is then dropped
+  in the kernel instead of being answered one request at a time;
 - requests from banned clients don't count towards the attack, so it ends once
   what is left of the flood is banned.
 
