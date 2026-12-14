@@ -316,6 +316,18 @@ cache:
 #   config: /var/lib/dazy/shared/settings.yaml
 #   files: /var/lib/dazy/shared/files
 
+# The dashboard and its API (docs/api.md): `public`, served by every server's
+# proxy at `host`, outside the rules; or `private`, served by each server's
+# agent at its own `dashboard_listen`. Shared, and changed with the API's
+# PUT /dashboard, which undoes a change not confirmed within two minutes.
+# dashboard:
+#   mode: public
+#   host: dash.example.com
+#   tls: { cert: "file:dash-fullchain.pem", key: "file:dash-privkey.pem" }
+#   allow: []                          # addresses and networks; empty: anyone
+# This server's own address for the private mode (not shared):
+# dashboard_listen: "10.0.0.5:8443"
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with

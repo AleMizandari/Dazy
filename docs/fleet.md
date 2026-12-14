@@ -97,6 +97,9 @@ protecting with the one it has. If more than half are lost for good,
 `dazy config force` on one that is left makes it go on alone; each other
 server, once back, takes the configuration again with `dazy config reset`.
 
+Users, their sessions, API keys and the audit log are kept the same way: see
+[API](api.md).
+
 The configuration is kept by `dazy agent` (`dazy-agent.service`), apart from
 the proxy: a reload or a crash of the proxy does not interrupt it. Its files
 are in `/var/lib/dazy/control`, and the version in place in
