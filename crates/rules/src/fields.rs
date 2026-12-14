@@ -87,6 +87,7 @@ pub struct IpFacts<'a> {
 
 pub(crate) struct FieldDef {
     pub name: &'static str,
+    pub doc: &'static str,
     ty: fn() -> Type,
     pub get: for<'a> fn(&Facts<'a>) -> LhsValue<'a>,
 }
@@ -149,54 +150,54 @@ macro_rules! ip_info {
 }
 
 pub(crate) static FIELDS: &[FieldDef] = &[
-    FieldDef { name: "http.host", ty: bytes, get: |f| text(f.host) },
-    FieldDef { name: "http.request.method", ty: bytes, get: |f| text(f.method) },
-    FieldDef { name: "http.request.uri", ty: bytes, get: |f| text(f.uri) },
-    FieldDef { name: "http.request.uri.path", ty: bytes, get: |f| text(f.path) },
-    FieldDef { name: "http.request.uri.query", ty: bytes, get: |f| text(f.query) },
-    FieldDef { name: "raw.http.request.uri", ty: bytes, get: |f| text(f.raw_uri) },
-    FieldDef { name: "raw.http.request.uri.path", ty: bytes, get: |f| text(f.raw_path) },
-    FieldDef { name: "http.request.version", ty: bytes, get: |f| text(f.version) },
-    FieldDef { name: "http.request.headers", ty: header_map, get: headers },
-    FieldDef { name: "http.request.is_api", ty: boolean, get: |f| LhsValue::Bool(f.is_api) },
-    FieldDef { name: "http.request.has_authorization", ty: boolean, get: |f| LhsValue::Bool(has_authorization(f)) },
-    FieldDef { name: "http.user_agent", ty: bytes, get: |f| text(f.user_agent) },
-    FieldDef { name: "http.referer", ty: bytes, get: |f| text(f.referer) },
-    FieldDef { name: "http.cookie", ty: bytes, get: |f| text(f.cookie) },
-    FieldDef { name: "ssl", ty: boolean, get: |f| LhsValue::Bool(f.ssl) },
-    FieldDef { name: "ip.src", ty: ip, get: |f| LhsValue::Ip(f.ip) },
-    FieldDef { name: "ip.src.known", ty: boolean, get: |f| LhsValue::Bool(f.ip_info.is_some()) },
-    FieldDef { name: "ip.src.country", ty: bytes, get: |f| text(ip_info!(f, country)) },
-    FieldDef { name: "ip.src.asnum", ty: int, get: |f| LhsValue::Int(ip_info!(f, asn).into()) },
-    FieldDef { name: "ip.src.threat_score", ty: int, get: |f| LhsValue::Int(ip_info!(f, threat_score).into()) },
-    FieldDef { name: "ip.src.is_tor", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_tor)) },
-    FieldDef { name: "ip.src.is_proxy", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_proxy)) },
-    FieldDef { name: "ip.src.is_vpn", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_vpn)) },
-    FieldDef { name: "ip.src.is_relay", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_relay)) },
-    FieldDef { name: "ip.src.is_datacenter", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_datacenter)) },
-    FieldDef { name: "ip.src.is_attacker", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_attacker)) },
-    FieldDef { name: "ip.src.is_bot", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_bot)) },
-    FieldDef { name: "ip.src.is_verified_bot", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_verified_bot)) },
-    FieldDef { name: "bot.score", ty: int, get: |f| LhsValue::Int(f.bot_score.into()) },
-    FieldDef { name: "bot.class", ty: bytes, get: |f| text(f.bot_class) },
-    FieldDef { name: "bot.name", ty: bytes, get: |f| text(f.bot_name) },
-    FieldDef { name: "bot.category", ty: bytes, get: |f| text(f.bot_category) },
-    FieldDef { name: "bot.verified", ty: boolean, get: |f| LhsValue::Bool(f.bot_verified) },
-    FieldDef { name: "tls.ja3", ty: bytes, get: |f| text(f.ja3) },
-    FieldDef { name: "tls.ja4", ty: bytes, get: |f| text(f.ja4) },
-    FieldDef { name: "tls.client.kind", ty: bytes, get: |f| text(f.tls_client_kind) },
-    FieldDef { name: "tls.client.name", ty: bytes, get: |f| text(f.tls_client_name) },
-    FieldDef { name: "http2.fingerprint", ty: bytes, get: |f| text(f.h2_fingerprint) },
-    FieldDef { name: "sensor.status", ty: bytes, get: |f| text(f.sensor_status) },
-    FieldDef { name: "sensor.findings", ty: text_list, get: |f| names(f.sensor_findings) },
-    FieldDef { name: "behaviour.findings", ty: text_list, get: |f| names(f.behaviour_findings) },
-    FieldDef { name: "waf.score", ty: int, get: |f| LhsValue::Int(f.waf_score.into()) },
-    FieldDef { name: "waf.threat", ty: bytes, get: |f| text(f.waf_threat) },
-    FieldDef { name: "waf.attack_types", ty: text_list, get: |f| names(f.waf_attack_types) },
-    FieldDef { name: "waf.location", ty: bytes, get: |f| text(f.waf_location) },
-    FieldDef { name: "device.type", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
-    FieldDef { name: "device.os", ty: bytes, get: |f| text(device::os(f.user_agent)) },
-    FieldDef { name: "device.browser", ty: bytes, get: |f| text(device::browser(f.user_agent)) },
+    FieldDef { name: "http.host", doc: "The host, without port, in lower case.", ty: bytes, get: |f| text(f.host) },
+    FieldDef { name: "http.request.method", doc: "GET, POST, ...", ty: bytes, get: |f| text(f.method) },
+    FieldDef { name: "http.request.uri", doc: "Path and query string, the path in its normal form.", ty: bytes, get: |f| text(f.uri) },
+    FieldDef { name: "http.request.uri.path", doc: "The path in its normal form: //a, /./a, /%61 and /b/../a are all /a.", ty: bytes, get: |f| text(f.path) },
+    FieldDef { name: "http.request.uri.query", doc: "The query string, without the '?'.", ty: bytes, get: |f| text(f.query) },
+    FieldDef { name: "raw.http.request.uri", doc: "Path and query string as the client wrote them.", ty: bytes, get: |f| text(f.raw_uri) },
+    FieldDef { name: "raw.http.request.uri.path", doc: "The path as the client wrote it.", ty: bytes, get: |f| text(f.raw_path) },
+    FieldDef { name: "http.request.version", doc: "HTTP/1.1, HTTP/2, ...", ty: bytes, get: |f| text(f.version) },
+    FieldDef { name: "http.request.headers", doc: "Each header's values by its lower-case name: http.request.headers[\"accept\"][0].", ty: header_map, get: headers },
+    FieldDef { name: "http.request.is_api", doc: "The path is one the site names as its API, where clients are programs.", ty: boolean, get: |f| LhsValue::Bool(f.is_api) },
+    FieldDef { name: "http.request.has_authorization", doc: "The request carries an Authorization header that is not empty.", ty: boolean, get: |f| LhsValue::Bool(has_authorization(f)) },
+    FieldDef { name: "http.user_agent", doc: "The User-Agent header.", ty: bytes, get: |f| text(f.user_agent) },
+    FieldDef { name: "http.referer", doc: "The Referer header.", ty: bytes, get: |f| text(f.referer) },
+    FieldDef { name: "http.cookie", doc: "The Cookie header, whole.", ty: bytes, get: |f| text(f.cookie) },
+    FieldDef { name: "ssl", doc: "The request came over HTTPS.", ty: boolean, get: |f| LhsValue::Bool(f.ssl) },
+    FieldDef { name: "ip.src", doc: "The client's address.", ty: ip, get: |f| LhsValue::Ip(f.ip) },
+    FieldDef { name: "ip.src.known", doc: "Its reputation lookup has finished; until then the other ip.src fields are empty, 0 or false.", ty: boolean, get: |f| LhsValue::Bool(f.ip_info.is_some()) },
+    FieldDef { name: "ip.src.country", doc: "Two-letter country code.", ty: bytes, get: |f| text(ip_info!(f, country)) },
+    FieldDef { name: "ip.src.asnum", doc: "The number of the network (AS) the address is in.", ty: int, get: |f| LhsValue::Int(ip_info!(f, asn).into()) },
+    FieldDef { name: "ip.src.threat_score", doc: "From 0 (nothing known against it) to 100.", ty: int, get: |f| LhsValue::Int(ip_info!(f, threat_score).into()) },
+    FieldDef { name: "ip.src.is_tor", doc: "A Tor exit.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_tor)) },
+    FieldDef { name: "ip.src.is_proxy", doc: "An open or commercial proxy.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_proxy)) },
+    FieldDef { name: "ip.src.is_vpn", doc: "A VPN's address.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_vpn)) },
+    FieldDef { name: "ip.src.is_relay", doc: "A privacy relay, such as iCloud Private Relay.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_relay)) },
+    FieldDef { name: "ip.src.is_datacenter", doc: "A hosting or cloud provider's address.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_datacenter)) },
+    FieldDef { name: "ip.src.is_attacker", doc: "Known to have attacked.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_attacker)) },
+    FieldDef { name: "ip.src.is_bot", doc: "Known to run bots.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_bot)) },
+    FieldDef { name: "ip.src.is_verified_bot", doc: "A known good bot's address, as the reputation provider has it.", ty: boolean, get: |f| LhsValue::Bool(ip_info!(f, is_verified_bot)) },
+    FieldDef { name: "bot.score", doc: "From 1 (a program) to 99 (a person), from all that is known of the client.", ty: int, get: |f| LhsValue::Int(f.bot_score.into()) },
+    FieldDef { name: "bot.class", doc: "What the client was taken for: browser, declared-bot, tls-mismatch, datacenter-ip, ...", ty: bytes, get: |f| text(f.bot_class) },
+    FieldDef { name: "bot.name", doc: "The bot the User-Agent names: Googlebot, GPTBot, ...; empty when it names none.", ty: bytes, get: |f| text(f.bot_name) },
+    FieldDef { name: "bot.category", doc: "Its category: search-engine, ai-crawler, ai-search, ai-assistant, seo, advertising, page-preview, feed-fetcher, monitoring, archiver, accessibility, webhooks, security or other.", ty: bytes, get: |f| text(f.bot_category) },
+    FieldDef { name: "bot.verified", doc: "The address was checked to be the named bot's.", ty: boolean, get: |f| LhsValue::Bool(f.bot_verified) },
+    FieldDef { name: "tls.ja3", doc: "The JA3 fingerprint of the TLS handshake; empty over plain HTTP.", ty: bytes, get: |f| text(f.ja3) },
+    FieldDef { name: "tls.ja4", doc: "The JA4 fingerprint of the TLS handshake; empty over plain HTTP.", ty: bytes, get: |f| text(f.ja4) },
+    FieldDef { name: "tls.client.kind", doc: "What the JA4 fingerprint is known to be: browser, library, tool, bot or unknown.", ty: bytes, get: |f| text(f.tls_client_kind) },
+    FieldDef { name: "tls.client.name", doc: "The TLS stack's name, e.g. Go crypto/tls; empty when unknown.", ty: bytes, get: |f| text(f.tls_client_name) },
+    FieldDef { name: "http2.fingerprint", doc: "The HTTP/2 settings fingerprint; empty unless the connection is HTTP/2.", ty: bytes, get: |f| text(f.h2_fingerprint) },
+    FieldDef { name: "sensor.status", doc: "What the browser sensor has established: none, pending, clean, odd, suspicious, inconsistent, automation or missing.", ty: bytes, get: |f| text(f.sensor_status) },
+    FieldDef { name: "sensor.findings", doc: "What the sensor found, e.g. webdriver, timezone-ip-mismatch.", ty: text_list, get: |f| names(f.sensor_findings) },
+    FieldDef { name: "behaviour.findings", doc: "What the client did over many requests: scanning, no-resources, ignores-cookies, machine-timing, no-navigation.", ty: text_list, get: |f| names(f.behaviour_findings) },
+    FieldDef { name: "waf.score", doc: "From 0 (nothing) to 100 (certain attack), from content inspection.", ty: int, get: |f| LhsValue::Int(f.waf_score.into()) },
+    FieldDef { name: "waf.threat", doc: "none, info, low, medium or high.", ty: bytes, get: |f| text(f.waf_threat) },
+    FieldDef { name: "waf.attack_types", doc: "Kinds of attack the request resembles, e.g. SQL Injection.", ty: text_list, get: |f| names(f.waf_attack_types) },
+    FieldDef { name: "waf.location", doc: "Where it was found: url, url_param, header, cookie, ...", ty: bytes, get: |f| text(f.waf_location) },
+    FieldDef { name: "device.type", doc: "From the User-Agent: desktop, mobile, tablet or other.", ty: bytes, get: |f| text(device::form_factor(f.user_agent)) },
+    FieldDef { name: "device.os", doc: "From the User-Agent: windows, macos, linux, chromeos, android, ios or other.", ty: bytes, get: |f| text(device::os(f.user_agent)) },
+    FieldDef { name: "device.browser", doc: "From the User-Agent: chrome, safari, firefox, edge, opera or other.", ty: bytes, get: |f| text(device::browser(f.user_agent)) },
 ];
 
 pub(crate) static SCHEME: LazyLock<Scheme> = LazyLock::new(|| {
@@ -211,4 +212,20 @@ pub(crate) static SCHEME: LazyLock<Scheme> = LazyLock::new(|| {
 /// Names of all fields usable in expressions.
 pub fn field_names() -> impl Iterator<Item = &'static str> {
     FIELDS.iter().map(|def| def.name)
+}
+
+/// Every field: its name, the kind of value it holds, and what it is.
+pub fn fields() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    FIELDS.iter().map(|def| (def.name, kind((def.ty)()), def.doc))
+}
+
+pub(crate) fn kind(ty: Type) -> &'static str {
+    match ty {
+        Type::Bytes => "text",
+        Type::Int => "number",
+        Type::Bool => "boolean",
+        Type::Ip => "ip",
+        Type::Array(_) => "list",
+        Type::Map(_) => "map",
+    }
 }

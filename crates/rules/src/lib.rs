@@ -12,32 +12,44 @@ mod fields;
 mod functions;
 pub mod normal;
 
-pub use fields::{field_names, Facts, IpFacts};
+pub use fields::{field_names, fields, Facts, IpFacts};
+pub use functions::{FUNCTIONS, OPERATORS};
 
 use fields::{FieldDef, FIELDS, SCHEME};
 use serde::Deserialize;
 use std::collections::HashSet;
 use wirefilter::{ExecutionContext, Field, Filter};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RuleFile {
+    /// Checked in order; a rule whose action stops (block, allow, challenge) ends it.
     #[serde(default)]
     rules: Vec<RuleSource>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RuleSource {
+    /// Unique; recorded in the event log for each request it matched.
     id: String,
     #[serde(default)]
     description: String,
+    /// What a request must be, in the rule language: fields, operators, functions.
     expression: String,
+    /// block, allow, log, rate_limit, challenge or cache.
     action: String,
+    /// The action's settings.
     #[serde(default)]
+    #[schemars(with = "serde_json::Value")]
     params: serde_yaml::Value,
     #[serde(default = "yes")]
     enabled: bool,
+}
+
+/// The rule file's form, as a JSON Schema.
+pub fn file_schema() -> schemars::Schema {
+    schemars::schema_for!(RuleFile)
 }
 
 fn yes() -> bool {
@@ -357,5 +369,14 @@ rules:
         let flags: Vec<bool> = set.rules().iter().map(|r| r.uses_waf).collect();
         assert_eq!(flags, [false, true]);
     }
-}
 
+    #[test]
+    fn the_catalogue_s_examples_work() {
+        assert!(matches(r#"any(sensor.findings[*] eq "webdriver")"#));
+        assert!(matches(r#"http.host wildcard "*.EXAMPLE.com" and not http.host strict wildcard "*.EXAMPLE.com""#));
+        assert!(matches(r#"waf.score in {90..100} and ip.src in {185.220.101.0/24}"#));
+        assert!(matches(r#"ip.src.asnum & 1"#));
+        assert_eq!(fields().count(), field_names().count());
+        assert!(fields().all(|(_, kind, doc)| !kind.is_empty() && doc.ends_with('.')));
+    }
+}

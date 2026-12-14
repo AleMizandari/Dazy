@@ -57,6 +57,34 @@ fn all<'a>(args: FunctionArgs<'_, 'a>) -> Option<LhsValue<'a>> {
     Some(LhsValue::Bool(!bools(args)?.contains(&false)))
 }
 
+/// Each function: its name, how it is called, and what it gives.
+pub const FUNCTIONS: [(&str, &str, &str); 7] = [
+    ("lower", "lower(field)", "The text in lower case."),
+    ("upper", "upper(field)", "The text in upper case."),
+    ("len", "len(field)", "The text's length in bytes."),
+    ("starts_with", "starts_with(field, \"text\")", "Whether the text begins with the given one."),
+    ("ends_with", "ends_with(field, \"text\")", "Whether the text ends with the given one."),
+    ("any", "any(field[*] ...)", "Whether any of a list's checks holds, e.g. any(sensor.findings[*] eq \"webdriver\")."),
+    ("all", "all(field[*] ...)", "Whether every one of a list's checks holds."),
+];
+
+/// Each operator: its words and signs, the kinds of value it compares, and what it does.
+pub const OPERATORS: [(&[&str], &[&str], &str); 13] = [
+    (&["eq", "=="], &["text", "number", "ip", "boolean"], "Equal."),
+    (&["ne", "!="], &["text", "number", "ip", "boolean"], "Not equal."),
+    (&["lt", "<"], &["text", "number", "ip"], "Less than."),
+    (&["le", "<="], &["text", "number", "ip"], "Less than or equal."),
+    (&["gt", ">"], &["text", "number", "ip"], "Greater than."),
+    (&["ge", ">="], &["text", "number", "ip"], "Greater than or equal."),
+    (&["contains"], &["text"], "The text holds the given one."),
+    (&["matches", "~"], &["text"], "The text matches a regular expression."),
+    (&["wildcard"], &["text"], "The text matches a pattern where * is any run of characters, in any case."),
+    (&["strict wildcard"], &["text"], "As wildcard, with case."),
+    (&["in"], &["text", "number", "ip"], "One of a set: {\"a\" \"b\"}, {1..5}, {192.0.2.0/24 198.51.100.7}."),
+    (&["&", "bitwise_and"], &["number"], "Some bit is set in both."),
+    (&["not", "!", "and", "&&", "or", "||", "xor", "^^"], &["boolean"], "Join and negate checks; parentheses group them."),
+];
+
 pub(crate) fn register(builder: &mut SchemeBuilder) {
     let field = |val_type| SimpleFunctionParam {
         arg_kind: SimpleFunctionArgKind::Field,
@@ -69,16 +97,16 @@ pub(crate) fn register(builder: &mut SchemeBuilder) {
     let bool_array = || Type::Array(CompoundType::from(Type::Bool));
     type Impl = for<'i, 'a> fn(FunctionArgs<'i, 'a>) -> Option<LhsValue<'a>>;
 
-    let definitions: [(&str, Vec<SimpleFunctionParam>, Type, Impl); 7] = [
-        ("lower", vec![field(Type::Bytes)], Type::Bytes, lower),
-        ("upper", vec![field(Type::Bytes)], Type::Bytes, upper),
-        ("len", vec![field(Type::Bytes)], Type::Int, len),
-        ("starts_with", vec![field(Type::Bytes), literal(Type::Bytes)], Type::Bool, starts_with),
-        ("ends_with", vec![field(Type::Bytes), literal(Type::Bytes)], Type::Bool, ends_with),
-        ("any", vec![field(bool_array())], Type::Bool, any),
-        ("all", vec![field(bool_array())], Type::Bool, all),
+    let definitions: [(Vec<SimpleFunctionParam>, Type, Impl); FUNCTIONS.len()] = [
+        (vec![field(Type::Bytes)], Type::Bytes, lower),
+        (vec![field(Type::Bytes)], Type::Bytes, upper),
+        (vec![field(Type::Bytes)], Type::Int, len),
+        (vec![field(Type::Bytes), literal(Type::Bytes)], Type::Bool, starts_with),
+        (vec![field(Type::Bytes), literal(Type::Bytes)], Type::Bool, ends_with),
+        (vec![field(bool_array())], Type::Bool, any),
+        (vec![field(bool_array())], Type::Bool, all),
     ];
-    for (name, params, return_type, implementation) in definitions {
+    for ((name, _, _), (params, return_type, implementation)) in FUNCTIONS.into_iter().zip(definitions) {
         let definition = SimpleFunctionDefinition {
             params: params.into(),
             opt_params: Box::new([]),
