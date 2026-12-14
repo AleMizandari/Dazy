@@ -10,13 +10,18 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = "0.22"
 getrandom = "0.2"
 hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha1 = "0.10"
 sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 waf-control = { path = "../control" }
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 

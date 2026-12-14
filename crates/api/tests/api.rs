@@ -318,3 +318,76 @@ mod passkeys {
         assert_eq!(fleet.call(&anyone, "POST", "/login/passkey", Some(answer), None).await.status, StatusCode::OK);
     }
 }
+
+mod dashboard {
+    use super::*;
+    use waf_api::dashboard::{read, Mode, Private};
+
+    const PUBLIC: &str = "sites: []\ndashboard:\n  mode: public\n  host: dash.test\n  tls: { cert: \"file:d.pem\", key: \"file:d.key\" }\n";
+
+    async fn set(fleet: &Fleet, yaml: &str) {
+        let state = fleet.node.state();
+        let current = state.current().unwrap();
+        let doc = Doc { yaml: yaml.into(), ..current.doc.clone() };
+        let change = Change { base: current.version, doc, author: "root@test".into(), message: String::new(), time: now(), from: String::new(), via: String::new() };
+        fleet.node.propose(change).await.unwrap();
+    }
+
+    fn private() -> Value {
+        json!({ "mode": "private", "host": "dash.test", "tls": { "cert": "file:d.pem", "key": "file:d.key" }, "allow": ["10.0.0.0/8"] })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_way_in_is_confirmed_through_itself() {
+        let fleet = fleet().await;
+        set(&fleet, PUBLIC).await;
+        let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+        let ann = fleet.login("ann", &secret, -1, "192.0.2.50").await;
+        assert_eq!(fleet.call(&ann, "PUT", "/dashboard", Some(private()), None).await.status, StatusCode::FORBIDDEN, "it needs confirming with the password and code");
+        fleet.sudo(&ann, &secret, 0).await;
+        let switched = fleet.call(&ann, "PUT", "/dashboard", Some(private()), None).await;
+        assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+        assert!(switched.body["confirm_by"].as_u64().unwrap() > now());
+        let way = read(&fleet.node.state().current().unwrap().doc.yaml).unwrap().unwrap();
+        assert_eq!((way.mode, way.before.as_ref().map(|b| b.mode.clone())), (Mode::Private, Some(Mode::Public)), "the old way works until the new one is confirmed");
+
+        let config = fleet.call(&ann, "GET", "/config", None, None).await;
+        let edited = config.body["settings"].as_str().unwrap().replace("mode: private", "mode: public");
+        let sneaky = fleet.call(&ann, "PUT", "/config/settings", Some(json!({ "text": edited })), config.etag.as_deref()).await;
+        assert_eq!(sneaky.status, StatusCode::CONFLICT, "the settings editor cannot change the way in: {}", sneaky.body);
+        assert_eq!(fleet.call(&ann, "PUT", "/dashboard", Some(private()), None).await.status, StatusCode::CONFLICT, "one change at a time");
+
+        let the_old_way = fleet.call(&ann, "POST", "/dashboard/confirm", None, None).await;
+        assert_eq!(the_old_way.status, StatusCode::FORBIDDEN, "confirming through the old way proves nothing");
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/dashboard/confirm")
+            .header(header::HOST, "dash.test")
+            .header(header::ORIGIN, "https://dash.test")
+            .header(header::COOKIE, ann.cookie.clone().unwrap())
+            .header("x-dazy-csrf", ann.csrf.clone().unwrap())
+            .extension(Private)
+            .body(Body::empty())
+            .unwrap();
+        let confirmed = fleet.api.clone().oneshot(request).await.unwrap();
+        assert_eq!(confirmed.status(), StatusCode::OK);
+        let way = read(&fleet.node.state().current().unwrap().doc.yaml).unwrap().unwrap();
+        assert_eq!((way.mode, way.before, way.since), (Mode::Private, None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_way_in_is_undone() {
+        let fleet = fleet().await;
+        let waiting = format!("sites: []\ndashboard:\n  mode: private\n  host: dash.test\n  tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n  since: {}\n  before:\n    mode: public\n    host: dash.test\n    tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n", now() - 60);
+        set(&fleet, &waiting).await;
+        let host: Arc<dyn Host> = Arc::new(Fake);
+        assert_eq!(waf_api::dashboard::undo_unconfirmed(&fleet.node, host.clone()).await.unwrap(), None, "two minutes are not up");
+        set(&fleet, &waiting.replace(&format!("since: {}", now() - 60), &format!("since: {}", now() - 121))).await;
+        let undone = waf_api::dashboard::undo_unconfirmed(&fleet.node, host).await.unwrap();
+        assert!(undone.is_some());
+        let state = fleet.node.state();
+        let way = read(&state.current().unwrap().doc.yaml).unwrap().unwrap();
+        assert_eq!((way.mode, way.before), (Mode::Public, None));
+        assert!(state.admin.audit.back().unwrap().detail.contains("not confirmed"));
+    }
+}

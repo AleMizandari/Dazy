@@ -6,6 +6,7 @@ mod access;
 mod auth;
 mod config;
 pub mod crypto;
+pub mod dashboard;
 mod keys;
 mod limit;
 mod passkey;
@@ -82,6 +83,20 @@ impl Api {
     async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&dyn Host) -> T + Send + 'static) -> Result<T, Fail> {
         let host = self.0.host.clone();
         tokio::task::spawn_blocking(move || work(host.as_ref())).await.map_err(|e| Fail::unavailable(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_hold_their_addresses() {
+        let nets = networks(&["10.0.0.0/8".into(), "2001:db8::/32".into(), "192.0.2.7".into()]).unwrap();
+        let has = |ip: &str| nets.iter().any(|(n, l)| in_network(ip.parse().unwrap(), *n, *l));
+        assert!(has("10.200.1.1") && has("2001:db8:1::1") && has("192.0.2.7") && has("::ffff:10.0.0.1"));
+        assert!(!has("11.0.0.1") && !has("192.0.2.8") && !has("2001:db9::1"));
+        assert!(networks(&["10.0.0.0/33".into()]).is_err() && networks(&["nope".into()]).is_err());
     }
 }
 
@@ -182,6 +197,8 @@ pub fn router(api: Api) -> Router {
         .route("/config/rollback", post(config::rollback))
         .route("/schema", get(config::schema))
         .route("/fleet", get(config::fleet))
+        .route("/dashboard", get(dashboard::get).put(dashboard::change))
+        .route("/dashboard/confirm", post(dashboard::confirm))
         .route("/audit", get(config::audit))
         .route("/users", get(users::list).post(users::invite))
         .route("/users/{name}", axum::routing::delete(users::remove))
@@ -201,6 +218,52 @@ pub fn router(api: Api) -> Router {
 
 pub async fn serve(api: Api, listener: TcpListener) -> std::io::Result<()> {
     axum::serve(listener, router(api).into_make_service_with_connect_info::<SocketAddr>()).await
+}
+
+/// The dashboard's private way in: TLS on an address of the server's own,
+/// for the addresses in `allow` (anyone, if it is empty).
+pub async fn serve_private(api: Api, listener: TcpListener, tls: Arc<rustls::ServerConfig>, allow: Vec<(std::net::IpAddr, u8)>) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let app = router(api);
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else { continue };
+        let peer_ip = peer.ip().to_canonical();
+        if !allow.is_empty() && !allow.iter().any(|(net, len)| in_network(peer_ip, *net, *len)) {
+            continue;
+        }
+        let (acceptor, app) = (acceptor.clone(), app.clone());
+        tokio::spawn(async move {
+            let Ok(Ok(stream)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await else { return };
+            let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer))).layer(axum::Extension(dashboard::Private));
+            let service = hyper_util::service::TowerToHyperService::new(app);
+            let connection = hyper::server::conn::http1::Builder::new().header_read_timeout(std::time::Duration::from_secs(10)).serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), connection).await;
+        });
+    }
+}
+
+pub fn in_network(ip: std::net::IpAddr, net: std::net::IpAddr, len: u8) -> bool {
+    let bits = |ip: std::net::IpAddr| match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32u32),
+        std::net::IpAddr::V6(v6) => (u128::from(v6), 128u32),
+    };
+    let ((a, width), (b, other)) = (bits(ip), bits(net));
+    let len = u32::from(len).min(width);
+    width == other && (len == 0 || (a >> (width - len)) == (b >> (width - len)))
+}
+
+/// `allow` entries, as addresses or networks.
+pub fn networks(allow: &[String]) -> Result<Vec<(std::net::IpAddr, u8)>, String> {
+    allow
+        .iter()
+        .map(|entry| {
+            let (ip, len) = entry.split_once('/').unwrap_or((entry, ""));
+            let ip: std::net::IpAddr = ip.trim().parse().map_err(|_| format!("{entry}: not an address or network"))?;
+            let width = if ip.to_canonical().is_ipv4() { 32 } else { 128 };
+            let len = if len.is_empty() { width } else { len.parse().ok().filter(|l| *l <= width).ok_or(format!("{entry}: not a network"))? };
+            Ok((ip.to_canonical(), len))
+        })
+        .collect()
 }
 
 /// Saves a change to the shared configuration: checked by this server's proxy
