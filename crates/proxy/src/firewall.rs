@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use waf_shield::{BanChange, Shield};
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FirewallConfig {
     /// The nft command.

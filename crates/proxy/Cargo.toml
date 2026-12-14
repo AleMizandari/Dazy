@@ -9,6 +9,7 @@ name = "waf-proxy"
 path = "src/main.rs"
 
 [dependencies]
+schemars = "1"
 waf-ratelimit = { path = "../ratelimit" }
 waf-rules = { path = "../rules" }
 waf-security = { path = "../security" }

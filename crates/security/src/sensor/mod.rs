@@ -37,7 +37,7 @@ const MAX_CLIENTS: usize = 4;
 /// Reports are a few kilobytes; anything much larger is not from the script.
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorConfig {
     /// Folder with the built script variants and their `manifest.json`: `sensor/dist`.
@@ -263,12 +263,12 @@ struct Variant {
     key: [u8; 32],
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct Manifest {
     variants: Vec<ManifestVariant>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ManifestVariant {
     file: String,
     key: String,

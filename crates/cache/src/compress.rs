@@ -19,13 +19,15 @@ use pingora_http::ResponseHeader;
 use serde::Deserialize;
 
 /// A site's compression, as configured.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Compression {
+    /// Compress responses for clients that take it.
     pub enabled: bool,
     /// Smaller responses are sent as they are: what they would save does not
     /// pay for the encoding's own header.
     pub min_bytes: u64,
+    /// 1 (fastest) to 9 (smallest).
     pub gzip_level: u32,
     /// For responses compressed on the way through and not kept.
     pub brotli_level: u32,

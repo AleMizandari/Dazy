@@ -20,7 +20,7 @@ use std::time::Duration;
 
 type Map<V> = HashMap<Box<str>, V, ahash::RandomState>;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct StatsConfig {
     /// Where what the counters hold is written every second, as JSON.

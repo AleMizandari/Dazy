@@ -13,7 +13,7 @@ use waf_fleet::{Ban, Fleet, Store};
 use waf_security::ipintel::{self, IpInfo, IpIntel};
 use waf_shield::{SharedBan, Shield};
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FleetConfig {
     /// The fleet's identity, authority and members.

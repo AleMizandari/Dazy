@@ -36,16 +36,20 @@ const NAMED_FOR: Duration = Duration::from_secs(24 * 3600);
 const NAMELESS_FOR: Duration = Duration::from_secs(6 * 3600);
 const FAILED_FOR: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifiedBotsConfig {
     /// Entries of your own, in the format of `data/bots.txt`, after the built-in ones.
     pub file: Option<String>,
     /// Where the published lists are kept across restarts.
     pub lists_file: Option<String>,
+    /// How often the published lists of bots' addresses are fetched again.
     pub refresh_hours: u64,
+    /// Reverse DNS lookups at most, per second; past it a bot is not yet verified.
     pub dns_per_sec: f64,
+    /// Lookups under way at once at most.
     pub dns_at_once: usize,
+    /// How long one lookup may take.
     pub dns_timeout_ms: u64,
     /// Addresses whose reverse DNS name is kept.
     pub dns_cache: usize,
@@ -216,7 +220,7 @@ impl Budget {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 struct Saved {
     fetched: u64,
     prefixes: Vec<String>,

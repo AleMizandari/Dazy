@@ -6,7 +6,7 @@ use crate::net::AllowList;
 use serde::Deserialize;
 
 /// A token bucket: `burst` requests may arrive at once, refilled at `per_sec`.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rate {
     /// Sustained rate, per second.
@@ -32,7 +32,7 @@ impl Rate {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShieldConfig {
     /// Networks that are never limited, banned, challenged or counted: health checks,
@@ -44,20 +44,28 @@ pub struct ShieldConfig {
     /// IPv6 prefix length of one "network". /48 is the usual allocation to one site;
     /// a single host can rotate through a whole /64 at will, so anything longer is useless.
     pub ipv6_prefix: u8,
+    /// Open connections, and new ones per address, per network and in all.
     pub connections: ConnectionConfig,
+    /// TLS handshakes, per address and per tool fingerprint.
     pub handshakes: HandshakeConfig,
+    /// Requests per address and per network.
     pub requests: RequestConfig,
+    /// How refusals add up to a ban, and how long it lasts.
     pub bans: BanConfig,
+    /// When a site is under attack, and what changes then.
     pub attack: AttackConfig,
+    /// During an attack, what carries most of it is throttled.
     pub heavy_hitters: HeavyHitterConfig,
+    /// Requests made to miss the cache.
     pub cache_misses: CacheMissConfig,
+    /// How many addresses, networks and bans are kept in memory at most.
     pub capacity: CapacityConfig,
 }
 
 /// Cache busting: making requests the cache cannot answer (`?x=<random>` on a
 /// cached file) so that every one goes to the origin. Only requests that should
 /// have been answered from the cache and were not are counted here.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheMissConfig {
     /// Such misses per address. A first visit to a site misses on every file
@@ -67,6 +75,7 @@ pub struct CacheMissConfig {
     /// addresses together, that put the path under guard: many addresses each
     /// staying under their own limit.
     pub path_misses: u32,
+    /// Seconds over which `path_misses` are counted.
     pub window_secs: u32,
     /// How long a path stays under guard, during which a miss on it from a
     /// client that has not proven itself gets the challenge.
@@ -98,7 +107,7 @@ impl Default for ShieldConfig {
 }
 
 /// New connections, checked at accept time, before TLS is spent on them.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionConfig {
     /// New connections per address. Browsers open one HTTP/2 or about six HTTP/1.1
@@ -143,7 +152,7 @@ impl Default for ConnectionConfig {
 /// which is most of what a new connection costs. Stacks people's browsers use are
 /// never judged here; neither are clients on the allow list (unknown at this point,
 /// so they count like anyone else).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct HandshakeConfig {
     /// Handshakes per second of one fingerprint known not to be a browser (a
@@ -160,7 +169,7 @@ impl Default for HandshakeConfig {
 }
 
 /// Requests, checked once per request before anything else runs.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestConfig {
     /// Requests per address. A page load fetches up to a few hundred assets at once
@@ -187,12 +196,13 @@ impl Default for RequestConfig {
 /// Strikes and bans. A strike is one second in which an address (or network) was
 /// refused for going over its rate; counting seconds rather than refused requests
 /// means a single burst never bans anyone, only sustained abuse does.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BanConfig {
     /// Strikes within `strike_window_secs` that ban the address. 5 seconds of sustained
     /// excess within a minute is not a browser.
     pub strikes: u32,
+    /// Seconds within which `strikes` must come.
     pub strike_window_secs: u32,
     /// First ban length; every repeat offence within `memory_secs` doubles it.
     pub base_secs: u64,
@@ -221,7 +231,7 @@ impl Default for BanConfig {
 /// Attack detection: a site (and the proxy as a whole) is under attack when its
 /// current rate is far above what it normally sees and above an absolute floor, or
 /// above an absolute ceiling regardless of history.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct AttackConfig {
     /// Time constant of the baseline (an exponentially weighted average). Ten minutes
@@ -239,6 +249,7 @@ pub struct AttackConfig {
     pub ceiling: f64,
     /// `floor` and `ceiling` for all sites together.
     pub global_floor: f64,
+    /// `ceiling` for all sites together.
     pub global_ceiling: f64,
     /// The rate must stay above the threshold this long before the attack is declared.
     pub trigger_secs: f64,
@@ -281,9 +292,10 @@ impl Default for AttackConfig {
 
 /// Heavy hitters: during an attack, the values (address, network, JA4, User-Agent, path)
 /// that account for the surge get throttled. Outside an attack nothing is throttled here.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct HeavyHitterConfig {
+    /// Throttle what carries an attack. Off: attack mode only challenges.
     pub enabled: bool,
     /// Length of one counting window.
     pub window_secs: f64,
@@ -326,7 +338,7 @@ impl Default for HeavyHitterConfig {
 }
 
 /// Memory bounds. Past these, the least useful entries are evicted.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapacityConfig {
     /// Addresses tracked (about 100 bytes each). Evicting one only forgets its buckets

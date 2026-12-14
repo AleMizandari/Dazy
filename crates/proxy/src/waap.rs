@@ -8,7 +8,7 @@ use std::time::Duration;
 use waf_waap::engine::{self, Exception, Hit, Inspector, Learning, Origin, Part, Tuning};
 use waf_waap::model::{Model, ThreatLevel};
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Requests are not inspected.
@@ -21,7 +21,7 @@ pub enum Mode {
 }
 
 /// What scores a value the signatures found something in.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
     /// The model's score table.
@@ -33,7 +33,7 @@ pub enum Engine {
 }
 
 /// How bad a request has to look before it is refused.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Sensitivity {
     /// Only what is almost certainly an attack.
@@ -45,7 +45,7 @@ pub enum Sensitivity {
 }
 
 /// What happens to the part of a body that lies past `max_body_bytes`.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BeyondLimit {
     /// It is read as it arrives, by the same parsers that read the start of
@@ -59,23 +59,27 @@ pub enum BeyondLimit {
     Block,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaapConfig {
     /// open-appsec model file (`waap.data`).
     pub model: String,
+    /// How a value is scored.
     #[serde(default)]
     pub engine: Engine,
     /// The trees' file, for `engine: trees`.
     #[serde(default)]
     pub trees: Option<String>,
+    /// Whether findings refuse requests.
     #[serde(default)]
     pub mode: Mode,
+    /// How bad a request has to look before it is refused.
     #[serde(default)]
     pub sensitivity: Sensitivity,
     /// Request bodies are held back and fully taken apart up to this size.
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
+    /// What happens to the part of a body past `max_body_bytes`.
     #[serde(default)]
     pub beyond_limit: BeyondLimit,
     /// Kinds of attack to leave alone, by the model's names, e.g. "SQL Injection".
@@ -91,6 +95,7 @@ pub struct WaapConfig {
     /// scanned: "dynatrace", "tealeaf".
     #[serde(default)]
     pub monitoring: Vec<String>,
+    /// Learning what is ordinary on each site.
     #[serde(default)]
     pub learning: LearningConfig,
     /// How many requests inspection may take on, and which ones first.
@@ -106,7 +111,7 @@ pub struct WaapConfig {
 /// request may take is capped, counted over all of its body. The cap grows with
 /// the size of the body: ordinary content of any size costs far less per
 /// megabyte than the allowance, content made to be slow far more.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TimeConfig {
     /// Milliseconds of inspection one request's body may take whatever its
@@ -125,7 +130,7 @@ impl Default for TimeConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Exceeded {
     /// An attack can sit behind a body made slow to read, so the safe choice.
@@ -136,7 +141,7 @@ pub enum Exceeded {
 
 /// Inspection costs real CPU; under a load larger than the machine can inspect,
 /// the requests most likely to carry an attack are inspected first.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Deserialize, Clone, Default, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetConfig {
     /// Requests per second inspection takes on in full. 0: no limit.
@@ -150,7 +155,7 @@ pub struct BudgetConfig {
     pub when_exhausted: Exhausted,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Exhausted {
     #[default]
@@ -199,9 +204,10 @@ impl PerSecond {
 
 /// Learning from each site's own traffic: which keywords are ordinary in which
 /// parameter, and how each sender has behaved.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct LearningConfig {
+    /// Learn from the sites' own traffic.
     pub enabled: bool,
     /// File the learned state is kept in across restarts. Without it, learning
     /// starts from nothing every time.
@@ -216,13 +222,14 @@ pub struct LearningConfig {
     pub trusted_sources: Option<TrustedSourcesConfig>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustedSourcesConfig {
     /// How many different trusted senders must show something before it is
     /// learned.
     #[serde(default = "one")]
     pub min_sources: usize,
+    /// The trusted senders.
     pub sources: Vec<TrustedSource>,
 }
 
@@ -230,12 +237,13 @@ fn one() -> usize {
     1
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrustedSource {
     /// `source_ip` or `x_forwarded_for` (a network), `oauth2_proxy_cookie` or
     /// `sm_user_header` (a regular expression).
     pub kind: String,
+    /// The network or the expression.
     pub value: String,
 }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars = "1"
 aho-corasick = "1"
 # fast keyed hashing for the caches; seeded at random, so collisions cannot be planned
 ahash = "0.8"

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars = "1"
 ahash = "0.8"
 serde = { version = "1", features = ["derive"] }
 

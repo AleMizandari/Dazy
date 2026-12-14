@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventsConfig {
     /// The folder the files are written to. Made if it is not there.

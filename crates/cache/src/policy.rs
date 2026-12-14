@@ -15,7 +15,7 @@ use serde::Deserialize;
 use std::time::{Duration, SystemTime};
 
 /// How the query string takes part in the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryMode {
     /// As sent: `?a=1&b=2` and `?b=2&a=1` are two objects.
@@ -28,9 +28,10 @@ pub enum QueryMode {
 }
 
 /// A site's caching, as configured.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SiteCache {
+    /// Cache this site's responses.
     pub enabled: bool,
     /// Requests carrying one of these cookies are neither looked up nor
     /// stored: those of signed-in users, whose pages are their own. A name
@@ -42,6 +43,7 @@ pub struct SiteCache {
     pub ignore_query_params: Vec<String>,
     /// How long a static file is kept when its origin says nothing, seconds.
     pub static_ttl_secs: u64,
+    /// How the query string takes part in the key.
     pub query: QueryMode,
     /// How long an expired object may still be served while it is fetched
     /// again in the background, seconds.

@@ -3,14 +3,16 @@ use waf_security::ipintel::IpIntelConfig;
 use waf_security::sensor::SensorConfig;
 use std::net::IpAddr;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerSection,
     pub listeners: Listeners,
+    /// Timeouts and sizes for clients' connections and requests.
     #[serde(default)]
     pub limits: Limits,
+    /// Timeouts and health checks towards the origins.
     #[serde(default)]
     pub upstream: UpstreamDefaults,
     /// Source IPs dropped right after accept(), before TLS or HTTP parsing.
@@ -45,6 +47,7 @@ pub struct Config {
     /// `verified_bots: null` turns it off.
     #[serde(default = "default_verified_bots")]
     pub verified_bots: Option<waf_security::verified_bots::VerifiedBotsConfig>,
+    /// Memory for the rules' `rate_limit` counters.
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -79,13 +82,14 @@ pub struct Config {
     /// [`LOCAL`] comes from there. Off unless set.
     #[serde(default)]
     pub shared: Option<SharedConfig>,
+    /// The sites protected, each with its hosts and origins.
     pub sites: Vec<SiteConfig>,
 }
 
 /// Settings that belong to one server: everything else may be shared by the fleet.
 pub const LOCAL: [&str; 11] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared"];
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedConfig {
     pub config: String,
@@ -94,7 +98,7 @@ pub struct SharedConfig {
 }
 
 /// Sizes and the disk folder of the response cache.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     pub memory_mb: u64,
@@ -114,7 +118,7 @@ impl Default for CacheConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiskCacheConfig {
     pub path: String,
@@ -145,7 +149,7 @@ impl CacheConfig {
 /// The admin listener. Every request must carry the token, in
 /// `Authorization: Bearer <token>`; the token is read from the environment,
 /// never from this file.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Where it listens: keep it on a private address.
@@ -159,7 +163,7 @@ fn default_admin_token_env() -> String {
     "WAF_ADMIN_TOKEN".into()
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RulesConfig {
     /// YAML file with the rules.
@@ -169,7 +173,7 @@ pub struct RulesConfig {
     pub reload_secs: u64,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Counters held in memory, across all `rate_limit` rules. The least recently
@@ -187,7 +191,7 @@ fn default_rules_reload_secs() -> u64 {
     2
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSection {
     /// Worker threads. 0 = one per CPU core.
@@ -229,7 +233,7 @@ impl Default for ServerSection {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Listeners {
     #[serde(default)]
@@ -243,16 +247,18 @@ pub struct Listeners {
     pub tcp_fastopen: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Max wait for the next chunk of request data from a client.
     pub client_read_timeout_secs: u64,
+    /// Max wait for a client to take the next chunk of a response.
     pub client_write_timeout_secs: u64,
     /// Idle keep-alive connections are closed after this long.
     pub keepalive_timeout_secs: u64,
     /// Requests served per connection before it is closed. 0 = unlimited.
     pub keepalive_requests: u32,
+    /// Idle HTTP/2 connections are closed after this long.
     pub h2_idle_timeout_secs: u64,
     /// A new TLS connection must send its first request within this long, and
     /// on HTTP/1 every later request header must arrive within this long of
@@ -273,14 +279,17 @@ pub struct Limits {
     /// after `body_grace_secs` to get going: a body of N bytes may take the
     /// grace plus N / rate seconds. 0 = no minimum.
     pub body_min_rate: u64,
+    /// Seconds a body gets before `body_min_rate` applies.
     pub body_grace_secs: u64,
     /// Requests whose body is still arriving, per address (an IPv6 /64) and
     /// in all. Each holds a connection to the origin. 0 = unlimited.
     pub uploads_per_ip: usize,
+    /// The same, for all addresses together.
     pub uploads_total: usize,
     /// Bytes of request bodies held in memory until content inspection has
     /// read them, per address and in all. 0 = unlimited.
     pub body_hold_per_ip_bytes: usize,
+    /// The same, for all addresses together.
     pub body_hold_total_bytes: usize,
 }
 
@@ -307,15 +316,20 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpstreamDefaults {
+    /// How long connecting to an origin may take; also for the health check.
     pub connect_timeout_ms: u64,
+    /// Max wait for the origin's next chunk of a response.
     pub read_timeout_secs: u64,
+    /// Max wait for the origin to take the next chunk of a request.
     pub write_timeout_secs: u64,
+    /// Idle connections to origins are kept this long for reuse.
     pub idle_timeout_secs: u64,
     /// Extra connection attempts (on another backend) when connecting fails.
     pub connect_retries: u8,
+    /// Seconds between checks that each origin takes connections.
     pub health_check_interval_secs: u64,
     /// Send the client's bot score and JA3 / JA4 / HTTP/2 fingerprints to the backend as request headers.
     pub forward_fingerprints: bool,
@@ -335,15 +349,17 @@ impl Default for UpstreamDefaults {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     /// Exact names or `*.example.com` wildcards.
     pub hosts: Vec<String>,
     /// Backends: `"host:port"`, or `{ addr: "host:port", weight: 3 }`.
     pub upstreams: Vec<UpstreamConfig>,
+    /// How requests are spread over the upstreams.
     #[serde(default)]
     pub load_balancing: LoadBalancing,
+    /// Connect to the upstreams over TLS.
     #[serde(default)]
     pub upstream_tls: bool,
     /// SNI / Host verification name for TLS upstreams. Defaults to the first host.
@@ -369,11 +385,12 @@ pub struct SiteConfig {
     /// How this site's responses are compressed for visitors.
     #[serde(default)]
     pub compression: waf_cache::Compression,
+    /// The site's certificate and key, for HTTPS.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ApiScope {
     Site(bool),
@@ -395,16 +412,17 @@ impl ApiScope {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum UpstreamConfig {
     Addr(String),
     Weighted(WeightedUpstream),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeightedUpstream {
+    /// `host:port`.
     pub addr: String,
     /// Share of traffic relative to the other upstreams. 0 = configured but idle.
     #[serde(default = "one")]
@@ -427,7 +445,7 @@ impl UpstreamConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadBalancing {
     /// Take turns.
@@ -442,11 +460,12 @@ fn one() -> usize {
     1
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// PEM file: leaf certificate followed by any intermediates.
     pub cert: String,
+    /// PEM file: the certificate's private key.
     pub key: String,
 }
 
