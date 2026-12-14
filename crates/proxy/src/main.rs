@@ -55,6 +55,17 @@ struct Cli {
     /// Look up these IPs through the ip_intel pipeline, print the results and exit
     #[arg(long, value_name = "IP", num_args = 1..)]
     check_ip: Vec<std::net::IpAddr>,
+    /// Check the configuration, rules and certificates without opening anything, and exit
+    #[arg(long)]
+    check: bool,
+    /// With --check: these shared settings instead of the ones the config names
+    #[arg(long, requires = "check", requires = "shared_files")]
+    shared_config: Option<String>,
+    #[arg(long, requires = "check")]
+    shared_files: Option<String>,
+    /// With --check: these rules instead of the ones the config names
+    #[arg(long, requires = "check")]
+    rules: Option<String>,
 }
 
 /// Every connection costs a file descriptor (two when proxied), so lift the soft limit to the hard one.
@@ -190,7 +201,37 @@ fn site_hosts(cfg: &Config) -> HostMap<String> {
     hosts
 }
 
+fn check(cli: &Cli) -> Result<(), String> {
+    let shared = cli.shared_config.clone().map(|config| config::SharedConfig { config, files: cli.shared_files.clone().unwrap_or_default() });
+    let cfg = Config::load_with(&cli.config, shared.as_ref())?;
+    let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?;
+    if let Some(path) = cli.rules.as_ref().or(cfg.rules.as_ref().map(|r| &r.path)) {
+        let policy = actions::Policy::load(path)?;
+        if policy.uses_challenge() && sensor.is_none() {
+            return Err(format!("{path}: the challenge action needs the `sensor` section in the config"));
+        }
+    }
+    let mut certs = HostMap::default();
+    for site in &cfg.sites {
+        let Some(t) = &site.tls else { continue };
+        let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
+        for host in &site.hosts {
+            if !certs.insert(host, ck.clone()) {
+                return Err(format!("host {host} is configured more than once"));
+            }
+        }
+    }
+    if let Some(shield) = cfg.shield.clone() {
+        waf_shield::Shield::new(shield, std::time::Instant::now()).map_err(|e| format!("shield: {e}"))?;
+    }
+    println!("ok");
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.check {
+        return check(&cli);
+    }
     let cfg = Config::load(&cli.config)?;
     // before the first ClientHello, every one of which is looked up in it
     if let Some(path) = &cfg.ja4_database {

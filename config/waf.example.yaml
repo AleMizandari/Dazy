@@ -308,6 +308,14 @@ cache:
 #   dir: /var/lib/dazy/fleet           # the fleet's certificates and members
 #   listen: "0.0.0.0:7700"             # other servers connect here
 
+# The fleet's shared settings, kept by `dazy agent` (docs/fleet.md): every
+# section but server, listeners, rules, cache, admin, fleet, stats, events,
+# firewall and ja4_database comes from `config`, and `file:NAME` in it names a
+# file in `files`. Written by `dazy config init`; off unless set.
+# shared:
+#   config: /var/lib/dazy/shared/settings.yaml
+#   files: /var/lib/dazy/shared/files
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with

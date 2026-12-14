@@ -75,7 +75,22 @@ pub struct Config {
     /// Needs the `nft` command and CAP_NET_ADMIN. Off unless set.
     #[serde(default)]
     pub firewall: Option<crate::firewall::FirewallConfig>,
+    /// The fleet's shared settings, kept by `dazy agent`: every key not in
+    /// [`LOCAL`] comes from there. Off unless set.
+    #[serde(default)]
+    pub shared: Option<SharedConfig>,
     pub sites: Vec<SiteConfig>,
+}
+
+/// Settings that belong to one server: everything else may be shared by the fleet.
+pub const LOCAL: [&str; 11] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared"];
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SharedConfig {
+    pub config: String,
+    /// Where `file:NAME` in the shared settings points.
+    pub files: String,
 }
 
 /// Sizes and the disk folder of the response cache.
@@ -441,10 +456,49 @@ fn yes() -> bool {
 
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        let cfg: Config = serde_yaml::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+        Self::load_with(path, None)
+    }
+
+    /// Loads `path`, with the shared settings from `shared` instead of where it says.
+    pub fn load_with(path: &str, shared: Option<&SharedConfig>) -> Result<Self, String> {
+        let mut doc = read_mapping(path)?;
+        let named = match doc.get("shared") {
+            Some(value) => Some(serde_yaml::from_value::<SharedConfig>(value.clone()).map_err(|e| format!("{path}: shared: {e}"))?),
+            None => None,
+        };
+        let shared = shared.cloned().or(named);
+        if let Some(shared) = &shared {
+            for (key, value) in read_mapping(&shared.config)? {
+                let name = key.as_str().unwrap_or_default().to_string();
+                if LOCAL.contains(&name.as_str()) {
+                    return Err(format!("{}: `{name}` belongs to each server, not to the fleet", shared.config));
+                }
+                if doc.contains_key(&key) {
+                    return Err(format!("`{name}` is set in both {path} and {}", shared.config));
+                }
+                doc.insert(key, value);
+            }
+            if shared.files.is_empty() {
+                return Err(format!("{path}: shared.files is empty"));
+            }
+        }
+        let mut cfg: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(doc)).map_err(|e| format!("parse {path}: {e}"))?;
+        cfg.shared = shared;
+        cfg.resolve_files()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn resolve_files(&mut self) -> Result<(), String> {
+        let files = self.shared.as_ref().map(|s| s.files.clone());
+        for site in &mut self.sites {
+            if let Some(tls) = &mut site.tls {
+                for path in [&mut tls.cert, &mut tls.key] {
+                    *path = resolve_file(path, files.as_deref())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -478,6 +532,25 @@ impl Config {
     }
 }
 
+fn read_mapping(path: &str) -> Result<serde_yaml::Mapping, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    match serde_yaml::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))? {
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        serde_yaml::Value::Null => Ok(Default::default()),
+        _ => Err(format!("{path}: not a mapping of settings")),
+    }
+}
+
+/// `file:NAME`, a file the fleet shares, as a path in `files`.
+fn resolve_file(path: &str, files: Option<&str>) -> Result<String, String> {
+    let Some(name) = path.strip_prefix("file:") else { return Ok(path.to_string()) };
+    let files = files.ok_or_else(|| format!("{path}: shared files need the `shared` section"))?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
+        return Err(format!("{path}: a shared file's name is letters, digits, '.', '_' and '-'"));
+    }
+    Ok(format!("{files}/{name}"))
+}
+
 fn default_shield() -> Option<waf_shield::ShieldConfig> {
     Some(waf_shield::ShieldConfig::default())
 }
@@ -508,6 +581,29 @@ mod tests {
         let minimal = "listeners: { http: [\"127.0.0.1:80\"] }\nsites: []\n";
         assert!(serde_yaml::from_str::<Config>(minimal).unwrap().cache.is_some());
         assert!(serde_yaml::from_str::<Config>(&format!("{minimal}cache: null\n")).unwrap().cache.is_none());
+    }
+
+    #[test]
+    fn shared_settings_are_merged_and_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let shared = write("shared.yaml", "limits: { keepalive_requests: 7 }\nsites:\n  - hosts: [a.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: { cert: \"file:a.pem\", key: \"file:a.key\" }\n");
+        let local = write("waf.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {shared}, files: /x }}\n"));
+        let cfg = Config::load(&local).unwrap();
+        assert_eq!(cfg.limits.keepalive_requests, 7);
+        assert_eq!(cfg.sites[0].tls.as_ref().unwrap().key, "/x/a.key");
+
+        let both = write("both.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\nlimits: {{}}\nshared: {{ config: {shared}, files: /x }}\n"));
+        assert!(Config::load(&both).unwrap_err().contains("set in both"));
+        let sneaky = write("sneaky.yaml", "listeners: { http: [\"0.0.0.0:1\"] }\nsites: []\n");
+        let over = SharedConfig { config: sneaky, files: "/x".into() };
+        assert!(Config::load_with(&local, Some(&over)).unwrap_err().contains("belongs to each server"));
+        assert!(resolve_file("file:../etc/shadow", Some("/x")).is_err());
+        assert!(resolve_file("file:a.key", None).is_err());
     }
 
     #[test]
