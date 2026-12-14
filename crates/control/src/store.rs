@@ -217,11 +217,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         S: Stream<Item = io::Result<EntryResponder<TypeConfig>>> + Unpin + OptionalSend,
     {
         let mut machine = self.machine.lock().await;
-        let before = machine.state.version();
+        let mut changed = false;
         while let Some((entry, responder)) = entries.try_next().await? {
             machine.applied = Some(entry.log_id);
             let outcome = match &entry.payload {
-                EntryPayload::Normal(command) => machine.state.run(command),
+                EntryPayload::Normal(command) => {
+                    changed = true;
+                    machine.state.run(command)
+                }
                 EntryPayload::Membership(membership) => {
                     machine.membership = StoredMembershipOf::<TypeConfig>::new(Some(entry.log_id), membership.clone());
                     Outcome::None
@@ -232,7 +235,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 responder.send(outcome);
             }
         }
-        if machine.state.version() != before {
+        if changed {
             self.changed.send_replace(machine.state.clone());
         }
         Ok(())
