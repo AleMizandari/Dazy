@@ -242,3 +242,79 @@ async fn roles_keys_and_confirmation() {
     let removed = fleet.call(&ann, "DELETE", "/users/ann", None, None).await;
     assert_eq!(removed.status, StatusCode::CONFLICT, "the last owner stays");
 }
+
+mod passkeys {
+    use super::*;
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_authenticator_rs::AuthenticatorBackend;
+    use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
+
+    fn origin() -> Url {
+        Url::parse("https://dash.test").unwrap()
+    }
+
+    fn register(device: &mut SoftPasskey, started: &Value) -> Value {
+        let options: CreationChallengeResponse = serde_json::from_value(started["options"].clone()).unwrap();
+        let credential = device.perform_register(origin(), options.public_key, 60_000).unwrap();
+        json!({ "state": started["state"], "credential": credential, "name": "laptop" })
+    }
+
+    fn sign(device: &mut SoftPasskey, started: &Value) -> Value {
+        let options: RequestChallengeResponse = serde_json::from_value(started["options"].clone()).unwrap();
+        let credential = device.perform_auth(origin(), options.public_key, 60_000).unwrap();
+        json!({ "state": started["state"], "credential": credential })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_passkey_signs_in_once_per_challenge() {
+        let fleet = fleet().await;
+        let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+        let ann = fleet.login("ann", &secret, -1, "192.0.2.30").await;
+        fleet.sudo(&ann, &secret, 0).await;
+        let mut device = SoftPasskey::new(true);
+        let started = fleet.call(&ann, "POST", "/me/passkeys/start", None, None).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+        let added = fleet.call(&ann, "POST", "/me/passkeys/finish", Some(register(&mut device, &started.body)), None).await;
+        assert_eq!(added.status, StatusCode::OK, "{}", added.body);
+
+        let anyone = Who { ip: "192.0.2.31", ..Who::default() };
+        let first = fleet.call(&anyone, "POST", "/login", Some(json!({ "name": "ann", "password": "a long passphrase" })), None).await;
+        assert_eq!(first.body["factors"][0], "passkey");
+        let ticket = first.body["ticket"].clone();
+        let challenge = fleet.call(&anyone, "POST", "/login/passkey/start", Some(json!({ "ticket": ticket })), None).await;
+        let mut answer = sign(&mut device, &challenge.body);
+        answer["ticket"] = ticket.clone();
+        let signed_in = fleet.call(&anyone, "POST", "/login/passkey", Some(answer.clone()), None).await;
+        assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+        assert!(signed_in.cookie.is_some());
+        let replayed = fleet.call(&anyone, "POST", "/login/passkey", Some(answer), None).await;
+        assert_eq!(replayed.status, StatusCode::UNAUTHORIZED, "an answer is good once: {}", replayed.body);
+
+        let other_device = SoftPasskey::new(true);
+        let mut stranger = other_device;
+        let challenge = fleet.call(&anyone, "POST", "/login/passkey/start", Some(json!({ "ticket": ticket })), None).await;
+        let options: RequestChallengeResponse = serde_json::from_value(challenge.body["options"].clone()).unwrap();
+        assert!(stranger.perform_auth(origin(), options.public_key, 60_000).is_err(), "a device without ann's passkey has nothing to sign with");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invitation_taken_with_a_passkey_alone() {
+        let fleet = fleet().await;
+        let token = fleet.invite("bob", Role::Admin).await;
+        let mut device = SoftPasskey::new(true);
+        let anyone = Who { ip: "192.0.2.40", ..Who::default() };
+        let started = fleet.call(&anyone, "POST", "/invite/passkey", Some(json!({ "token": token })), None).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+        let finish = json!({ "token": token, "password": "another long phrase", "passkey": register(&mut device, &started.body) });
+        let finished = fleet.call(&anyone, "POST", "/invite/finish", Some(finish), None).await;
+        assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
+
+        let first = fleet.call(&anyone, "POST", "/login", Some(json!({ "name": "bob", "password": "another long phrase" })), None).await;
+        assert_eq!(first.body["factors"], json!(["passkey", "recovery"]));
+        let ticket = first.body["ticket"].clone();
+        let challenge = fleet.call(&anyone, "POST", "/login/passkey/start", Some(json!({ "ticket": ticket })), None).await;
+        let mut answer = sign(&mut device, &challenge.body);
+        answer["ticket"] = ticket;
+        assert_eq!(fleet.call(&anyone, "POST", "/login/passkey", Some(answer), None).await.status, StatusCode::OK);
+    }
+}

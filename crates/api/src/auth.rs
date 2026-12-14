@@ -5,7 +5,7 @@ use crate::access::{Caller, Client, COOKIE, LIFETIME, SUDO};
 use crate::crypto::{self, sha256};
 use crate::{now, ok, Answer, Api, Fail};
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{header, HeaderMap};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ fn audit(api: &Api, client: &Client, actor: &str, action: &str, detail: &str) ->
     Audit { time: now(), actor: actor.into(), from: client.ip.to_string(), via: api.0.host.name(), action: action.into(), target: actor.into(), ok: true, detail: detail.into() }
 }
 
-fn guess(api: &Api, client: &Client) -> Result<(), Fail> {
+pub(crate) fn guess(api: &Api, client: &Client) -> Result<(), Fail> {
     match api.0.limits.guesses.allow(client.ip) {
         true => Ok(()),
         false => Err(Fail::slow_down()),
@@ -69,39 +69,54 @@ pub struct InviteStart {
     token: String,
 }
 
+/// The user an invitation's token is for, while it is good.
+pub(crate) fn invited(api: &Api, token: &str) -> Result<User, Fail> {
+    let (admin, now, hash) = (api.admin(), now(), sha256(token));
+    let user = admin.users.values().find(|u| u.invite.as_ref().is_some_and(|i| crypto::same(&i.hash, &hash) && i.expires > now));
+    user.cloned().ok_or_else(|| Fail::unauthorized("the invitation is used, expired or wrong"))
+}
+
 pub async fn invite_start(State(api): State<Api>, client: Client, Json(body): Json<InviteStart>) -> Answer {
     guess(&api, &client)?;
-    let (admin, now, hash) = (api.admin(), now(), sha256(&body.token));
-    let user = admin.users.values().find(|u| u.invite.as_ref().is_some_and(|i| crypto::same(&i.hash, &hash) && i.expires > now));
-    let user = user.ok_or_else(|| Fail::unauthorized("the invitation is used, expired or wrong"))?;
+    let user = invited(&api, &body.token)?;
     let totp = new_totp();
-    let enrol = crypto::seal(&api.key(), "enrol", now + ENROL, Enrol { name: user.name.clone(), totp: totp.clone(), invite: hash });
+    let enrol = crypto::seal(&api.key(), "enrol", now() + ENROL, Enrol { name: user.name.clone(), totp: totp.clone(), invite: sha256(&body.token) });
     ok(json!({ "name": user.name, "role": user.role, "totp_secret": totp, "otpauth": otpauth(&user.name, &totp), "enrol": enrol }))
 }
 
+/// The invitation taken with a password and either an authenticator app's
+/// code (`enrol` and `code`) or a passkey (`passkey`).
 #[derive(Deserialize)]
 pub struct InviteFinish {
     token: String,
-    enrol: String,
     password: String,
-    code: String,
+    enrol: Option<String>,
+    code: Option<String>,
+    passkey: Option<serde_json::Value>,
 }
 
-pub async fn invite_finish(State(api): State<Api>, client: Client, Json(body): Json<InviteFinish>) -> Answer {
+pub async fn invite_finish(State(api): State<Api>, client: Client, headers: HeaderMap, Json(body): Json<InviteFinish>) -> Answer {
     guess(&api, &client)?;
-    let now = now();
-    let enrol: Enrol = crypto::open(&api.key(), "enrol", now, &body.enrol).ok_or_else(|| Fail::unauthorized("the enrolment has expired: start again"))?;
-    if !crypto::same(&enrol.invite, &sha256(&body.token)) {
-        return Err(Fail::unauthorized("the invitation is used, expired or wrong"));
-    }
+    let user = invited(&api, &body.token)?;
     valid_password(&body.password)?;
-    crypto::totp_step(&enrol.totp, &body.code, now).ok_or_else(|| Fail::unauthorized("the code is wrong: check the authenticator's clock"))?;
+    let (totp, passkey) = match (&body.passkey, &body.enrol, &body.code) {
+        (Some(passkey), _, _) => (None, Some(crate::passkey::invite_passkey(&api, &headers, &user.name, passkey)?)),
+        (None, Some(enrol), Some(code)) => {
+            let enrol: Enrol = crypto::open(&api.key(), "enrol", now(), enrol).ok_or_else(|| Fail::unauthorized("the enrolment has expired: start again"))?;
+            if enrol.name != user.name {
+                return Err(Fail::unauthorized("this enrolment is someone else's"));
+            }
+            crypto::totp_step(&enrol.totp, code, now()).ok_or_else(|| Fail::unauthorized("the code is wrong: check the authenticator's clock"))?;
+            (Some(enrol.totp), None)
+        }
+        _ => return Err(Fail::bad("a second factor is needed: an authenticator app's code, or a passkey")),
+    };
     let password = body.password.clone();
     let hashed = api.hashing(move || crypto::hash_password(&password)).await?;
     let (codes, hashes) = new_recovery_codes();
-    let op = Op::Activate { name: enrol.name.clone(), invite_hash: enrol.invite, password: hashed, totp: Some(enrol.totp), passkey: None, recovery: hashes };
-    api.submit(op, audit(&api, &client, &enrol.name, "user.activate", "")).await?;
-    ok(json!({ "name": enrol.name, "recovery_codes": codes }))
+    let op = Op::Activate { name: user.name.clone(), invite_hash: sha256(&body.token), password: hashed, totp, passkey, recovery: hashes };
+    api.submit(op, audit(&api, &client, &user.name, "user.activate", "")).await?;
+    ok(json!({ "name": user.name, "recovery_codes": codes }))
 }
 
 #[derive(Deserialize)]
@@ -124,7 +139,7 @@ fn factors(user: &User) -> Vec<&'static str> {
     factors
 }
 
-async fn failed(api: &Api, client: &Client, name: &str, why: &str) -> Fail {
+pub(crate) async fn failed(api: &Api, client: &Client, name: &str, why: &str) -> Fail {
     let _ = api.submit(Op::LoginFailed { name: name.into() }, Audit { ok: false, ..audit(api, client, name, "login", why) }).await;
     Fail::unauthorized(why)
 }
@@ -155,16 +170,16 @@ pub struct Second {
     code: String,
 }
 
-fn ticket(api: &Api, ticket: &str) -> Result<User, Fail> {
+pub(crate) fn ticket(api: &Api, ticket: &str) -> Result<User, Fail> {
     let name: String = crypto::open(&api.key(), "login", now(), ticket).ok_or_else(|| Fail::unauthorized("the sign-in has expired: start again"))?;
     api.admin().users.get(&name).cloned().ok_or_else(|| Fail::unauthorized("sign in again"))
 }
 
-async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Option<u64>, recovery: Option<String>, how: &str) -> Answer {
+pub async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Option<u64>, recovery: Option<String>, nonce: Option<(String, u64)>, how: &str) -> Answer {
     let (token, csrf, now) = (crypto::token(), crypto::token(), now());
     let hash = sha256(&token);
     let session = Session { user: user.name.clone(), csrf: csrf.clone(), created: now, seen: now, expires: now + LIFETIME, from: client.ip.to_string(), sudo_until: 0 };
-    let op = Op::OpenSession { hash, session, totp_step, recovery };
+    let op = Op::OpenSession { hash, session, totp_step, recovery, nonce };
     if let Err(e) = api.submit(op, audit(api, client, &user.name, "login", how)).await {
         return Err(failed(api, client, &user.name, &e.1).await);
     }
@@ -180,7 +195,7 @@ pub async fn login_totp(State(api): State<Api>, client: Client, Json(body): Json
     let Some(step) = crypto::totp_step(&secret, &body.code, now()) else {
         return Err(failed(&api, &client, &user.name, "wrong code").await);
     };
-    open_session(&api, &client, &user, Some(step), None, "password and code").await
+    open_session(&api, &client, &user, Some(step), None, None, "password and code").await
 }
 
 pub async fn login_recovery(State(api): State<Api>, client: Client, Json(body): Json<Second>) -> Answer {
@@ -190,7 +205,7 @@ pub async fn login_recovery(State(api): State<Api>, client: Client, Json(body): 
     if !user.recovery.iter().any(|c| crypto::same(c, &hash)) {
         return Err(failed(&api, &client, &user.name, "wrong recovery code").await);
     }
-    open_session(&api, &client, &user, None, Some(hash), "password and recovery code").await
+    open_session(&api, &client, &user, None, Some(hash), None, "password and recovery code").await
 }
 
 pub async fn logout(State(api): State<Api>, caller: Caller) -> Answer {
@@ -220,26 +235,32 @@ pub async fn me(State(api): State<Api>, caller: Caller) -> Answer {
     }))
 }
 
+/// The password again, and a code or a passkey's answer (from `POST /me/sudo/passkey`).
 #[derive(Deserialize)]
 pub struct Sudo {
     password: String,
-    code: String,
+    code: Option<String>,
+    passkey: Option<serde_json::Value>,
 }
 
-pub async fn sudo(State(api): State<Api>, client: Client, caller: Caller, Json(body): Json<Sudo>) -> Answer {
+pub async fn sudo(State(api): State<Api>, client: Client, caller: Caller, headers: HeaderMap, Json(body): Json<Sudo>) -> Answer {
     guess(&api, &client)?;
     let hash = caller.session.clone().ok_or_else(|| Fail::bad("an API key has no session"))?;
     let user = api.admin().user(&caller.user).map_err(Fail::unauthorized)?.clone();
     let (password, stored) = (body.password.clone(), user.password.clone());
-    let step = match (api.hashing(move || crypto::verify_password(&password, &stored)).await?, &user.totp) {
-        (true, Some(secret)) => crypto::totp_step(secret, &body.code, now()),
-        _ => None,
-    };
-    let Some(step) = step else {
-        return Err(failed(&api, &client, &user.name, "wrong password or code").await);
+    if !api.hashing(move || crypto::verify_password(&password, &stored)).await? {
+        return Err(failed(&api, &client, &user.name, "wrong password").await);
+    }
+    let (totp_step, nonce) = match (&body.passkey, &body.code, &user.totp) {
+        (Some(answer), _, _) => (None, Some(crate::passkey::sudo_verify(&api, &headers, &user, answer)?)),
+        (None, Some(code), Some(secret)) => match crypto::totp_step(secret, code, now()) {
+            Some(step) => (Some(step), None),
+            None => return Err(failed(&api, &client, &user.name, "wrong code").await),
+        },
+        _ => return Err(Fail::bad("a code or a passkey is needed")),
     };
     let until = now() + SUDO;
-    api.submit(Op::Sudo { hash, until, totp_step: Some(step) }, caller.audit(&api, "sudo", &caller.user, "")).await?;
+    api.submit(Op::Sudo { hash, until, totp_step, nonce }, caller.audit(&api, "sudo", &caller.user, "")).await?;
     ok(json!({ "sudo_until": until }))
 }
 

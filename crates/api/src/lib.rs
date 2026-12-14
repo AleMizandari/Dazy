@@ -8,6 +8,7 @@ mod config;
 pub mod crypto;
 mod keys;
 mod limit;
+mod passkey;
 mod users;
 
 pub use access::Caller;
@@ -153,13 +154,20 @@ async fn unknown() -> Fail {
 pub fn router(api: Api) -> Router {
     let v1 = Router::new()
         .route("/invite/start", post(auth::invite_start))
+        .route("/invite/passkey", post(passkey::invite_start))
         .route("/invite/finish", post(auth::invite_finish))
         .route("/login", post(auth::login))
         .route("/login/totp", post(auth::login_totp))
         .route("/login/recovery", post(auth::login_recovery))
+        .route("/login/passkey/start", post(passkey::login_start))
+        .route("/login/passkey", post(passkey::login))
         .route("/logout", post(auth::logout))
         .route("/me", get(auth::me))
         .route("/me/sudo", post(auth::sudo))
+        .route("/me/sudo/passkey", post(passkey::sudo_start))
+        .route("/me/passkeys/start", post(passkey::add_start))
+        .route("/me/passkeys/finish", post(passkey::add_finish))
+        .route("/me/passkeys/{id}", axum::routing::delete(passkey::remove))
         .route("/me/password", put(auth::password))
         .route("/me/totp/start", post(auth::totp_start))
         .route("/me/totp/finish", post(auth::totp_finish))

@@ -18,8 +18,11 @@ sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt"] }
 waf-control = { path = "../control" }
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 
 [dev-dependencies]
+webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
