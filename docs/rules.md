@@ -44,6 +44,10 @@ Matched rule ids are recorded in the event log and sent to the origin in
 - **Content inspection:** `waf.score` and `waf.threat` (`none`, `low`,
   `medium`, `high`).
 
+`waf-proxy --schema` prints every field with what it holds, every operator,
+function and action, and every shared setting, as JSON: what the dashboard
+builds its forms from.
+
 Rules read the path in its normal form, and the host in lower case: `//login`,
 `/./login`, `/%6cogin` and `/a/../login` are all `/login` to a rule, as they
 are to most origins. `raw.http.request.uri.path` has it as the client wrote it.

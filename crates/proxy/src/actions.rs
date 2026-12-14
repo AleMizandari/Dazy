@@ -25,6 +25,22 @@ pub enum Action {
     Cache(Arc<waf_cache::Override>),
 }
 
+fn params_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(T)).expect("a schema is JSON")
+}
+
+/// Every action: its name, what it does, and its params as a JSON Schema (null: none).
+pub fn catalogue() -> serde_json::Value {
+    serde_json::json!([
+        { "name": "block", "doc": "Refuse the request. Later rules are not checked.", "params": params_schema::<BlockParams>() },
+        { "name": "allow", "doc": "Let the request through and skip the remaining rules.", "params": null },
+        { "name": "log", "doc": "Record the match and carry on.", "params": null },
+        { "name": "rate_limit", "doc": "Count the request; refuse it if its counter is over the limit.", "params": params_schema::<RateLimitParams>() },
+        { "name": "challenge", "doc": "Make the browser pass a check first. Once it has, later rules carry on.", "params": params_schema::<ChallengeParams>() },
+        { "name": "cache", "doc": "Say how the response is cached, then carry on. The first such rule that matches decides.", "params": params_schema::<CacheParams>() },
+    ])
+}
+
 impl Action {
     fn compile(name: &str, params: &serde_yaml::Value) -> Result<Self, String> {
         match name {
@@ -45,9 +61,10 @@ fn no_params(action: &str, params: &serde_yaml::Value) -> Result<(), String> {
     empty.then_some(()).ok_or_else(|| format!("{action} takes no params"))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct ChallengeParams {
+    /// `managed` (the default: most visitors pass without doing anything) or `interactive` (a click).
     mode: Option<String>,
 }
 
@@ -64,7 +81,7 @@ fn challenge_mode(params: &serde_yaml::Value) -> Result<Mode, String> {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct CacheParams {
     /// Seconds to keep the response, whatever the origin says about freshness.
@@ -80,7 +97,7 @@ struct CacheParams {
     key: KeyParams,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct KeyParams {
     /// `{ only: [...] }` or `{ except: [...] }`; all parameters when left out.
@@ -91,7 +108,7 @@ struct KeyParams {
 }
 
 /// One of the two.
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueryParams {
     only: Option<Vec<String>>,
@@ -172,10 +189,12 @@ pub struct Block {
     pub body: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct BlockParams {
+    /// The response status, 400 to 599; 403 when left out.
     status: u16,
+    /// Plain-text response body.
     body: String,
 }
 
@@ -221,17 +240,20 @@ pub struct RateLimit {
     pub status: u16,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RateLimitParams {
+    /// Requests allowed in each period.
     requests: u32,
     /// Seconds.
     period: u64,
     /// Seconds to keep refusing once the limit is hit.
     #[serde(default)]
     timeout: u64,
+    /// What gets its own counter: `ip`, `host`, `path`, `ja4`, `country`, `asn`, `user_agent`, `header:<name>`, or several together.
     #[serde(default = "by_ip")]
     by: Vec<String>,
+    /// The response status when over the limit.
     #[serde(default = "too_many_requests")]
     status: u16,
 }

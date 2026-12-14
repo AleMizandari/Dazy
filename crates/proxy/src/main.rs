@@ -58,6 +58,9 @@ struct Cli {
     /// Check the configuration, rules and certificates without opening anything, and exit
     #[arg(long)]
     check: bool,
+    /// Print what every shared setting and every part of a rule can be, as JSON, and exit
+    #[arg(long)]
+    schema: bool,
     /// With --check: these shared settings instead of the ones the config names
     #[arg(long, requires = "check", requires = "shared_files")]
     shared_config: Option<String>,
@@ -228,7 +231,62 @@ fn check(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// For the dashboard: the shared settings as a JSON Schema, and the rule language.
+fn schema() -> serde_json::Value {
+    let mut settings = serde_json::to_value(schemars::schema_for!(Config)).expect("a schema is JSON");
+    if let Some(properties) = settings["properties"].as_object_mut() {
+        properties.retain(|name, _| !config::LOCAL.contains(&name.as_str()));
+    }
+    if let Some(required) = settings["required"].as_array_mut() {
+        required.retain(|name| !name.as_str().is_some_and(|n| config::LOCAL.contains(&n)));
+    }
+    let mut used = std::collections::BTreeSet::new();
+    let mut todo = vec![settings["properties"].clone()];
+    while let Some(part) = todo.pop() {
+        for name in refs(&part) {
+            if used.insert(name.clone()) {
+                todo.push(settings["$defs"][&name].clone());
+            }
+        }
+    }
+    if let Some(defs) = settings["$defs"].as_object_mut() {
+        defs.retain(|name, _| used.contains(name));
+    }
+    let fields: Vec<_> = waf_rules::fields().map(|(name, kind, doc)| serde_json::json!({ "name": name, "kind": kind, "doc": doc })).collect();
+    let functions: Vec<_> = waf_rules::FUNCTIONS.iter().map(|(name, call, doc)| serde_json::json!({ "name": name, "call": call, "doc": doc })).collect();
+    let operators: Vec<_> = waf_rules::OPERATORS.iter().map(|(words, kinds, doc)| serde_json::json!({ "words": words, "kinds": kinds, "doc": doc })).collect();
+    serde_json::json!({
+        "settings": settings,
+        "local": config::LOCAL,
+        "rules": {
+            "file": waf_rules::file_schema(),
+            "fields": fields,
+            "functions": functions,
+            "operators": operators,
+            "actions": actions::catalogue(),
+        },
+    })
+}
+
+fn refs(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, v)| match (key.as_str(), v.as_str().and_then(|r| r.strip_prefix("#/$defs/"))) {
+                ("$ref", Some(name)) => vec![name.to_string()],
+                _ => refs(v),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items.iter().flat_map(refs).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.schema {
+        println!("{}", serde_json::to_string_pretty(&schema()).expect("JSON"));
+        return Ok(());
+    }
     if cli.check {
         return check(&cli);
     }
@@ -553,5 +611,32 @@ fn main() {
     if let Err(e) = run(cli) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shared_setting_and_rule_part_is_described() {
+        let schema = schema();
+        let settings = &schema["settings"];
+        let sections: Vec<&String> = settings["properties"].as_object().unwrap().keys().collect();
+        assert!(sections.iter().all(|s| !config::LOCAL.contains(&s.as_str())), "{sections:?}");
+        assert!(sections.iter().any(|s| *s == "sites") && sections.iter().any(|s| *s == "shield"));
+        let mut parts = vec![(String::new(), settings.clone())];
+        parts.extend(settings["$defs"].as_object().unwrap().iter().map(|(name, def)| (name.clone(), def.clone())));
+        let undescribed: Vec<String> = parts
+            .iter()
+            .flat_map(|(name, part)| {
+                part["properties"].as_object().into_iter().flatten().filter(|(_, p)| p["description"].as_str().is_none_or(str::is_empty)).map(move |(key, _)| format!("{name}.{key}"))
+            })
+            .collect();
+        assert!(undescribed.is_empty(), "settings without a doc comment: {undescribed:?}");
+        let rules = &schema["rules"];
+        assert_eq!(rules["fields"].as_array().unwrap().len(), waf_rules::field_names().count());
+        let actions: Vec<&str> = rules["actions"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["block", "allow", "log", "rate_limit", "challenge", "cache"]);
     }
 }
