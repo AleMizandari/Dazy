@@ -244,7 +244,7 @@ impl Node {
             Some(leader) if leader != self.id => {
                 let addr = self.members.all().get(&leader).cloned().ok_or("the leader is not a known member")?;
                 let mut client = Client::new(leader, addr, self.connector.clone(), self.cluster.clone());
-                match client.call(Request::Propose(command), PROPOSE).await.map_err(|e| format!("the leader, {}: {e}", hex(leader)))? {
+                match client.call(Request::Propose(Box::new(command)), PROPOSE).await.map_err(|e| format!("the leader, {}: {e}", hex(leader)))? {
                     Reply::Proposed(outcome) => outcome,
                     Reply::Refused(reason) => Err(reason),
                     _ => Err("an unexpected reply from the leader".into()),

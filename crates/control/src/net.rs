@@ -36,7 +36,7 @@ pub enum Request {
     Vote(VoteRequest<TypeConfig>),
     PreVote(VoteRequest<TypeConfig>),
     Snapshot(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>, Vec<u8>),
-    Propose(Command),
+    Propose(Box<Command>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,7 +274,7 @@ impl Server {
                 let snapshot = Snapshot { meta, snapshot: Cursor::new(data) };
                 self.raft.install_full_snapshot(vote, snapshot).await.map_or_else(|e| refused(&e), Reply::Snapshot)
             }
-            Request::Propose(command) => Reply::Proposed((self.propose)(command).await),
+            Request::Propose(command) => Reply::Proposed((self.propose)(*command).await),
         }
     }
 }
