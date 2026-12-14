@@ -92,8 +92,10 @@ async fn serve() -> Result<(), String> {
     }
     tokio::spawn(follow(node.clone(), store));
     tokio::spawn(apply(node.clone()));
-    let api = tokio::net::TcpListener::bind(paths::API).await.map_err(|e| format!("{}: {e}", paths::API))?;
-    tokio::spawn(waf_api::serve(waf_api::Api::new(node.clone(), Arc::new(ApiHost)), api));
+    let api = waf_api::Api::new(node.clone(), Arc::new(ApiHost));
+    let local = tokio::net::TcpListener::bind(paths::API).await.map_err(|e| format!("{}: {e}", paths::API))?;
+    tokio::spawn(waf_api::serve(api.clone(), local));
+    tokio::spawn(private(node.clone(), api));
     answer(node).await
 }
 
@@ -109,6 +111,77 @@ async fn follow(node: Arc<Node>, store: waf_fleet::Store) {
             .filter(|(id, _)| *id != node.id)
             .collect();
         node.follow(others).await;
+        if node.status().leader == Some(node.id) {
+            match waf_api::dashboard::undo_unconfirmed(&node, Arc::new(ApiHost)).await {
+                Ok(Some(version)) => log::warn!("the dashboard's new way in was not confirmed: version {version} undoes it"),
+                Ok(None) => {}
+                Err(e) => log::warn!("the dashboard's unconfirmed way in: {e}"),
+            }
+        }
+    }
+}
+
+/// The private way in, as this server has it: address, certificate, key, who may come.
+type PrivateWay = (std::net::SocketAddr, Vec<u8>, Vec<u8>, Vec<String>);
+
+fn private_way() -> Option<PrivateWay> {
+    let local: serde_yaml::Value = serde_yaml::from_str(&settings::config().ok()?).ok()?;
+    let listen = local.get("dashboard_listen")?.as_str()?.parse().ok()?;
+    let shared = std::fs::read_to_string(Path::new(paths::SHARED).join("settings.yaml")).ok()?;
+    let way = waf_api::dashboard::read(&shared).ok()??;
+    let private = way.ways().into_iter().find(|w| w.mode == waf_api::dashboard::Mode::Private)?.clone();
+    let file = |reference: &str| std::fs::read(Path::new(paths::SHARED).join("files").join(reference.strip_prefix("file:")?)).ok();
+    Some((listen, file(&private.tls.cert)?, file(&private.tls.key)?, private.allow))
+}
+
+fn tls(cert: &[u8], key: &[u8]) -> Result<Arc<rustls::ServerConfig>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>().map_err(|e| format!("the certificate: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("the key: {e}"))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| e.to_string())?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Serves the dashboard on this server's own address while the fleet's way in is private.
+async fn private(node: Arc<Node>, api: waf_api::Api) {
+    let mut versions = node.watch();
+    let mut every = interval(Duration::from_secs(10));
+    let (mut serving, mut task): (Option<PrivateWay>, Option<tokio::task::JoinHandle<()>>) = (None, None);
+    loop {
+        tokio::select! {
+            _ = versions.changed() => {}
+            _ = every.tick() => {}
+        }
+        let wanted = tokio::task::spawn_blocking(private_way).await.ok().flatten();
+        if wanted == serving {
+            continue;
+        }
+        if let Some(task) = task.take() {
+            task.abort();
+            log::info!("the dashboard's private way in is closed");
+        }
+        serving = wanted.clone();
+        let Some((listen, cert, key, allow)) = wanted else { continue };
+        let started = async {
+            let config = tls(&cert, &key)?;
+            let networks = waf_api::networks(&allow)?;
+            let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("{listen}: {e}"))?;
+            Ok::<_, String>(tokio::spawn(waf_api::serve_private(api.clone(), listener, config, networks)))
+        };
+        match started.await {
+            Ok(handle) => {
+                log::info!("the dashboard is served privately at {listen}");
+                task = Some(handle);
+            }
+            Err(e) => log::warn!("the dashboard's private way in: {e}"),
+        }
     }
 }
 
