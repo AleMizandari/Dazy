@@ -1,5 +1,6 @@
 //! What the fleet agrees on: versions of its shared settings, each whole.
 
+use crate::admin::{Admin, Audit, Op};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -30,6 +31,12 @@ pub struct Change {
     pub author: String,
     pub message: String,
     pub time: u64,
+    /// The client's address, for the audit log.
+    #[serde(default)]
+    pub from: String,
+    /// The server the change came through.
+    #[serde(default)]
+    pub via: String,
 }
 
 impl fmt::Display for Change {
@@ -43,6 +50,7 @@ pub enum Command {
     Change(Change),
     /// The whole history, for a fleet started again from one server: taken only by an empty state.
     Seed(State),
+    Admin { op: Op, at: u64, audit: Option<Audit> },
 }
 
 impl fmt::Display for Command {
@@ -50,15 +58,18 @@ impl fmt::Display for Command {
         match self {
             Self::Change(change) => change.fmt(f),
             Self::Seed(state) => write!(f, "seed at version {}", state.version()),
+            Self::Admin { op, .. } => write!(f, "{op:?}"),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Saved(u64),
     Conflict { current: u64 },
     TooLarge,
+    Done,
+    Refused(String),
     None,
 }
 
@@ -75,6 +86,8 @@ pub struct Version {
 pub struct State {
     /// Oldest first; the last is the current version.
     pub history: VecDeque<Version>,
+    #[serde(default)]
+    pub admin: Admin,
 }
 
 impl State {
@@ -98,6 +111,10 @@ impl State {
                 Outcome::Saved(self.version())
             }
             Command::Seed(_) => Outcome::Conflict { current: self.version() },
+            Command::Admin { op, at, audit } => match self.admin.apply(op, *at, audit.as_ref()) {
+                Ok(()) => Outcome::Done,
+                Err(reason) => Outcome::Refused(reason),
+            },
         }
     }
 
@@ -110,6 +127,17 @@ impl State {
             return Outcome::TooLarge;
         }
         let version = current + 1;
+        let entry = Audit {
+            time: change.time,
+            actor: change.author.clone(),
+            from: change.from.clone(),
+            via: change.via.clone(),
+            action: "config.change".into(),
+            target: format!("version {version}"),
+            ok: true,
+            detail: change.message.clone(),
+        };
+        self.admin.apply(&Op::Note, change.time, Some(&entry)).ok();
         self.history.push_back(Version {
             version,
             doc: change.doc.clone(),
@@ -129,7 +157,7 @@ mod tests {
     use super::*;
 
     fn change(base: u64, yaml: &str) -> Change {
-        Change { base, doc: Doc { yaml: yaml.into(), ..Doc::default() }, author: "t".into(), message: String::new(), time: 0 }
+        Change { base, doc: Doc { yaml: yaml.into(), ..Doc::default() }, author: "t".into(), message: String::new(), time: 0, from: String::new(), via: String::new() }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The fleet's shared settings, kept the same on every server with Raft. Each
 //! server's agent runs a node; the fleet's members are its voters.
 
+pub mod admin;
 mod net;
 mod state;
 mod store;
@@ -181,9 +182,9 @@ impl Node {
             cluster: self.cluster.clone(),
             members: self.members.clone(),
             status: self.status.subscribe(),
-            propose: Arc::new(move |change| {
+            propose: Arc::new(move |command| {
                 let node = node.clone();
-                Box::pin(async move { node.write(Command::Change(change)).await })
+                Box::pin(async move { node.write(command).await })
             }),
         });
         tokio::spawn(server.run(listener));
@@ -233,18 +234,23 @@ impl Node {
 
     /// Proposes a change here, or to the leader if this server is not it.
     pub async fn propose(&self, change: Change) -> Result<Outcome, String> {
+        self.submit(Command::Change(change)).await
+    }
+
+    /// Proposes any command, as `propose` does.
+    pub async fn submit(&self, command: Command) -> Result<Outcome, String> {
         let leader = self.raft.metrics().borrow_watched().current_leader;
         match leader {
             Some(leader) if leader != self.id => {
                 let addr = self.members.all().get(&leader).cloned().ok_or("the leader is not a known member")?;
                 let mut client = Client::new(leader, addr, self.connector.clone(), self.cluster.clone());
-                match client.call(Request::Propose(change), PROPOSE).await.map_err(|e| format!("the leader, {}: {e}", hex(leader)))? {
+                match client.call(Request::Propose(command), PROPOSE).await.map_err(|e| format!("the leader, {}: {e}", hex(leader)))? {
                     Reply::Proposed(outcome) => outcome,
                     Reply::Refused(reason) => Err(reason),
                     _ => Err("an unexpected reply from the leader".into()),
                 }
             }
-            Some(_) => self.write(Command::Change(change)).await,
+            Some(_) => self.write(command).await,
             None => Err("no leader: fewer than half of the servers can be reached".into()),
         }
     }

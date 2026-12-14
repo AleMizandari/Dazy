@@ -118,8 +118,11 @@ fn author(stream: &UnixStream) -> Result<String, String> {
     if uid != 0 {
         return Err(format!("user {uid} may not change the configuration"));
     }
-    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-    Ok(format!("root@{}", host.trim()))
+    Ok(format!("root@{}", host()))
+}
+
+pub fn host() -> String {
+    std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string()
 }
 
 async fn session(node: Arc<Node>, stream: UnixStream) -> Result<(), String> {
@@ -194,16 +197,16 @@ async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
             if doc == current.doc {
                 return Err("nothing changed".into());
             }
-            propose(node, Change { base, doc, author, message, time: now() }).await
+            propose(node, Change { base, doc, author, message, time: now(), from: "the command line".into(), via: host() }).await
         }
         Ask::Rollback { version } => {
             let old = state.get(version).ok_or(format!("no version {version} in the history"))?;
             let message = format!("back to version {version}");
-            propose(node, Change { base: state.version(), doc: old.doc.clone(), author, message, time: now() }).await
+            propose(node, Change { base: state.version(), doc: old.doc.clone(), author, message, time: now(), from: "the command line".into(), via: host() }).await
         }
         Ask::Init { doc } => {
             check(doc.clone()).await?;
-            let first = Change { base: 0, doc, author, message: "the configuration this server had".into(), time: now() };
+            let first = Change { base: 0, doc, author, message: "the configuration this server had".into(), time: now(), from: "the command line".into(), via: host() };
             outcome(node.init(Command::Change(first)).await?)
         }
         Ask::Force => {
@@ -261,7 +264,8 @@ fn outcome(outcome: Outcome) -> Answer {
         Outcome::Saved(version) => Ok(serde_json::json!({ "version": version })),
         Outcome::Conflict { current } => Err(format!("version {current} was saved meanwhile: start again from it")),
         Outcome::TooLarge => Err(format!("the configuration is larger than {} MB", waf_control::MAX_DOC >> 20)),
-        Outcome::None => Err("nothing was saved".into()),
+        Outcome::Refused(reason) => Err(reason),
+        Outcome::Done | Outcome::None => Err("nothing was saved".into()),
     }
 }
 

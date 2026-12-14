@@ -2,7 +2,7 @@
 //! certificate, carrying requests and their replies in turn, each in a frame
 //! of four bytes of length and then JSON.
 
-use crate::state::{Change, Outcome};
+use crate::state::{Command, Outcome};
 use crate::{Cluster, Members, PeerStatus, Raft, TypeConfig};
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
@@ -36,7 +36,7 @@ pub enum Request {
     Vote(VoteRequest<TypeConfig>),
     PreVote(VoteRequest<TypeConfig>),
     Snapshot(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>, Vec<u8>),
-    Propose(Change),
+    Propose(Command),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,7 +219,7 @@ pub struct Server {
     pub cluster: Cluster,
     pub members: Members,
     pub status: watch::Receiver<PeerStatus>,
-    pub propose: Arc<dyn Fn(Change) -> futures_util::future::BoxFuture<'static, Result<Outcome, String>> + Send + Sync>,
+    pub propose: Arc<dyn Fn(Command) -> futures_util::future::BoxFuture<'static, Result<Outcome, String>> + Send + Sync>,
 }
 
 impl Server {
@@ -274,7 +274,7 @@ impl Server {
                 let snapshot = Snapshot { meta, snapshot: Cursor::new(data) };
                 self.raft.install_full_snapshot(vote, snapshot).await.map_or_else(|e| refused(&e), Reply::Snapshot)
             }
-            Request::Propose(change) => Reply::Proposed((self.propose)(change).await),
+            Request::Propose(command) => Reply::Proposed((self.propose)(command).await),
         }
     }
 }
