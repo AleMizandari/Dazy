@@ -1,0 +1,289 @@
+//! Signing in: taking an invitation, the password and the second factor, and
+//! what a signed-in user changes of their own.
+
+use crate::access::{Caller, Client, COOKIE, LIFETIME, SUDO};
+use crate::crypto::{self, sha256};
+use crate::{now, ok, Answer, Api, Fail};
+use axum::extract::State;
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use waf_control::admin::{scopes_of, Audit, Op, Session, User};
+
+const TICKET: u64 = 5 * 60;
+const ENROL: u64 = 15 * 60;
+const RECOVERY_CODES: usize = 10;
+
+pub fn valid_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn valid_password(password: &str) -> Result<(), Fail> {
+    match password.chars().count() {
+        12..=256 => Ok(()),
+        _ => Err(Fail::bad("a password is 12 to 256 characters")),
+    }
+}
+
+fn audit(api: &Api, client: &Client, actor: &str, action: &str, detail: &str) -> Audit {
+    Audit { time: now(), actor: actor.into(), from: client.ip.to_string(), via: api.0.host.name(), action: action.into(), target: actor.into(), ok: true, detail: detail.into() }
+}
+
+fn guess(api: &Api, client: &Client) -> Result<(), Fail> {
+    match api.0.limits.guesses.allow(client.ip) {
+        true => Ok(()),
+        false => Err(Fail::slow_down()),
+    }
+}
+
+fn new_totp() -> String {
+    crypto::base32(&crypto::random::<20>())
+}
+
+fn otpauth(name: &str, secret: &str) -> String {
+    format!("otpauth://totp/Dazy:{name}?secret={secret}&issuer=Dazy&algorithm=SHA1&digits=6&period=30")
+}
+
+fn normal_code(code: &str) -> String {
+    code.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_uppercase()
+}
+
+/// Ten codes, each good once, and what is kept of them.
+fn new_recovery_codes() -> (Vec<String>, Vec<String>) {
+    let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| crypto::base32(&crypto::random::<10>())).map(|c| format!("{}-{}-{}-{}", &c[..4], &c[4..8], &c[8..12], &c[12..16])).collect();
+    let hashes = codes.iter().map(|c| sha256(&normal_code(c))).collect();
+    (codes, hashes)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Enrol {
+    name: String,
+    totp: String,
+    invite: String,
+}
+
+#[derive(Deserialize)]
+pub struct InviteStart {
+    token: String,
+}
+
+pub async fn invite_start(State(api): State<Api>, client: Client, Json(body): Json<InviteStart>) -> Answer {
+    guess(&api, &client)?;
+    let (admin, now, hash) = (api.admin(), now(), sha256(&body.token));
+    let user = admin.users.values().find(|u| u.invite.as_ref().is_some_and(|i| crypto::same(&i.hash, &hash) && i.expires > now));
+    let user = user.ok_or_else(|| Fail::unauthorized("the invitation is used, expired or wrong"))?;
+    let totp = new_totp();
+    let enrol = crypto::seal(&api.key(), "enrol", now + ENROL, Enrol { name: user.name.clone(), totp: totp.clone(), invite: hash });
+    ok(json!({ "name": user.name, "role": user.role, "totp_secret": totp, "otpauth": otpauth(&user.name, &totp), "enrol": enrol }))
+}
+
+#[derive(Deserialize)]
+pub struct InviteFinish {
+    token: String,
+    enrol: String,
+    password: String,
+    code: String,
+}
+
+pub async fn invite_finish(State(api): State<Api>, client: Client, Json(body): Json<InviteFinish>) -> Answer {
+    guess(&api, &client)?;
+    let now = now();
+    let enrol: Enrol = crypto::open(&api.key(), "enrol", now, &body.enrol).ok_or_else(|| Fail::unauthorized("the enrolment has expired: start again"))?;
+    if !crypto::same(&enrol.invite, &sha256(&body.token)) {
+        return Err(Fail::unauthorized("the invitation is used, expired or wrong"));
+    }
+    valid_password(&body.password)?;
+    crypto::totp_step(&enrol.totp, &body.code, now).ok_or_else(|| Fail::unauthorized("the code is wrong: check the authenticator's clock"))?;
+    let password = body.password.clone();
+    let hashed = api.hashing(move || crypto::hash_password(&password)).await?;
+    let (codes, hashes) = new_recovery_codes();
+    let op = Op::Activate { name: enrol.name.clone(), invite_hash: enrol.invite, password: hashed, totp: Some(enrol.totp), passkey: None, recovery: hashes };
+    api.submit(op, audit(&api, &client, &enrol.name, "user.activate", "")).await?;
+    ok(json!({ "name": enrol.name, "recovery_codes": codes }))
+}
+
+#[derive(Deserialize)]
+pub struct Login {
+    name: String,
+    password: String,
+}
+
+fn factors(user: &User) -> Vec<&'static str> {
+    let mut factors = Vec::new();
+    if !user.passkeys.is_empty() {
+        factors.push("passkey");
+    }
+    if user.totp.is_some() {
+        factors.push("totp");
+    }
+    if !user.recovery.is_empty() {
+        factors.push("recovery");
+    }
+    factors
+}
+
+async fn failed(api: &Api, client: &Client, name: &str, why: &str) -> Fail {
+    let _ = api.submit(Op::LoginFailed { name: name.into() }, Audit { ok: false, ..audit(api, client, name, "login", why) }).await;
+    Fail::unauthorized(why)
+}
+
+pub async fn login(State(api): State<Api>, client: Client, Json(body): Json<Login>) -> Answer {
+    guess(&api, &client)?;
+    let admin = api.admin();
+    let user = admin.users.get(&body.name).filter(|u| u.is_active()).cloned();
+    let hash = user.as_ref().map(|u| u.password.clone()).unwrap_or_default();
+    let password = body.password.clone();
+    let right = api.hashing(move || crypto::verify_password(&password, &hash)).await?;
+    let Some(user) = user.filter(|_| right) else {
+        if admin.users.contains_key(&body.name) {
+            failed(&api, &client, &body.name, "wrong name or password").await;
+        }
+        return Err(Fail::unauthorized("wrong name or password"));
+    };
+    if user.locked_until > now() {
+        return Err(Fail::forbidden(format!("the account is locked for {} more minutes after failed sign-ins", (user.locked_until - now()).div_ceil(60))));
+    }
+    let ticket = crypto::seal(&api.key(), "login", now() + TICKET, &user.name);
+    ok(json!({ "ticket": ticket, "factors": factors(&user) }))
+}
+
+#[derive(Deserialize)]
+pub struct Second {
+    ticket: String,
+    code: String,
+}
+
+fn ticket(api: &Api, ticket: &str) -> Result<User, Fail> {
+    let name: String = crypto::open(&api.key(), "login", now(), ticket).ok_or_else(|| Fail::unauthorized("the sign-in has expired: start again"))?;
+    api.admin().users.get(&name).cloned().ok_or_else(|| Fail::unauthorized("sign in again"))
+}
+
+async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Option<u64>, recovery: Option<String>, how: &str) -> Answer {
+    let (token, csrf, now) = (crypto::token(), crypto::token(), now());
+    let hash = sha256(&token);
+    let session = Session { user: user.name.clone(), csrf: csrf.clone(), created: now, seen: now, expires: now + LIFETIME, from: client.ip.to_string(), sudo_until: 0 };
+    let op = Op::OpenSession { hash, session, totp_step, recovery };
+    if let Err(e) = api.submit(op, audit(api, client, &user.name, "login", how)).await {
+        return Err(failed(api, client, &user.name, &e.1).await);
+    }
+    let cookie = format!("{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={LIFETIME}");
+    let body = json!({ "name": user.name, "role": user.role, "csrf": csrf });
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+}
+
+pub async fn login_totp(State(api): State<Api>, client: Client, Json(body): Json<Second>) -> Answer {
+    guess(&api, &client)?;
+    let user = ticket(&api, &body.ticket)?;
+    let secret = user.totp.clone().ok_or_else(|| Fail::bad("this user has no authenticator app"))?;
+    let Some(step) = crypto::totp_step(&secret, &body.code, now()) else {
+        return Err(failed(&api, &client, &user.name, "wrong code").await);
+    };
+    open_session(&api, &client, &user, Some(step), None, "password and code").await
+}
+
+pub async fn login_recovery(State(api): State<Api>, client: Client, Json(body): Json<Second>) -> Answer {
+    guess(&api, &client)?;
+    let user = ticket(&api, &body.ticket)?;
+    let hash = sha256(&normal_code(&body.code));
+    if !user.recovery.iter().any(|c| crypto::same(c, &hash)) {
+        return Err(failed(&api, &client, &user.name, "wrong recovery code").await);
+    }
+    open_session(&api, &client, &user, None, Some(hash), "password and recovery code").await
+}
+
+pub async fn logout(State(api): State<Api>, caller: Caller) -> Answer {
+    let hash = caller.session.clone().ok_or_else(|| Fail::bad("an API key has no session"))?;
+    api.submit(Op::CloseSession { hash }, caller.audit(&api, "logout", &caller.user, "")).await?;
+    let cookie = format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0");
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "signed_out": true }))).into_response())
+}
+
+pub async fn me(State(api): State<Api>, caller: Caller) -> Answer {
+    let admin = api.admin();
+    let user = admin.user(&caller.user).map_err(Fail::unauthorized)?;
+    let session = caller.session.as_ref().and_then(|h| admin.sessions.get(h));
+    let passkeys: Vec<_> = user.passkeys.iter().map(|p| json!({ "id": p.id, "name": p.name, "created": p.created })).collect();
+    ok(json!({
+        "name": user.name,
+        "role": user.role,
+        "permissions": caller.scopes,
+        "key": caller.session.is_none().then_some(&caller.actor),
+        "csrf": session.map(|s| &s.csrf),
+        "sudo_until": session.map(|s| s.sudo_until),
+        "expires": session.map(|s| s.expires),
+        "totp": user.totp.is_some(),
+        "passkeys": passkeys,
+        "recovery_codes_left": user.recovery.len(),
+        "may_give_keys": scopes_of(user.role),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct Sudo {
+    password: String,
+    code: String,
+}
+
+pub async fn sudo(State(api): State<Api>, client: Client, caller: Caller, Json(body): Json<Sudo>) -> Answer {
+    guess(&api, &client)?;
+    let hash = caller.session.clone().ok_or_else(|| Fail::bad("an API key has no session"))?;
+    let user = api.admin().user(&caller.user).map_err(Fail::unauthorized)?.clone();
+    let (password, stored) = (body.password.clone(), user.password.clone());
+    let step = match (api.hashing(move || crypto::verify_password(&password, &stored)).await?, &user.totp) {
+        (true, Some(secret)) => crypto::totp_step(secret, &body.code, now()),
+        _ => None,
+    };
+    let Some(step) = step else {
+        return Err(failed(&api, &client, &user.name, "wrong password or code").await);
+    };
+    let until = now() + SUDO;
+    api.submit(Op::Sudo { hash, until, totp_step: Some(step) }, caller.audit(&api, "sudo", &caller.user, "")).await?;
+    ok(json!({ "sudo_until": until }))
+}
+
+#[derive(Deserialize)]
+pub struct Password {
+    password: String,
+}
+
+pub async fn password(State(api): State<Api>, caller: Caller, Json(body): Json<Password>) -> Answer {
+    caller.need_sudo()?;
+    valid_password(&body.password)?;
+    let password = body.password.clone();
+    let hashed = api.hashing(move || crypto::hash_password(&password)).await?;
+    api.submit(Op::SetPassword { name: caller.user.clone(), password: hashed }, caller.audit(&api, "user.password", &caller.user, "")).await?;
+    ok(json!({ "changed": true }))
+}
+
+pub async fn totp_start(State(api): State<Api>, caller: Caller) -> Answer {
+    caller.need_sudo()?;
+    let totp = new_totp();
+    let enrol = crypto::seal(&api.key(), "totp", now() + ENROL, Enrol { name: caller.user.clone(), totp: totp.clone(), invite: String::new() });
+    ok(json!({ "totp_secret": totp, "otpauth": otpauth(&caller.user, &totp), "enrol": enrol }))
+}
+
+#[derive(Deserialize)]
+pub struct TotpFinish {
+    enrol: String,
+    code: String,
+}
+
+pub async fn totp_finish(State(api): State<Api>, caller: Caller, Json(body): Json<TotpFinish>) -> Answer {
+    caller.need_sudo()?;
+    let enrol: Enrol = crypto::open(&api.key(), "totp", now(), &body.enrol).ok_or_else(|| Fail::unauthorized("the enrolment has expired: start again"))?;
+    if enrol.name != caller.user {
+        return Err(Fail::forbidden("this enrolment is someone else's"));
+    }
+    crypto::totp_step(&enrol.totp, &body.code, now()).ok_or_else(|| Fail::unauthorized("the code is wrong: check the authenticator's clock"))?;
+    api.submit(Op::SetTotp { name: caller.user.clone(), totp: Some(enrol.totp) }, caller.audit(&api, "user.totp", &caller.user, "")).await?;
+    ok(json!({ "totp": true }))
+}
+
+pub async fn recovery_codes(State(api): State<Api>, caller: Caller) -> Answer {
+    caller.need_sudo()?;
+    let (codes, hashes) = new_recovery_codes();
+    api.submit(Op::SetRecovery { name: caller.user.clone(), recovery: hashes }, caller.audit(&api, "user.recovery_codes", &caller.user, "")).await?;
+    ok(json!({ "recovery_codes": codes }))
+}
