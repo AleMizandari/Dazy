@@ -15,7 +15,7 @@ fn session(user: &str, expires: u64) -> Session {
 }
 
 fn open(admin: &mut Admin, hash: &str, at: u64, step: Option<u64>, recovery: Option<&str>) -> Result<(), String> {
-    let op = Op::OpenSession { hash: hash.into(), session: session("ann", at + 1000), totp_step: step, recovery: recovery.map(Into::into) };
+    let op = Op::OpenSession { hash: hash.into(), session: session("ann", at + 1000), totp_step: step, recovery: recovery.map(Into::into), nonce: None };
     admin.apply(&op, at, None)
 }
 
@@ -99,4 +99,20 @@ fn everything_is_audited_and_the_log_is_bounded() {
         admin.apply(&Op::Note, at, Some(&entry)).unwrap();
     }
     assert_eq!(admin.audit.len(), MAX_AUDIT);
+}
+
+#[test]
+fn a_passkey_answer_opens_one_session() {
+    let mut admin = Admin::default();
+    invite(&mut admin, "ann", Role::Owner, false).unwrap();
+    activate(&mut admin, "ann").unwrap();
+    let open = |admin: &mut Admin, hash: &str, at| {
+        let op = Op::OpenSession { hash: hash.into(), session: session("ann", at + 1000), totp_step: None, recovery: None, nonce: Some(("n1".into(), 300)) };
+        admin.apply(&op, at, None)
+    };
+    open(&mut admin, "a", 30).unwrap();
+    assert!(open(&mut admin, "b", 31).is_err());
+    assert!(admin.nonces.contains_key("n1"));
+    admin.apply(&Op::Note, 300, None).unwrap();
+    assert!(admin.nonces.is_empty(), "spent challenges are forgotten once they expire");
 }

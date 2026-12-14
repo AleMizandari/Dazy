@@ -9,6 +9,7 @@ pub const MAX_SESSIONS: usize = 1000;
 pub const MAX_KEYS: usize = 1000;
 pub const MAX_AUDIT: usize = 10_000;
 pub const MAX_PASSKEYS: usize = 10;
+pub const MAX_NONCES: usize = 10_000;
 /// Failed logins to one account within `LOCK_SECS` that lock it for as long.
 pub const LOCK_AFTER: usize = 10;
 pub const LOCK_SECS: u64 = 900;
@@ -120,6 +121,9 @@ pub struct Admin {
     pub sessions: BTreeMap<String, Session>,
     pub keys: BTreeMap<String, ApiKey>,
     pub audit: VecDeque<Audit>,
+    /// Challenges answered, until they expire: each answer is good once.
+    #[serde(default)]
+    pub nonces: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -141,10 +145,10 @@ pub enum Op {
     Unlock { name: String },
     /// Opens a session for a login whose second factor was a code: it is
     /// taken here, so it cannot be used twice, on any server.
-    OpenSession { hash: String, session: Session, totp_step: Option<u64>, recovery: Option<String> },
+    OpenSession { hash: String, session: Session, totp_step: Option<u64>, recovery: Option<String>, nonce: Option<(String, u64)> },
     CloseSession { hash: String },
     TouchSession { hash: String, seen: u64 },
-    Sudo { hash: String, until: u64, totp_step: Option<u64> },
+    Sudo { hash: String, until: u64, totp_step: Option<u64>, nonce: Option<(String, u64)> },
     AddKey { key: ApiKey },
     RevokeKey { id: String },
     TouchKey { id: String, at: u64 },
@@ -163,6 +167,19 @@ impl Admin {
 
     fn owners(&self) -> usize {
         self.users.values().filter(|u| u.role == Role::Owner).count()
+    }
+
+    fn take_nonce(&mut self, nonce: Option<&(String, u64)>, at: u64) -> Result<(), String> {
+        self.nonces.retain(|_, expires| *expires > at);
+        let Some((nonce, expires)) = nonce else { return Ok(()) };
+        if self.nonces.contains_key(nonce) {
+            return Err("that answer was used already".into());
+        }
+        if self.nonces.len() >= MAX_NONCES {
+            return Err("too many sign-ins at once: try again in a minute".into());
+        }
+        self.nonces.insert(nonce.clone(), *expires);
+        Ok(())
     }
 
     fn close_sessions_of(&mut self, name: &str) {
@@ -184,6 +201,7 @@ impl Admin {
             }
         }
         self.sessions.retain(|_, s| s.expires > at);
+        self.nonces.retain(|_, expires| *expires > at);
         done
     }
 
@@ -307,11 +325,12 @@ impl Admin {
                 user.failures.clear();
                 Ok(())
             }
-            Op::OpenSession { hash, session, totp_step, recovery } => {
-                let user = self.user_mut(&session.user)?;
-                if user.locked_until > at {
+            Op::OpenSession { hash, session, totp_step, recovery, nonce } => {
+                if self.user(&session.user)?.locked_until > at {
                     return Err("the account is locked".into());
                 }
+                self.take_nonce(nonce.as_ref(), at)?;
+                let user = self.user_mut(&session.user)?;
                 take_factor(user, *totp_step, recovery.as_deref())?;
                 user.failures.clear();
                 if self.sessions.len() >= MAX_SESSIONS {
@@ -332,8 +351,9 @@ impl Admin {
                 }
                 Ok(())
             }
-            Op::Sudo { hash, until, totp_step } => {
+            Op::Sudo { hash, until, totp_step, nonce } => {
                 let name = self.sessions.get(hash).ok_or("the session has ended")?.user.clone();
+                self.take_nonce(nonce.as_ref(), at)?;
                 take_factor(self.user_mut(&name)?, *totp_step, None)?;
                 if let Some(session) = self.sessions.get_mut(hash) {
                     session.sudo_until = *until;
