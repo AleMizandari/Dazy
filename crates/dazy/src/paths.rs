@@ -9,6 +9,7 @@ pub const CACHE: &str = "/var/cache/dazy";
 pub const RUN: &str = "/run/dazy";
 pub const UPGRADE_SOCK: &str = "/run/dazy/upgrade.sock";
 pub const AGENT_SOCK: &str = "/run/dazy/agent.sock";
+pub const API: &str = "127.0.0.1:7702";
 pub const CONTROL: &str = "/var/lib/dazy/control";
 pub const SEED: &str = "/var/lib/dazy/control.seed.json";
 pub const SHARED: &str = "/var/lib/dazy/shared";

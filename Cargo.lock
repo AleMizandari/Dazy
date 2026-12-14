@@ -868,6 +868,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "waf-api",
  "waf-control",
  "waf-fleet",
 ]

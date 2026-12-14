@@ -2,6 +2,7 @@ mod admin;
 mod agent;
 mod cmd;
 mod conf;
+mod dashboard;
 mod doctor;
 mod fleet;
 mod host;
@@ -49,6 +50,9 @@ enum Command {
     /// The fleet's shared settings: sites, rules, protection
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Who may use the dashboard and the API
+    #[command(subcommand)]
+    Dashboard(DashboardCommand),
     /// Runs this server's part of the fleet's shared configuration (started by systemd)
     #[command(hide = true)]
     Agent,
@@ -144,6 +148,23 @@ enum ConfigCommand {
     Reset,
 }
 
+#[derive(Subcommand)]
+enum DashboardCommand {
+    /// Invite someone: they set their own password and second factor with the token
+    Invite {
+        name: String,
+        /// owner, admin or viewer
+        #[arg(long, default_value = "owner")]
+        role: String,
+    },
+    /// Start a user over: password, second factors, sessions and keys go, and a new invitation is made
+    Reset { name: String },
+    /// Let a user locked out by failed sign-ins in again
+    Unlock { name: String },
+    /// The users
+    Users,
+}
+
 fn own_folder() -> Result<PathBuf, String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(program.parent().expect("a program is in a folder").to_path_buf())
@@ -167,6 +188,10 @@ fn run(command: Command) -> Result<(), String> {
         Command::Fleet(FleetCommand::Leave) => fleet::leave(),
         Command::Fleet(FleetCommand::Remove { id }) => fleet::remove(&id),
         Command::Config(command) => config(command),
+        Command::Dashboard(DashboardCommand::Invite { name, role }) => dashboard::invite(&name, &role),
+        Command::Dashboard(DashboardCommand::Reset { name }) => dashboard::reset(&name),
+        Command::Dashboard(DashboardCommand::Unlock { name }) => dashboard::unlock(&name),
+        Command::Dashboard(DashboardCommand::Users) => dashboard::users(),
         Command::Agent => agent::run(),
         Command::Uninstall { purge } => install::uninstall(purge),
     }

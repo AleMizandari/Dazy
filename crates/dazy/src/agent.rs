@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{interval, sleep};
+use waf_control::admin::{Audit, Invite, Op, Role};
 use waf_control::{hex, Change, Command, Doc, Node, Outcome, State};
 
 const FOLLOW_EVERY: Duration = Duration::from_secs(5);
@@ -29,6 +30,32 @@ pub enum Ask {
     Init { doc: Doc },
     Force,
     Reset,
+    Invite { name: String, role: Option<Role>, reset: bool },
+    Unlock { name: String },
+    Users,
+}
+
+/// What the API asks of this server.
+struct ApiHost;
+
+impl waf_api::Host for ApiHost {
+    fn check(&self, doc: &Doc) -> Result<(), String> {
+        shared::check(doc)
+    }
+
+    fn schema(&self) -> Result<serde_json::Value, String> {
+        let release = shared::serving().ok_or("Dazy is not running")?;
+        let out = std::process::Command::new(release.proxy()).arg("--schema").current_dir(release.dir()).output().map_err(|e| e.to_string())?;
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("the proxy's schema: {e}"))
+    }
+
+    fn release(&self) -> String {
+        shared::serving().map(|r| r.id).unwrap_or_default()
+    }
+
+    fn name(&self) -> String {
+        host()
+    }
 }
 
 pub type Answer = Result<serde_json::Value, String>;
@@ -65,6 +92,8 @@ async fn serve() -> Result<(), String> {
     }
     tokio::spawn(follow(node.clone(), store));
     tokio::spawn(apply(node.clone()));
+    let api = tokio::net::TcpListener::bind(paths::API).await.map_err(|e| format!("{}: {e}", paths::API))?;
+    tokio::spawn(waf_api::serve(waf_api::Api::new(node.clone(), Arc::new(ApiHost)), api));
     answer(node).await
 }
 
@@ -221,6 +250,32 @@ async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
             set_aside(node).await?;
             Ok(serde_json::json!({ "restart": true, "version": state.version() }))
         }
+        Ask::Invite { name, role, reset } => {
+            if !valid_user(&name) {
+                return Err("a name is 1 to 32 of a-z, 0-9, '.', '_' and '-'".into());
+            }
+            let role = match (role, state.admin.users.get(&name)) {
+                (Some(role), _) => role,
+                (None, Some(user)) => user.role,
+                (None, None) => Role::Owner,
+            };
+            let token = waf_api::crypto::token();
+            let expires = now() + 24 * 3600;
+            let invite = Invite { hash: waf_api::crypto::sha256(&token), expires };
+            let op = Op::Invite { name: name.clone(), role, invite, secret: waf_api::crypto::hex(&waf_api::crypto::random::<32>()), reset };
+            admin(node, op, &author, if reset { "user.reset" } else { "user.invite" }, &name).await?;
+            Ok(serde_json::json!({ "name": name, "role": role, "token": token, "expires": expires }))
+        }
+        Ask::Unlock { name } => {
+            admin(node, Op::Unlock { name: name.clone() }, &author, "user.unlock", &name).await?;
+            Ok(serde_json::json!({ "unlocked": name }))
+        }
+        Ask::Users => Ok(state
+            .admin
+            .users
+            .values()
+            .map(|u| serde_json::json!({ "name": u.name, "role": u.role, "active": u.is_active(), "locked_until": u.locked_until, "invited_until": u.invite.as_ref().map(|i| i.expires) }))
+            .collect()),
         Ask::Reset => {
             if node.status().leader.is_some() {
                 return Err("this server is in a working fleet: `reset` is for one left out by `dazy config force`".into());
@@ -228,6 +283,19 @@ async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
             set_aside(node).await?;
             Ok(serde_json::json!({ "restart": true }))
         }
+    }
+}
+
+fn valid_user(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+async fn admin(node: &Node, op: Op, author: &str, action: &str, target: &str) -> Result<(), String> {
+    let audit = Audit { time: now(), actor: author.into(), from: "the command line".into(), via: host(), action: action.into(), target: target.into(), ok: true, detail: String::new() };
+    match node.submit(Command::Admin { op, at: now(), audit: Some(audit) }).await? {
+        Outcome::Done => Ok(()),
+        Outcome::Refused(reason) => Err(reason),
+        other => Err(format!("{other:?}")),
     }
 }
 
@@ -245,18 +313,8 @@ async fn check(doc: Doc) -> Result<(), String> {
 }
 
 async fn propose(node: &Node, change: Change) -> Answer {
-    check(change.doc.clone()).await?;
-    let release = shared::serving().map(|r| r.id).unwrap_or_default();
-    let others: Vec<String> = node
-        .peers()
-        .await
-        .into_iter()
-        .filter_map(|(id, answer)| answer.ok().filter(|peer| peer.release != release).map(|peer| format!("{} runs {}", hex(id), peer.release)))
-        .collect();
-    if !others.is_empty() {
-        return Err(format!("this server runs {release}, but {}: upgrade them all first", others.join(", ")));
-    }
-    outcome(node.propose(change).await?)
+    let version = waf_api::save(node, Arc::new(ApiHost), change).await?;
+    Ok(serde_json::json!({ "version": version }))
 }
 
 fn outcome(outcome: Outcome) -> Answer {
