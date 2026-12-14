@@ -1,5 +1,7 @@
 mod admin;
+mod agent;
 mod cmd;
+mod conf;
 mod doctor;
 mod fleet;
 mod host;
@@ -9,6 +11,7 @@ mod release;
 mod service;
 mod settings;
 mod setup;
+mod shared;
 mod slot;
 mod tune;
 
@@ -43,6 +46,12 @@ enum Command {
     /// Work with other Dazy servers: shared bans and IP lookups
     #[command(subcommand)]
     Fleet(FleetCommand),
+    /// The fleet's shared settings: sites, rules, protection
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Runs this server's part of the fleet's shared configuration (started by systemd)
+    #[command(hide = true)]
+    Agent,
     /// Remove Dazy and put the kernel settings back
     Uninstall {
         /// Also remove the configuration, learned state and cache
@@ -76,13 +85,72 @@ enum FleetCommand {
     Remove { id: String },
 }
 
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Make this server's settings the fleet's first version
+    Init,
+    /// Print the current version, or another
+    Show {
+        #[arg(long)]
+        version: Option<u64>,
+        /// The rules instead of the settings
+        #[arg(long)]
+        rules: bool,
+    },
+    /// Change the settings (or --rules) in $EDITOR, and save them for the whole fleet
+    Edit {
+        #[arg(long)]
+        rules: bool,
+        #[arg(short, long, default_value = "")]
+        message: String,
+    },
+    /// Save the settings (or --rules) from a file for the whole fleet; it starts from what `show` printed
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        rules: bool,
+        /// The version the file was made from, if its first line does not say
+        #[arg(long)]
+        base: Option<u64>,
+        #[arg(short, long, default_value = "")]
+        message: String,
+    },
+    /// The shared files: certificates, keys
+    Files,
+    /// Add or replace a file the settings name as "file:NAME", such as a certificate
+    SetFile {
+        name: String,
+        path: PathBuf,
+        #[arg(short, long, default_value = "")]
+        message: String,
+    },
+    /// Remove a shared file
+    RemoveFile {
+        name: String,
+        #[arg(short, long, default_value = "")]
+        message: String,
+    },
+    /// The versions, newest first
+    History,
+    /// What changed between two versions (the second is the current one if left out)
+    Diff { from: u64, to: Option<u64> },
+    /// Make an earlier version current again
+    Rollback { version: u64 },
+    /// Which version each server runs
+    Status,
+    /// When more than half of the servers are lost for good: go on with this one alone
+    Force,
+    /// On a server left out by `force`: take the fleet's configuration again
+    Reset,
+}
+
 fn own_folder() -> Result<PathBuf, String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(program.parent().expect("a program is in a folder").to_path_buf())
 }
 
 fn run(command: Command) -> Result<(), String> {
-    if !matches!(command, Command::Status | Command::Doctor) {
+    if !matches!(command, Command::Status | Command::Doctor | Command::Agent) {
         host::require_root()?;
     }
     match command {
@@ -98,7 +166,27 @@ fn run(command: Command) -> Result<(), String> {
         Command::Fleet(FleetCommand::Status) => fleet::status(),
         Command::Fleet(FleetCommand::Leave) => fleet::leave(),
         Command::Fleet(FleetCommand::Remove { id }) => fleet::remove(&id),
+        Command::Config(command) => config(command),
+        Command::Agent => agent::run(),
         Command::Uninstall { purge } => install::uninstall(purge),
+    }
+}
+
+fn config(command: ConfigCommand) -> Result<(), String> {
+    match command {
+        ConfigCommand::Init => conf::init(),
+        ConfigCommand::Show { version, rules } => conf::show(version, rules),
+        ConfigCommand::Edit { rules, message } => conf::edit(rules, &message),
+        ConfigCommand::Apply { file, rules, base, message } => conf::apply(&file, base, rules, &message),
+        ConfigCommand::Files => conf::files(),
+        ConfigCommand::SetFile { name, path, message } => conf::set_file(&name, Some(&path), &message),
+        ConfigCommand::RemoveFile { name, message } => conf::set_file(&name, None, &message),
+        ConfigCommand::History => conf::history(),
+        ConfigCommand::Diff { from, to } => conf::diff(from, to),
+        ConfigCommand::Rollback { version } => conf::rollback(version),
+        ConfigCommand::Status => conf::status(),
+        ConfigCommand::Force => conf::force(),
+        ConfigCommand::Reset => conf::reset(),
     }
 }
 

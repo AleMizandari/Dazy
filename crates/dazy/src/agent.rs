@@ -1,0 +1,307 @@
+//! `dazy agent`: this server's node of the fleet's shared configuration. It
+//! follows the fleet's members, puts each new version in place, and answers
+//! `dazy config` on a socket only root can use.
+
+use crate::host::Host;
+use crate::{fleet, paths, settings, shared};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::time::{interval, sleep};
+use waf_control::{hex, Change, Command, Doc, Node, Outcome, State};
+
+const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+const RETRY_EVERY: Duration = Duration::from_secs(60);
+const MAX_REQUEST: usize = 16 << 20;
+
+#[derive(Serialize, Deserialize)]
+pub enum Ask {
+    Status,
+    Show { version: Option<u64> },
+    History,
+    Propose { base: u64, settings: Option<String>, rules: Option<String>, files: BTreeMap<String, Option<Vec<u8>>>, message: String },
+    Rollback { version: u64 },
+    Init { doc: Doc },
+    Force,
+    Reset,
+}
+
+pub type Answer = Result<serde_json::Value, String>;
+
+pub fn run() -> Result<(), String> {
+    env_logger::Builder::new().filter_level(log::LevelFilter::Info).format_timestamp(None).init();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(serve())
+}
+
+fn fleet_port() -> Result<u16, String> {
+    let listen = settings::listen_of(&settings::config()?, "fleet").ok_or("no fleet section in the configuration")?;
+    listen.parse::<SocketAddr>().map(|a| a.port()).map_err(|e| format!("fleet listen {listen}: {e}"))
+}
+
+async fn serve() -> Result<(), String> {
+    let store = waf_fleet::Store::new(fleet::DIR);
+    if !store.is_set_up() {
+        log::info!("waiting for this server to be in a fleet");
+        while !store.is_set_up() {
+            sleep(FOLLOW_EVERY).await;
+        }
+    }
+    let port = fleet_port()?.checked_add(1).ok_or("the fleet port is the last one")?;
+    let address = Host::read().public_address.ok_or("this server has no IPv4 address to be reached at")?;
+    let node = Node::start(Path::new(paths::CONTROL), &store, format!("{address}:{port}")).await?;
+    node.serve(SocketAddr::from(([0, 0, 0, 0], port))).await?;
+    log::info!("server {} on port {port}", hex(node.id));
+    if let Ok(seed) = std::fs::read(paths::SEED) {
+        let state: State = serde_json::from_slice(&seed).map_err(|e| format!("{}: {e}", paths::SEED))?;
+        node.init(Command::Seed(state)).await?;
+        let _ = std::fs::remove_file(paths::SEED);
+        log::info!("started again alone, at version {}", node.state().version());
+    }
+    tokio::spawn(follow(node.clone(), store));
+    tokio::spawn(apply(node.clone()));
+    answer(node).await
+}
+
+async fn follow(node: Arc<Node>, store: waf_fleet::Store) {
+    let mut every = interval(FOLLOW_EVERY);
+    loop {
+        every.tick().await;
+        let Ok(members) = store.members() else { continue };
+        let others = members
+            .into_iter()
+            .filter(|m| !m.left)
+            .filter_map(|m| Some((u64::from_str_radix(&m.id, 16).ok()?, SocketAddr::new(m.addr, m.port.checked_add(1)?).to_string())))
+            .filter(|(id, _)| *id != node.id)
+            .collect();
+        node.follow(others).await;
+    }
+}
+
+async fn apply(node: Arc<Node>) {
+    let mut versions = node.watch();
+    let mut retry = interval(RETRY_EVERY);
+    loop {
+        let state = versions.borrow_and_update().clone();
+        if let Ok(status) = tokio::task::spawn_blocking(move || shared::apply(&state)).await {
+            node.report(status);
+        }
+        tokio::select! {
+            changed = versions.changed() => if changed.is_err() { return },
+            _ = retry.tick() => {}
+        }
+    }
+}
+
+async fn answer(node: Arc<Node>) -> Result<(), String> {
+    let _ = std::fs::remove_file(paths::AGENT_SOCK);
+    let listener = UnixListener::bind(paths::AGENT_SOCK).map_err(|e| format!("{}: {e}", paths::AGENT_SOCK))?;
+    loop {
+        let Ok((stream, _)) = listener.accept().await else { continue };
+        let node = node.clone();
+        tokio::spawn(async move {
+            if let Err(e) = session(node, stream).await {
+                log::warn!("dazy config: {e}");
+            }
+        });
+    }
+}
+
+/// Who is asking: root only, named for the history.
+fn author(stream: &UnixStream) -> Result<String, String> {
+    let uid = stream.peer_cred().map_err(|e| e.to_string())?.uid();
+    if uid != 0 {
+        return Err(format!("user {uid} may not change the configuration"));
+    }
+    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    Ok(format!("root@{}", host.trim()))
+}
+
+async fn session(node: Arc<Node>, stream: UnixStream) -> Result<(), String> {
+    let author = author(&stream);
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    let mut reader = BufReader::new(read).take(MAX_REQUEST as u64);
+    reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+    let answer: Answer = match (author, serde_json::from_str::<Ask>(&line)) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(format!("a request: {e}")),
+        (Ok(author), Ok(ask)) => handle(&node, ask, author).await,
+    };
+    let mut reply = serde_json::to_vec(&answer).map_err(|e| e.to_string())?;
+    reply.push(b'\n');
+    write.write_all(&reply).await.map_err(|e| e.to_string())?;
+    if matches!(answer, Ok(ref v) if v.get("restart").is_some()) {
+        write.shutdown().await.ok();
+        sleep(Duration::from_millis(200)).await;
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn listing(doc: &Doc) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let files: BTreeMap<&String, serde_json::Value> = doc
+        .files
+        .iter()
+        .map(|(name, body)| (name, serde_json::json!({ "size": body.len(), "sha256": format!("{:x}", Sha256::digest(body)) })))
+        .collect();
+    serde_json::json!({ "settings": doc.yaml, "rules": doc.rules, "files": files })
+}
+
+async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
+    let state = node.state();
+    match ask {
+        Ask::Status => status(node).await,
+        Ask::Show { version } => {
+            let version = version.unwrap_or(state.version());
+            let found = state.get(version).ok_or(format!("no version {version} in the history"))?;
+            let mut shown = listing(&found.doc);
+            shown["version"] = version.into();
+            shown["author"] = found.author.clone().into();
+            shown["time"] = found.time.into();
+            Ok(shown)
+        }
+        Ask::History => Ok(state
+            .history
+            .iter()
+            .rev()
+            .map(|v| serde_json::json!({ "version": v.version, "author": v.author, "time": v.time, "message": v.message, "size": v.doc.size() }))
+            .collect()),
+        Ask::Propose { base, settings, rules, files, message } => {
+            let current = state.current().ok_or("no configuration yet: `dazy config init` first")?;
+            let mut doc = current.doc.clone();
+            doc.yaml = settings.unwrap_or(doc.yaml);
+            doc.rules = rules.unwrap_or(doc.rules);
+            for (name, body) in files {
+                if !shared::valid_name(&name) {
+                    return Err(format!("a shared file's name is letters, digits, '.', '_' and '-': {name}"));
+                }
+                match body {
+                    Some(body) => doc.files.insert(name, body),
+                    None => doc.files.remove(&name),
+                };
+            }
+            if doc == current.doc {
+                return Err("nothing changed".into());
+            }
+            propose(node, Change { base, doc, author, message, time: now() }).await
+        }
+        Ask::Rollback { version } => {
+            let old = state.get(version).ok_or(format!("no version {version} in the history"))?;
+            let message = format!("back to version {version}");
+            propose(node, Change { base: state.version(), doc: old.doc.clone(), author, message, time: now() }).await
+        }
+        Ask::Init { doc } => {
+            check(doc.clone()).await?;
+            let first = Change { base: 0, doc, author, message: "the configuration this server had".into(), time: now() };
+            outcome(node.init(Command::Change(first)).await?)
+        }
+        Ask::Force => {
+            if node.status().cluster == 0 {
+                return Err("there is no configuration to go on with".into());
+            }
+            if node.status().leader.is_some() {
+                return Err("the fleet has a leader: `force` is for when more than half of the servers are lost".into());
+            }
+            let seed = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
+            waf_control::write_file(Path::new(paths::SEED), &seed).map_err(|e| format!("{}: {e}", paths::SEED))?;
+            set_aside(node).await?;
+            Ok(serde_json::json!({ "restart": true, "version": state.version() }))
+        }
+        Ask::Reset => {
+            if node.status().leader.is_some() {
+                return Err("this server is in a working fleet: `reset` is for one left out by `dazy config force`".into());
+            }
+            set_aside(node).await?;
+            Ok(serde_json::json!({ "restart": true }))
+        }
+    }
+}
+
+/// Keeps this server's Raft files under another name, so it starts afresh.
+async fn set_aside(node: &Node) -> Result<(), String> {
+    node.shutdown().await;
+    let kept = format!("{}.old-{}", paths::CONTROL, now());
+    std::fs::rename(paths::CONTROL, &kept).map_err(|e| format!("{}: {e}", paths::CONTROL))?;
+    log::warn!("configuration files set aside in {kept}");
+    Ok(())
+}
+
+async fn check(doc: Doc) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || shared::check(&doc)).await.map_err(|e| e.to_string())?.map_err(|e| format!("refused: {e}"))
+}
+
+async fn propose(node: &Node, change: Change) -> Answer {
+    check(change.doc.clone()).await?;
+    let release = shared::serving().map(|r| r.id).unwrap_or_default();
+    let others: Vec<String> = node
+        .peers()
+        .await
+        .into_iter()
+        .filter_map(|(id, answer)| answer.ok().filter(|peer| peer.release != release).map(|peer| format!("{} runs {}", hex(id), peer.release)))
+        .collect();
+    if !others.is_empty() {
+        return Err(format!("this server runs {release}, but {}: upgrade them all first", others.join(", ")));
+    }
+    outcome(node.propose(change).await?)
+}
+
+fn outcome(outcome: Outcome) -> Answer {
+    match outcome {
+        Outcome::Saved(version) => Ok(serde_json::json!({ "version": version })),
+        Outcome::Conflict { current } => Err(format!("version {current} was saved meanwhile: start again from it")),
+        Outcome::TooLarge => Err(format!("the configuration is larger than {} MB", waf_control::MAX_DOC >> 20)),
+        Outcome::None => Err("nothing was saved".into()),
+    }
+}
+
+async fn status(node: &Node) -> Answer {
+    let status = node.status();
+    let peers: Vec<serde_json::Value> = node
+        .peers()
+        .await
+        .into_iter()
+        .map(|(id, answer)| match answer {
+            Ok(peer) => serde_json::json!({ "id": hex(id), "release": peer.release, "applied": peer.applied, "error": peer.error }),
+            Err(e) => serde_json::json!({ "id": hex(id), "unreachable": e }),
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "id": hex(status.id),
+        "cluster": hex(status.cluster),
+        "leader": status.leader.map(hex),
+        "voters": status.voters.into_iter().map(hex).collect::<Vec<_>>(),
+        "learners": status.learners.into_iter().map(hex).collect::<Vec<_>>(),
+        "version": status.version,
+        "release": shared::serving().map(|r| r.id),
+        "applied": shared::applied(),
+        "others": peers,
+    }))
+}
+
+/// For `dazy config`: one question, one answer.
+pub fn ask(ask: &Ask) -> Answer {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let stream = UnixStream::connect(paths::AGENT_SOCK)
+            .await
+            .map_err(|e| format!("the agent at {}: {e} (is `systemctl status dazy-agent` running?)", paths::AGENT_SOCK))?;
+        let (read, mut write) = stream.into_split();
+        let mut request = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
+        request.push(b'\n');
+        write.write_all(&request).await.map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        BufReader::new(read).take(MAX_REQUEST as u64).read_line(&mut line).await.map_err(|e| e.to_string())?;
+        serde_json::from_str::<Answer>(&line).map_err(|e| format!("the agent's answer: {e}"))?
+    })
+}

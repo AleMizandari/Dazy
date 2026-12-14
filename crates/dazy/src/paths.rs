@@ -8,6 +8,10 @@ pub const STATE: &str = "/var/lib/dazy";
 pub const CACHE: &str = "/var/cache/dazy";
 pub const RUN: &str = "/run/dazy";
 pub const UPGRADE_SOCK: &str = "/run/dazy/upgrade.sock";
+pub const AGENT_SOCK: &str = "/run/dazy/agent.sock";
+pub const CONTROL: &str = "/var/lib/dazy/control";
+pub const SEED: &str = "/var/lib/dazy/control.seed.json";
+pub const SHARED: &str = "/var/lib/dazy/shared";
 pub const CLI: &str = "/usr/local/bin/dazy";
 pub const USER: &str = "dazy";
 
@@ -17,3 +21,6 @@ pub const MODULES: &str = "/etc/modules-load.d/dazy.conf";
 pub const TMPFILES: &str = "/etc/tmpfiles.d/dazy.conf";
 pub const PROXY_UNIT: &str = "/etc/systemd/system/dazy@.service";
 pub const TUNE_UNIT: &str = "/etc/systemd/system/dazy-tune.service";
+pub const AGENT_UNIT: &str = "/etc/systemd/system/dazy-agent.service";
+pub const APPLY_PATH_UNIT: &str = "/etc/systemd/system/dazy-apply.path";
+pub const APPLY_UNIT: &str = "/etc/systemd/system/dazy-apply.service";

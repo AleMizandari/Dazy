@@ -1,0 +1,29 @@
+[Unit]
+Description=Dazy agent: the fleet's shared configuration
+Documentation=https://github.com/AleMizandari/Dazy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dazy
+Group=dazy
+EnvironmentFile=-/etc/dazy/env
+ExecStart=/usr/local/bin/dazy agent
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dazy /run/dazy
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

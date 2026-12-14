@@ -43,6 +43,7 @@ fn enable(port: u16) -> Result<(), String> {
     let section = format!("  dir: {DIR}\n  listen: \"0.0.0.0:{port}\"\n");
     settings::write(paths::CONFIG, &settings::with_section(&settings::config()?, SECTION, &section))?;
     open_port(port);
+    open_port(port + 1);
     install::reload()
 }
 
@@ -71,6 +72,7 @@ pub fn init(port: u16) -> Result<(), String> {
     hand_to_service()?;
     enable(port)?;
     println!("A fleet is founded; this server is {}.\n", node.id);
+    start_configuration();
     print_invitation(&store, port)
 }
 
@@ -148,6 +150,20 @@ pub fn leave() -> Result<(), String> {
     std::fs::remove_dir_all(DIR).map_err(|e| format!("{DIR}: {e}"))?;
     println!("This server has left the fleet.");
     Ok(())
+}
+
+/// The fleet's shared configuration starts from this server's, once its agent is up.
+fn start_configuration() {
+    for _ in 0..30 {
+        if std::path::Path::new(paths::AGENT_SOCK).exists() && crate::agent::ask(&crate::agent::Ask::Status).is_ok() {
+            match crate::conf::init() {
+                Ok(()) => return println!(),
+                Err(e) => return println!("The shared configuration did not start ({e}): `dazy config init` starts it.\n"),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    println!("The agent did not answer: `dazy config init` starts the shared configuration.\n");
 }
 
 /// For uninstalling: tells the others, if there is anyone to tell.

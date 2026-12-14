@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply a new version of the fleet's configuration
+
+[Path]
+PathChanged=/var/lib/dazy/shared/reload
+
+[Install]
+WantedBy=multi-user.target
