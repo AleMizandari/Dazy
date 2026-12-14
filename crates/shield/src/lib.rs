@@ -25,6 +25,7 @@ mod config;
 mod detect;
 mod heavy;
 mod net;
+pub use net::AllowList;
 
 pub use config::{
     AttackConfig, BanConfig, CapacityConfig, ConnectionConfig, HandshakeConfig, HeavyHitterConfig, Rate, RequestConfig,
@@ -36,7 +37,7 @@ use arc_swap::ArcSwap;
 use bucket::{Bucket, Strikes};
 use detect::{Change, Detector, Thresholds};
 use heavy::{Analysis, Flag, Label, Sample, Tracker};
-use net::{AllowList, Prefixes};
+use net::Prefixes;
 use quick_cache::sync::Cache;
 use std::cell::Cell;
 use std::collections::HashMap;

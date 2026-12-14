@@ -45,6 +45,8 @@ pub struct Site {
     pub waap: Option<WaapMode>,
     pub cache: waf_cache::SiteCache,
     pub compression: waf_cache::Compression,
+    /// The dashboard's own site, and who may reach it (anyone if empty).
+    pub dashboard: Option<waf_shield::AllowList>,
 }
 
 pub struct WafProxy {
@@ -85,6 +87,8 @@ pub struct Cache {
 #[derive(Default)]
 pub struct Ctx {
     site: Option<Arc<Site>>,
+    /// The request is for the dashboard: the rules leave it alone.
+    dashboard: bool,
     /// What a `cache` rule said about this request.
     cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
@@ -721,6 +725,9 @@ impl WafProxy {
     /// Runs the rules of one phase and returns what the first deciding rule
     /// decided. Rules that only count or log let the next rule run.
     fn run_rules(&self, session: &Session, ctx: &mut Ctx, phase: Phase) -> Option<Outcome> {
+        if ctx.dashboard {
+            return None;
+        }
         let policy = self.policy.as_ref()?.load();
         let wanted = |uses_waf: bool| if phase == Phase::Before { !uses_waf } else { uses_waf };
         if !policy.rules.rules().iter().any(|rule| wanted(rule.uses_waf)) {
@@ -1240,6 +1247,15 @@ impl ProxyHttp for WafProxy {
             .and_then(|h| self.sites.get(h))
             .or(self.default_site.as_ref())
             .cloned();
+        if let Some(allow) = site.as_ref().and_then(|s| s.dashboard.as_ref()) {
+            let ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+            if !allow.is_empty() && !ip.is_some_and(|ip| allow.has(ip)) {
+                session.respond_error(403).await?;
+                return Ok(true);
+            }
+            ctx.dashboard = true;
+        }
+        let req = session.req_header();
         let is_api = site.as_ref().is_some_and(|s| s.api.covers(&waf_rules::normal::path(req.uri.path())));
 
         ctx.is_api = is_api;

@@ -68,9 +68,9 @@ impl Prefixes {
     }
 }
 
-/// Networks that are never limited. Expected to hold a handful of entries.
+/// Addresses and networks. Expected to hold a handful of entries.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct AllowList(Vec<(u128, u32)>);
+pub struct AllowList(Vec<(u128, u32)>);
 
 impl AllowList {
     pub fn parse(entries: &[String]) -> Result<Self, String> {
@@ -105,6 +105,14 @@ impl AllowList {
 
     pub fn contains(&self, addr: u128) -> bool {
         self.0.iter().any(|&(net, prefix)| mask(addr, prefix) == net)
+    }
+
+    pub fn has(&self, ip: IpAddr) -> bool {
+        self.contains(canonical(ip))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 

@@ -422,6 +422,7 @@ fn run(cli: Cli) -> Result<(), String> {
             waap: sc.waap,
             cache: sc.cache.clone(),
             compression: sc.compression.clone(),
+            dashboard: sc.dashboard.as_ref().map(|allow| waf_shield::AllowList::parse(allow)).transpose()?,
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones

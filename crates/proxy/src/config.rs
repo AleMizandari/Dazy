@@ -82,12 +82,58 @@ pub struct Config {
     /// [`LOCAL`] comes from there. Off unless set.
     #[serde(default)]
     pub shared: Option<SharedConfig>,
+    /// The dashboard and its API: where they are reached, and by whom.
+    #[serde(default)]
+    pub dashboard: Option<DashboardConfig>,
+    /// Where this server's agent serves the dashboard in private mode, e.g.
+    /// an address on a private network or VPN: `"10.0.0.5:8443"`.
+    #[serde(default)]
+    pub dashboard_listen: Option<String>,
     /// The sites protected, each with its hosts and origins.
     pub sites: Vec<SiteConfig>,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardMode {
+    /// Every server's proxy serves it at `host`, behind the shield, as a site.
+    Public,
+    /// Only each server's agent serves it, at its own `dashboard_listen`.
+    Private,
+}
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardConfig {
+    /// Public, through the proxies, or private, on each server's own address.
+    pub mode: DashboardMode,
+    /// The name it is reached at; passkeys belong to it.
+    pub host: String,
+    /// Its certificate and key, usually `file:NAME` shared files.
+    pub tls: TlsConfig,
+    /// Only these addresses and networks may reach it; empty: anyone.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// While a change of how it is reached waits to be confirmed: the way
+    /// before, which works too until then.
+    #[serde(default)]
+    pub before: Option<Box<DashboardConfig>>,
+    /// When that change was made (seconds since 1970); unconfirmed for two
+    /// minutes, it is undone. The agent reads it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub since: Option<u64>,
+}
+
+impl DashboardConfig {
+    /// This way and, while a change waits, the one before.
+    pub fn ways(&self) -> Vec<&DashboardConfig> {
+        std::iter::once(self).chain(self.before.as_deref()).collect()
+    }
+}
+
 /// Settings that belong to one server: everything else may be shared by the fleet.
-pub const LOCAL: [&str; 11] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared"];
+pub const LOCAL: [&str; 12] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared", "dashboard_listen"];
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +434,11 @@ pub struct SiteConfig {
     /// The site's certificate and key, for HTTPS.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// The dashboard's own site, with who may reach it: made from the
+    /// `dashboard` section, never written.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dashboard: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
@@ -460,7 +511,10 @@ fn one() -> usize {
     1
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+/// Where each server's agent serves the API.
+pub const DASHBOARD_API: &str = "127.0.0.1:7702";
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// PEM file: leaf certificate followed by any intermediates.
@@ -504,12 +558,47 @@ impl Config {
         let mut cfg: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(doc)).map_err(|e| format!("parse {path}: {e}"))?;
         cfg.shared = shared;
         cfg.resolve_files()?;
+        cfg.add_dashboard();
         cfg.validate()?;
         Ok(cfg)
     }
 
+    /// Its API is on this server, at the agent: the proxy serves it as one
+    /// more site, without the rules or content inspection, so that no rule can
+    /// keep the fleet's owners out of it.
+    fn add_dashboard(&mut self) {
+        let Some(dashboard) = &self.dashboard else { return };
+        for way in dashboard.ways().into_iter().filter(|w| w.mode == DashboardMode::Public) {
+            self.sites.push(SiteConfig {
+                hosts: vec![way.host.clone()],
+                upstreams: vec![UpstreamConfig::Addr(DASHBOARD_API.into())],
+                load_balancing: LoadBalancing::default(),
+                upstream_tls: false,
+                upstream_sni: None,
+                force_https: true,
+                api: ApiScope::Paths(vec!["/api/".into()]),
+                waap: Some(crate::waap::Mode::Off),
+                default: false,
+                cache: waf_cache::SiteCache { enabled: false, ..Default::default() },
+                compression: Default::default(),
+                tls: Some(way.tls.clone()),
+                dashboard: Some(way.allow.clone()),
+            });
+        }
+    }
+
     fn resolve_files(&mut self) -> Result<(), String> {
         let files = self.shared.as_ref().map(|s| s.files.clone());
+        if let Some(dashboard) = &mut self.dashboard {
+            let mut ways = vec![&mut dashboard.tls];
+            if let Some(before) = &mut dashboard.before {
+                ways.push(&mut before.tls);
+            }
+            for tls in ways {
+                tls.cert = resolve_file(&tls.cert, files.as_deref())?;
+                tls.key = resolve_file(&tls.key, files.as_deref())?;
+            }
+        }
         for site in &mut self.sites {
             if let Some(tls) = &mut site.tls {
                 for path in [&mut tls.cert, &mut tls.key] {
@@ -539,6 +628,17 @@ impl Config {
                 if let Some(bad) = prefixes.iter().find(|p| !p.starts_with('/')) {
                     return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));
                 }
+            }
+        }
+        if let Some(listen) = &self.dashboard_listen {
+            listen.parse::<std::net::SocketAddr>().map_err(|e| format!("dashboard_listen {listen}: {e}"))?;
+        }
+        if let Some(dashboard) = &self.dashboard {
+            for way in dashboard.ways() {
+                if way.host.is_empty() || way.host.contains(['/', ':', ' ']) {
+                    return Err(format!("dashboard.host \"{}\" is not a host name", way.host));
+                }
+                waf_shield::AllowList::parse(&way.allow).map_err(|e| format!("dashboard: {e}"))?;
             }
         }
         if self.sites.iter().filter(|s| s.default).count() > 1 {
@@ -623,6 +723,34 @@ mod tests {
         assert!(Config::load_with(&local, Some(&over)).unwrap_err().contains("belongs to each server"));
         assert!(resolve_file("file:../etc/shadow", Some("/x")).is_err());
         assert!(resolve_file("file:a.key", None).is_err());
+    }
+
+    #[test]
+    fn the_dashboard_is_a_site_of_its_own_in_public_mode_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let site = "sites:\n  - hosts: [a.test]\n    upstreams: [\"127.0.0.1:1\"]\n";
+        let way = |mode: &str, host: &str| format!("mode: {mode}\n  host: {host}\n  tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n  allow: [\"10.0.0.0/8\"]\n");
+        let local = |shared: &str| write("waf.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\ndashboard_listen: \"10.0.0.5:8443\"\nshared: {{ config: {shared}, files: /x }}\n"));
+
+        let public = write("public.yaml", &format!("{site}dashboard:\n  {}", way("public", "dash.test")));
+        let cfg = Config::load(&local(&public)).unwrap();
+        let dash = cfg.sites.iter().find(|s| s.hosts == ["dash.test"]).expect("the dashboard's site");
+        assert_eq!(dash.dashboard.as_deref(), Some(&["10.0.0.0/8".to_string()][..]));
+        assert_eq!(dash.tls.as_ref().unwrap().cert, "/x/d.pem");
+        assert!(matches!(&dash.upstreams[0], UpstreamConfig::Addr(a) if a == DASHBOARD_API));
+        assert_eq!(dash.waap, Some(crate::waap::Mode::Off));
+
+        let private = write("private.yaml", &format!("{site}dashboard:\n  {}", way("private", "dash.test")));
+        assert_eq!(Config::load(&local(&private)).unwrap().sites.len(), 1);
+
+        let switching = write("switching.yaml", &format!("{site}dashboard:\n  {}  since: 5\n  before:\n    {}", way("private", "dash.test"), way("public", "old.test").replace("\n  ", "\n    ")));
+        let cfg = Config::load(&local(&switching)).unwrap();
+        assert!(cfg.sites.iter().any(|s| s.hosts == ["old.test"]), "the way before still works until the switch is confirmed");
     }
 
     #[test]
