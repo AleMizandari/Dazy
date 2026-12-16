@@ -269,7 +269,7 @@ async fn running_the_sites_and_deploying_settings_and_rules_together() {
 
     let bans = fleet.call(&ann, "GET", "/bans", None, None).await;
     assert_eq!(bans.body["bans"][0]["by"], "dazy-test", "a ban of this server's");
-    assert_eq!(bans.body["bans"][1]["by"], "00000000000000ab", "a server's that has not said its name");
+    assert_eq!(bans.body["bans"][1]["by"], "00000000", "a server's that has not said its name, by the start of its id");
     let lifted = fleet.call(&ann, "POST", "/bans/lift", Some(json!({ "ip": "192.0.2.7" })), None).await;
     assert_eq!(lifted.status, StatusCode::OK, "{}", lifted.body);
     assert_eq!(fleet.call(&ann, "GET", "/origins", None, None).await.body["sites"]["a.test"][0]["healthy"], true);
@@ -409,6 +409,14 @@ mod dashboard {
         let doc = Doc { yaml: yaml.into(), ..current.doc.clone() };
         let change = Change { base: current.version, doc, author: "root@test".into(), message: String::new(), time: now(), from: String::new(), via: String::new() };
         fleet.node.propose(change).await.unwrap();
+        // the state is read through a watch, which may lag the commit for a moment
+        for _ in 0..100 {
+            if fleet.node.state().current().is_some_and(|v| v.doc.yaml == yaml) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the change never showed");
     }
 
     fn private() -> Value {
@@ -473,11 +481,12 @@ mod dashboard {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unconfirmed_way_in_is_undone() {
         let fleet = fleet().await;
-        let waiting = format!("sites: []\ndashboard:\n  mode: private\n  host: dash.test\n  tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n  since: {}\n  before:\n    mode: public\n    host: dash.test\n    tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n", now() - 60);
+        let since = now() - 60;
+        let waiting = format!("sites: []\ndashboard:\n  mode: private\n  host: dash.test\n  tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n  since: {since}\n  before:\n    mode: public\n    host: dash.test\n    tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n");
         set(&fleet, &waiting).await;
         let host: Arc<dyn Host> = Arc::new(Fake);
         assert_eq!(waf_api::dashboard::undo_unconfirmed(&fleet.node, host.clone()).await.unwrap(), None, "two minutes are not up");
-        set(&fleet, &waiting.replace(&format!("since: {}", now() - 60), &format!("since: {}", now() - 121))).await;
+        set(&fleet, &waiting.replace(&format!("since: {since}"), &format!("since: {}", since - 61))).await;
         let undone = waf_api::dashboard::undo_unconfirmed(&fleet.node, host).await.unwrap();
         assert!(undone.is_some());
         let state = fleet.node.state();

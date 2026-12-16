@@ -53,7 +53,7 @@ pub async fn bans(State(api): State<Api>, caller: Caller) -> Answer {
     let names = names(&api).await;
     for ban in answer["bans"].as_array_mut().into_iter().flatten() {
         let by = match ban["from"].as_str() {
-            Some(id) => names.get(id).cloned().unwrap_or_else(|| id.to_string()),
+            Some(id) => names.get(id).cloned().unwrap_or_else(|| id.chars().take(8).collect()),
             None => api.0.host.name(),
         };
         ban["by"] = by.into();

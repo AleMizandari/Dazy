@@ -57,6 +57,10 @@ impl waf_api::Host for ApiHost {
         host()
     }
 
+    fn files(&self) -> Option<std::path::PathBuf> {
+        Some(shared::serving()?.dir().join("dashboard"))
+    }
+
     fn proxy(&self, method: &str, path: &str, body: &str) -> Result<serde_json::Value, String> {
         let answer = crate::admin::send(method, path, body)?;
         serde_json::from_str(&answer).map_err(|e| format!("the proxy's answer: {e}"))

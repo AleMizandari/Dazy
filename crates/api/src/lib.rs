@@ -6,6 +6,7 @@ mod access;
 mod auth;
 mod config;
 pub mod crypto;
+mod files;
 pub mod dashboard;
 mod keys;
 mod limit;
@@ -43,6 +44,10 @@ pub trait Host: Send + Sync + 'static {
     fn name(&self) -> String;
     /// Asks this server's proxy, at its admin listener (blocking).
     fn proxy(&self, method: &str, path: &str, body: &str) -> Result<Value, String>;
+    /// The folder of the dashboard's built pages, if this server has them.
+    fn files(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -159,8 +164,12 @@ async fn headers(response: Response) -> Response {
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
+        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
     ] {
-        headers.insert(name, HeaderValue::from_static(value));
+        // the pages set their own caching and policy
+        if !headers.contains_key(&name) {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
     }
     response
 }
@@ -221,7 +230,8 @@ pub fn router(api: Api) -> Router {
         .fallback(unknown);
     Router::new()
         .nest("/api/v1", v1)
-        .fallback(unknown)
+        .route("/api/{*rest}", axum::routing::any(unknown))
+        .fallback(axum::routing::get(files::serve))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::map_response(headers))
         .with_state(api)
