@@ -63,7 +63,10 @@
     const title = s.site!.title;
     config.set(["sites", index], undefined, { label: title, where: "Sites" }, { untracked: true });
     for (const list of LISTS) saveRules(site, list, []);
+    // a site added in this draft and removed again is no change at all
+    const added = config.changes.some((c) => c.key === `site:${site}` && c.kind === "added");
     config.note({ key: `site:${site}`, label: title, where: "Sites", kind: "removed" }, `site:${site}:`);
+    if (added) config.forget(`site:${site}`);
     navigate("/sites");
   }
 </script>
@@ -73,7 +76,7 @@
     <h1>Settings</h1>
     <div class="card">
       <Row label="Hostnames">
-        <Chips values={s.get(["hosts"], [])} onchange={setHosts} placeholder="www.example.com" check={(h) => (!/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(h) ? "Not a host name" : used.has(h) ? "Another site has it" : "")} />
+        <Chips disabled={!writable} values={s.get(["hosts"], [])} onchange={setHosts} placeholder="www.example.com" check={(h) => (!/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(h) ? "Not a host name" : used.has(h) ? "Another site has it" : "")} />
       </Row>
       <Row label="Default site" desc="Also serves unknown hostnames">
         <Toggle disabled={!writable} on={!!s.get(["default"])} onchange={setDefault} />

@@ -73,3 +73,18 @@ export function daysLeft(notAfter: number): number {
 }
 
 export const capitalize = (s: string | undefined | null) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
+
+/// An IP address, or a network as address/prefix.
+export function isNetwork(text: string): boolean {
+  const [ip, prefix, ...rest] = text.split("/");
+  if (rest.length || (prefix !== undefined && !/^\d{1,3}$/.test(prefix))) return false;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) return v4.slice(1).every((o) => +o <= 255) && (prefix === undefined || +prefix <= 32);
+  if (!ip.includes(":") || !/^[0-9a-fA-F:.]+$/.test(ip)) return false;
+  try {
+    new URL(`http://[${ip}]/`);
+  } catch {
+    return false;
+  }
+  return prefix === undefined || +prefix <= 128;
+}

@@ -27,6 +27,12 @@
   let dialog = $state<"" | "budget" | "time" | "senders">("");
   let editing = $state<{ index: number; path: string; location: string; param: string; indicators: string[] } | null>(null);
 
+  // a site's value that is the fleet's is left out, so that the site follows the fleet
+  function setOwn(field: string, value: unknown, label: string, show?: (x: any) => string) {
+    const fleetValue = fleet(["waap", field], (defaults as Record<string, unknown>)[field] ?? []);
+    s.setWaap(field, JSON.stringify(value) === JSON.stringify(fleetValue) ? undefined : value, label, show && ((x) => show(x ?? fleetValue)));
+  }
+
   const mode = $derived(s.waap("mode") ?? fleet(["waap", "mode"], defaults.mode));
   const sensitivity = $derived(s.waap("sensitivity") ?? fleet(["waap", "sensitivity"], defaults.sensitivity));
   const maxBody = $derived(s.waap("max_body_bytes") ?? fleet(["waap", "max_body_bytes"], defaults.max_body_bytes));
@@ -76,10 +82,10 @@
     {#if tab === "settings"}
       <div class="card">
         <Row label="Mode">
-          <Segmented disabled={!on || !writable} options={[["off", "Off"], ["detect", "Detect"], ["prevent", "Prevent"]]} value={mode} onchange={(v) => s.setWaap("mode", v, "Mode", capitalize)} />
+          <Segmented disabled={!on || !writable} options={[["off", "Off"], ["detect", "Detect"], ["prevent", "Prevent"]]} value={mode} onchange={(v) => setOwn("mode", v, "Mode", capitalize)} />
         </Row>
         <Row label="Sensitivity">
-          <Segmented disabled={!on || !writable} options={[["low", "Low"], ["medium", "Medium"], ["high", "High"]]} value={sensitivity} onchange={(v) => s.setWaap("sensitivity", v, "Sensitivity", capitalize)} />
+          <Segmented disabled={!on || !writable} options={[["low", "Low"], ["medium", "Medium"], ["high", "High"]]} value={sensitivity} onchange={(v) => setOwn("sensitivity", v, "Sensitivity", capitalize)} />
         </Row>
         <Row label="Engine" fleet desc={fleet(["waap", "trees"]) ? "" : "Trees need the trees' file in the fleet's waap section"}>
           <Choice
@@ -98,11 +104,11 @@
             bind:value={bodyText}
             onchange={() => {
               const n = parseBytes(bodyText);
-              if (n > 0) s.setWaap("max_body_bytes", n, "Body inspection", bytes);
+              if (n > 0) setOwn("max_body_bytes", n, "Body inspection", bytes);
               else bodyText = bytes(maxBody);
             }}
           />
-          <Choice width={120} disabled={!on || !writable} options={[["scan", "Scanned"], ["pass", "Passed"], ["block", "Refused"]]} value={beyond} onchange={(v) => s.setWaap("beyond_limit", v, "Larger bodies", (x) => ({ scan: "Scanned", pass: "Passed", block: "Refused" })[x as string] ?? x)} />
+          <Choice width={120} disabled={!on || !writable} options={[["scan", "Scanned"], ["pass", "Passed"], ["block", "Refused"]]} value={beyond} onchange={(v) => setOwn("beyond_limit", v, "Larger bodies", (x) => ({ scan: "Scanned", pass: "Passed", block: "Refused" })[x as string] ?? x)} />
         </Row>
         <Row label="Learn from traffic" fleet>
           <Toggle disabled={!on || !writable} on={fleet(["waap", "learning", "enabled"], true)} onchange={(v) => setFleet(["waap", "learning", "enabled"], v, "Learn from traffic", "WAF")} />
@@ -118,7 +124,7 @@
               {label}
               onchange={(v) => {
                 const next = v ? disabledTypes.filter((t) => t !== name) : [...disabledTypes, name];
-                s.setWaap("disabled_attack_types", next, "Attack types left alone", (x) => (x?.length ? x.join(", ") : "none"));
+                setOwn("disabled_attack_types", next, "Attack types left alone", (x) => (x?.length ? x.join(", ") : "none"));
               }}
             />
           </Row>
@@ -176,7 +182,7 @@
       {#if !ownExceptions && exceptions.length}<p class="note">These are the fleet's. Changing them here gives this site its own list.</p>{/if}
       <div class="section"><h2>Ignored indicators</h2></div>
       <div class="card padded">
-        <div class="left"><Chips mono values={indicators} onchange={(v) => s.setWaap("disabled_indicators", v, "Ignored indicators")} placeholder="os_cmd_sep_medium_acuracy" /></div>
+        <div class="left"><Chips mono disabled={!writable} values={indicators} onchange={(v) => s.setWaap("disabled_indicators", v, "Ignored indicators")} placeholder="os_cmd_sep_medium_acuracy" /></div>
       </div>
       <h2>Monitoring products</h2>
       <div class="card">

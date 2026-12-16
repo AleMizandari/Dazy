@@ -32,8 +32,7 @@
       // the same names when the files are shared ones, so every site that uses them gets the new pair
       const certName = fileName(raw?.tls?.cert) ?? `${safeName(s.site!.title)}-fullchain.pem`;
       const keyName = fileName(raw?.tls?.key) ?? `${safeName(s.site!.title)}-privkey.pem`;
-      await upload(certName, files.cert);
-      await upload(keyName, files.key);
+      await upload([[certName, files.cert], [keyName, files.key]]);
       if (fileName(raw?.tls?.cert) !== certName || fileName(raw?.tls?.key) !== keyName) {
         s.set(["tls"], { cert: `file:${certName}`, key: `file:${keyName}` }, "Certificate", "SSL/TLS", (x) => (x ? fileName(x.cert) ?? x.cert : "none"));
       }

@@ -58,6 +58,7 @@
 
   async function signOut() {
     await session.signOut();
+    config.user = "";
     navigate("/sign-in");
   }
 </script>

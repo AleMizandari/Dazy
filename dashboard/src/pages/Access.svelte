@@ -4,7 +4,7 @@
   import { config } from "../lib/config.svelte";
   import { certificateFiles, keyFiles } from "../lib/files";
   import { session } from "../lib/session.svelte";
-  import { now } from "../lib/format";
+  import { isNetwork, now } from "../lib/format";
   import Chips from "../components/Chips.svelte";
   import Choice from "../components/Choice.svelte";
   import Row from "../components/Row.svelte";
@@ -94,10 +94,11 @@
         <Choice width={184} disabled={!owner} options={files(keyFiles())} value={way.tls.key} onchange={(v) => (way.tls.key = v)} />
       </Row>
       <Row label="Allow only" desc={way.allow.length ? "" : "Anyone may reach it"}>
-        <Chips mono values={way.allow} onchange={(v) => (way.allow = v)} placeholder="203.0.113.0/24" check={(x) => (/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(x) ? "" : "An address or network")} />
+        <Chips mono disabled={!owner} values={way.allow} onchange={(v) => (way.allow = v)} placeholder="203.0.113.0/24" check={(x) => (isNetwork(x) ? "" : "An address or network")} />
       </Row>
     </div>
     {#if error}<p class="error-text">{error}</p>{/if}
+    {#if config.dirty && changed}<p class="danger-text">Saving this loses your unsaved changes to the sites.</p>{/if}
     {#if info}<p class="small muted">{info}</p>{/if}
     {#if owner}
       <div class="actions"><button class="btn primary" disabled={busy || !changed || !way.host || !way.tls.cert || !way.tls.key} onclick={save}>Save</button></div>

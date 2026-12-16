@@ -51,7 +51,8 @@
   const finishTotp = (code: string) =>
     act(async () => {
       try {
-        await post("/me/totp/finish", { enrol: enrol!.enrol, code });
+        // a wrong code is a 401 too: it is not the session ending
+        await post("/me/totp/finish", { enrol: enrol!.enrol, code }, { anonymous: true });
         dialog = "";
       } catch (e) {
         app?.clear();
@@ -69,7 +70,7 @@
     act(async () => {
       const started = await post("/me/passkeys/start");
       const credential = await create(started.options);
-      await post("/me/passkeys/finish", { state: started.state, credential, name: passkeyName.trim() });
+      await post("/me/passkeys/finish", { state: started.state, credential, name: passkeyName.trim() }, { anonymous: true });
       passkeyName = "";
       dialog = "";
     });

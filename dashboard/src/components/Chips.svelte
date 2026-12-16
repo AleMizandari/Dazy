@@ -11,7 +11,8 @@
     shown = 0,
     mono = false,
     open = false,
-  }: { values: string[]; onchange: (values: string[]) => void; placeholder?: string; check?: (value: string) => string; shown?: number; mono?: boolean; open?: boolean } = $props();
+    disabled = false,
+  }: { values: string[]; onchange: (values: string[]) => void; placeholder?: string; check?: (value: string) => string; shown?: number; mono?: boolean; open?: boolean; disabled?: boolean } = $props();
 
   let adding = $state(false);
   let draft = $state("");
@@ -46,7 +47,7 @@
 {/if}
 <div class="chips" class:open>
   {#each visible as value}
-    <span class="badge" class:mono>{value}<button aria-label="Remove {value}" onclick={() => onchange(values.filter((v) => v !== value))}><Icon name="x" size={12} /></button></span>
+    <span class="badge" class:mono>{value}{#if !disabled}<button aria-label="Remove {value}" onclick={() => onchange(values.filter((v) => v !== value))}><Icon name="x" size={12} /></button>{/if}</span>
   {/each}
   {#if shown && values.length > shown && !all}
     <button class="badge more" onclick={() => (all = true)}>+{values.length - shown}</button>
@@ -63,7 +64,7 @@
       onblur={add}
       use:focus
     />
-  {:else if !open}
+  {:else if !open && !disabled}
     <button class="btn ghost" onclick={() => ((adding = true), (error = ""))}><Icon name="plus" />Add</button>
   {/if}
   {#if error}<span class="error-text">{error}</span>{/if}

@@ -6,7 +6,7 @@
   import { fleet, setFleet, SiteSettings } from "../../lib/sites";
   import { shield as d } from "../../lib/defaults";
   import { COUNTED_BY, short } from "../../lib/expression";
-  import { capitalize, left, span } from "../../lib/format";
+  import { capitalize, isNetwork, left, span } from "../../lib/format";
   import Choice from "../../components/Choice.svelte";
   import Icon from "../../components/Icon.svelte";
   import Modal from "../../components/Modal.svelte";
@@ -61,7 +61,8 @@
   }
   function addEntry(kind: "allow" | "block") {
     const [ip, ...note] = adding[kind].trim().split(/\s+/);
-    if (!/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(ip ?? "")) return void (accessError = "An address or network, then a note if you like: 10.0.0.0/8 Own services");
+    if (!isNetwork(ip ?? "")) return void (accessError = "An address or network, then a note if you like: 10.0.0.0/8 Own services");
+    if (entries(kind).some((e) => e.ip === ip)) return void (accessError = `${ip} is there already`);
     accessError = "";
     saveAccess(kind, [...entries(kind), { ip, note: note.join(" ") || undefined }]);
     adding[kind] = "";

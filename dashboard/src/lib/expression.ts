@@ -97,6 +97,8 @@ function subject(c: Condition): string {
 }
 
 export function conditionText(c: Condition): string {
+  // countries are compared as their capital letters
+  if (c.field === "ip.src.country") c = { ...c, value: (c.value ?? "").toUpperCase() };
   const field = fieldOf(c.field);
   const s = subject(c);
   switch (c.op) {

@@ -3,7 +3,7 @@
   import { config } from "../../lib/config.svelte";
   import { COUNTED_BY } from "../../lib/expression";
   import { navigate } from "../../lib/router.svelte";
-  import { newId, rulesOf, saveRules, type List, type Rule } from "../../lib/rules";
+  import { newId, rulesOf, rulesWith, saveRules, type List, type Rule } from "../../lib/rules";
   import { session } from "../../lib/session.svelte";
   import { findSite } from "../../lib/sites";
   import { spans } from "../../lib/format";
@@ -28,9 +28,9 @@
   // svelte-ignore state_referenced_locally
   const back = `/sites/${encodeURIComponent(site)}/${kind.href}`;
   // svelte-ignore state_referenced_locally
-  const existing = rulesOf(site, list).find((r) => r.id === id);
-  // svelte-ignore state_referenced_locally
   const isNew = id === "new";
+  // svelte-ignore state_referenced_locally
+  const existing = isNew ? undefined : rulesOf(site, list).find((r) => r.id === id);
   const writable = session.may("rules");
 
   const p = structuredClone(existing?.params ?? {});
@@ -66,7 +66,7 @@
       return out;
     }
     if (list === "cache") {
-      if (bypass) return { ...(p.key ? {} : {}), bypass: true };
+      if (bypass) return { bypass: true };
       const out: any = { ...p };
       delete out.bypass;
       if (ttl === null) delete out.ttl;
@@ -89,8 +89,11 @@
     error = "";
     if (!name.trim()) return void (error = "Give it a name.");
     if (!expression.trim()) return void (error = "Say which requests it is for.");
+    if (list === "cache" && !params(test)) return void (error = "Say how long to keep it, or choose Bypass.");
     const all = structuredClone(rulesOf(site, list));
-    const taken = [...all.map((r) => r.id), ...(config.rules(["rules"]) ?? []).map((r: Rule) => r.id)].filter((x) => x !== existing?.id);
+    // ids are one site's across its four lists, and the fleet's rules
+    const lists: List[] = ["custom", "rate_limits", "bots", "cache"];
+    const taken = [...lists.flatMap((l) => rulesOf(site, l)), ...(config.rules(["rules"]) ?? [])].map((r: Rule) => r.id).concat("new").filter((x) => x !== existing?.id);
     const rule: Rule = {
       id: existing?.id ?? newId(name, taken),
       description: name.trim(),
@@ -107,13 +110,9 @@
     busy = true;
     try {
       // the proxy reads the rules as they would be: a mistake shows here, not on deploy
-      const before = config.rules(["sites", site, list]);
+      const checked = await post("/config/check", { settings: config.current("settings"), rules: rulesWith(site, list, all) });
+      if (!checked.ok) throw new Error(checked.error);
       saveRules(site, list, all);
-      const checked = await post("/config/check", { settings: config.current("settings"), rules: config.current("rules") });
-      if (!checked.ok) {
-        config.setRules(["sites", site, list], before);
-        throw new Error(checked.error);
-      }
       navigate(back);
     } catch (e) {
       error = message(e);
@@ -123,7 +122,8 @@
   }
 
   const title = isNew ? `Create ${kind.noun}` : writable ? `Edit ${kind.noun}` : kind.noun.charAt(0).toUpperCase() + kind.noun.slice(1);
-  const ttlOptions = (current: number | null): [number | null, string][] => [[null, "As the origin says"], ...spans([0, 60, 600, 3600, 86400, 30 * 86400], current ?? undefined).map(([s, l]) => [s, s === 0 ? "Never" : l] as [number, string])];
+  // not keeping it at all is Bypass; browsers can be told not to
+  const ttlOptions = (current: number | null, never: boolean): [number | null, string][] => [[null, "As the origin says"], ...spans([...(never ? [0] : []), 60, 600, 3600, 86400, 30 * 86400], current ?? undefined).map(([s, l]) => [s, s === 0 ? "Never" : l] as [number, string])];
 </script>
 
 <SitePage {site} page={title} crumbs={[[back, kind.page], [null, title]]}>
@@ -166,8 +166,8 @@
           <div><Segmented options={[[false, "Cache"], [true, "Bypass"]]} value={bypass} onchange={(v) => (bypass = v)} /></div>
           {#if !bypass}
             <div class="fields">
-              <div class="field"><span class="label">Keep</span><Choice width={170} options={ttlOptions(ttl)} value={ttl} onchange={(v) => (ttl = v)} /></div>
-              <div class="field"><span class="label">Browsers keep</span><Choice width={170} options={ttlOptions(browserTtl)} value={browserTtl} onchange={(v) => (browserTtl = v)} /></div>
+              <div class="field"><span class="label">Keep</span><Choice width={170} options={ttlOptions(ttl, false)} value={ttl} onchange={(v) => (ttl = v)} /></div>
+              <div class="field"><span class="label">Browsers keep</span><Choice width={170} options={ttlOptions(browserTtl, true)} value={browserTtl} onchange={(v) => (browserTtl = v)} /></div>
             </div>
             <div class="spread"><span>A copy per kind of device</span><Toggle on={device} onchange={(v) => (device = v)} /></div>
             <div class="field"><span class="label">Skip for cookies</span><div class="left"><Chips mono values={skipCookies} placeholder="session" onchange={(v) => (skipCookies = v)} /></div></div>

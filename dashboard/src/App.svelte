@@ -71,7 +71,11 @@
     if (!session.known) return;
     if (!session.me && !open) navigate("/sign-in", true);
     else if (session.me && (route.path === "/" || route.path === "/sign-in" || !page && !open)) navigate("/sites", true);
-    if (session.me && !config.ready && !config.error) config.load();
+    // a draft is its author's: kept through signing in again, not handed to someone else
+    if (session.me && (!config.ready || config.user !== session.me.name) && !config.error) {
+      config.user = session.me.name;
+      config.load();
+    }
   });
 
   addEventListener("beforeunload", (e) => {

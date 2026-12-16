@@ -73,6 +73,12 @@ function shown(value: unknown, show?: (value: any) => string): string {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
+/// Sets `path` to `value`; `undefined` removes it, if it is there at all.
+function edit(doc: Document, path: Path, value: unknown) {
+  if (value !== undefined) doc.setIn(path, doc.createNode(value));
+  else if (read(doc, path.slice(0, -1)) !== undefined) doc.deleteIn(path);
+}
+
 function parse(text: string): Document {
   const doc = parseDocument(text || "{}\n");
   if (doc.errors.length) throw new Error(doc.errors[0].message);
@@ -82,6 +88,8 @@ function parse(text: string): Document {
 
 class Config {
   ready = $state(false);
+  /// Whose draft this is.
+  user = "";
   error = $state("");
   version = $state(0);
   author = $state("");
@@ -178,10 +186,16 @@ class Config {
     this.rev++;
   }
 
+  /// The rules file as it would be with `value` at `path`; the draft stays as it is.
+  rulesWith(path: Path, value: unknown): string {
+    void this.rev;
+    const doc = this.draft.rules.clone();
+    edit(doc, path, value);
+    return doc.toString({ lineWidth: 0 });
+  }
+
   private write(kind: Kind, path: Path, value: unknown) {
-    const doc = this.draft[kind];
-    if (value === undefined) doc.deleteIn(path);
-    else doc.setIn(path, doc.createNode(value));
+    edit(this.draft[kind], path, value);
   }
 
   current(kind: Kind): string {

@@ -30,7 +30,8 @@
   let error = $state("");
 
   const get = (key: keyof typeof cd) => s.get(["cache", key], cd[key]);
-  const set = (key: string, value: unknown, label: string, show?: (x: any) => string) => s.set(["cache", key], value, label, "Caching", show);
+  // a value left out is the default, and is shown as it
+  const set = (key: string, value: unknown, label: string, show?: (x: any) => string) => s.set(["cache", key], value, label, "Caching", show && ((x) => show(x ?? cd[key as keyof typeof cd])));
   const zget = (key: keyof typeof zd) => s.get(["compression", key], zd[key]);
   const zset = (key: string, value: unknown, label: string) => s.set(["compression", key], value, label, "Caching");
   const development = $derived(ops.development[site]);
@@ -90,10 +91,10 @@
           <Choice width={140} disabled={!writable} options={spans([0, 3600, 86400, 7 * 86400], get("stale_if_error_secs"))} value={get("stale_if_error_secs")} onchange={(v) => set("stale_if_error_secs", v === cd.stale_if_error_secs ? undefined : v, "Serve stale when origin is down", span)} />
         </Row>
         <Row label="Skip for cookies" desc="Signed-in visitors are neither served nor stored">
-          <Chips mono values={get("bypass_cookies")} placeholder="wordpress_logged_in_*" onchange={(v) => set("bypass_cookies", v.length ? v : undefined, "Skip for cookies")} />
+          <Chips mono disabled={!writable} values={get("bypass_cookies")} placeholder="wordpress_logged_in_*" onchange={(v) => set("bypass_cookies", v.length ? v : undefined, "Skip for cookies")} />
         </Row>
         <Row label="Ignored parameters" desc="Left out of the cache key">
-          <Chips mono shown={3} values={get("ignore_query_params")} placeholder="utm_*" onchange={(v) => set("ignore_query_params", v, "Ignored parameters")} />
+          <Chips mono shown={3} disabled={!writable} values={get("ignore_query_params")} placeholder="utm_*" onchange={(v) => set("ignore_query_params", v, "Ignored parameters")} />
         </Row>
       </div>
       <h2>Compression</h2>

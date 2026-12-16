@@ -83,6 +83,10 @@ export const put = <T = any>(path: string, body: unknown, options: Options = {})
 export const del = <T = any>(path: string) => call<T>("DELETE", path).then((r) => r.body);
 
 export function message(error: unknown): string {
-  if (error instanceof Error) return error.message.charAt(0).toUpperCase() + error.message.slice(1);
+  if (error instanceof Error) {
+    const text = error.message.replace(/^error: /i, "");
+    // an address or a file name is shown as it is written
+    return /^\S+[:/.]\S/.test(text.split(" ")[0]) ? text : text.charAt(0).toUpperCase() + text.slice(1);
+  }
   return String(error);
 }

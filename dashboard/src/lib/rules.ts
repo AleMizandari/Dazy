@@ -17,10 +17,20 @@ export function rulesOf(site: string, list: List): Rule[] {
   return config.rules(["sites", site, list]) ?? [];
 }
 
+/// Where `rules` go: a site left with no rules at all is left out.
+function place(site: string, list: List, rules: Rule[]): [string[], Rule[] | undefined] {
+  if (rules.length) return [["sites", site, list], rules];
+  const others = Object.keys(config.rules(["sites", site]) ?? {}).filter((l) => l !== list);
+  return others.length ? [["sites", site, list], undefined] : [["sites", site], undefined];
+}
+
 export function saveRules(site: string, list: List, rules: Rule[]) {
-  config.setRules(["sites", site, list], rules.length ? rules : undefined);
-  const left = config.rules(["sites", site]);
-  if (left && Object.keys(left).length === 0) config.setRules(["sites", site], undefined);
+  config.setRules(...place(site, list, rules));
+}
+
+/// The rules file as it would be with `rules` saved.
+export function rulesWith(site: string, list: List, rules: Rule[]): string {
+  return config.rulesWith(...place(site, list, rules));
 }
 
 /// An id from a name, unlike any in `taken`.

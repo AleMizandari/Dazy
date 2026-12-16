@@ -174,7 +174,8 @@
             <Chips
               values={bot(["countries", kind]) ?? []}
               placeholder="Two letters: KP"
-              check={(v) => (/^[A-Z]{2}$/.test(v) ? "" : "Two capital letters")}
+              disabled={!writable}
+              check={(v) => (/^[A-Za-z]{2}$/.test(v) ? "" : "A country's two letters")}
               onchange={(v) => setBot(["countries", kind], v.length ? v.map((x) => x.toUpperCase()) : undefined, `Countries to ${kind}`, "Bot Protection", (x) => x?.join(", ") ?? "none")}
             />
           </Row>

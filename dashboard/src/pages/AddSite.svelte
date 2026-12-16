@@ -1,7 +1,7 @@
 <script lang="ts">
   import { message } from "../lib/api";
   import { config } from "../lib/config.svelte";
-  import { certificateFiles, keyFiles, safeName, upload } from "../lib/files";
+  import { certificateFiles, keyFiles, safeName, uncovered, upload } from "../lib/files";
   import { navigate } from "../lib/router.svelte";
   import { saveRules, rulesOf, type List } from "../lib/rules";
   import { allSites, nameOf } from "../lib/sites";
@@ -25,6 +25,14 @@
   let busy = $state(false);
 
   const used = $derived(new Set(allSites().flatMap((s) => s.hosts)));
+  // the shared certificate that serves the hostnames, and the key named like it
+  $effect(() => {
+    const fits = certificateFiles().find((f) => hosts.length && !uncovered(f, hosts).length);
+    if (!fits) return;
+    certFile = fits;
+    const key = fits.replace("fullchain", "privkey");
+    if (keyFiles().includes(key)) keyFile = key;
+  });
   const sensor = $derived(!!config.get(["sensor"]));
   const startHint = $derived(
     start === "recommended"
@@ -44,6 +52,8 @@
     const addrs = origins.filter((o) => o.addr.trim());
     if (!hosts.length) return void (error = "Add a hostname.");
     if (!addrs.length) return void (error = "Add an origin.");
+    // a site is known by its first hostname, or the name it kept when that changed
+    if (allSites().some((s) => s.name === hosts[0])) return void (error = `Another site is called ${hosts[0]}: put another hostname first.`);
     if (addrs.some((o) => !/^[^\s:]+:\d+$/.test(o.addr.trim()) && !/^\[[0-9a-f:]+\]:\d+$/i.test(o.addr.trim()))) return void (error = "An origin is host:port.");
     busy = true;
     try {
@@ -51,11 +61,12 @@
       if (certMode === "upload") {
         if (!uploads.cert || !uploads.key) throw new Error("Choose the certificate and its key.");
         const base = safeName(hosts[0]);
-        await upload(`${base}-fullchain.pem`, uploads.cert);
-        await upload(`${base}-privkey.pem`, uploads.key);
+        await upload([[`${base}-fullchain.pem`, uploads.cert], [`${base}-privkey.pem`, uploads.key]]);
         tls = { cert: `file:${base}-fullchain.pem`, key: `file:${base}-privkey.pem` };
       } else if (certMode === "shared") {
         if (!certFile || !keyFile) throw new Error("Choose the certificate and its key.");
+        const missing = uncovered(certFile, hosts);
+        if (missing.length) throw new Error(`${certFile} is not for ${missing.join(", ")}.`);
         tls = { cert: `file:${certFile}`, key: `file:${keyFile}` };
       }
       const site: Record<string, unknown> = {
