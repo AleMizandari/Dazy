@@ -318,13 +318,33 @@ impl From<Hit> for Verdict {
     }
 }
 
-pub struct Waap {
-    model: Model,
+/// How one site's requests are inspected: the `waap` section, with what the
+/// site sets differently.
+pub struct SiteInspection {
     tuning: Tuning,
-    pub mode: Mode,
     sensitivity: Sensitivity,
     pub max_body_bytes: usize,
     pub beyond_limit: BeyondLimit,
+}
+
+impl SiteInspection {
+    /// Whether a finding of this level is refused in prevent mode.
+    pub fn refuses(&self, threat: ThreatLevel) -> bool {
+        match self.sensitivity {
+            Sensitivity::Low => threat >= ThreatLevel::High,
+            Sensitivity::Medium => threat >= ThreatLevel::Medium,
+            Sensitivity::High => threat >= ThreatLevel::Low,
+        }
+    }
+}
+
+pub struct Waap {
+    model: Model,
+    /// Requests of no site.
+    fleet: SiteInspection,
+    /// By site name.
+    sites: HashMap<String, SiteInspection>,
+    pub mode: Mode,
     pub time: TimeConfig,
     /// What each site has learned, by site name. Empty when learning is off.
     learning: HashMap<String, Learning>,
@@ -337,8 +357,8 @@ pub struct Waap {
 }
 
 impl Waap {
-    /// `sites` are the names of the sites that will be inspected.
-    pub fn load(cfg: &WaapConfig, sites: &[String]) -> Result<Self, String> {
+    /// `sites` are the sites that will be inspected, with where each differs.
+    pub fn load(cfg: &WaapConfig, sites: &[(String, crate::site::SiteWaap)]) -> Result<Self, String> {
         let mut model = Model::load(&cfg.model).map_err(|e| format!("waap.model: {e}"))?;
         match (cfg.engine, &cfg.trees) {
             (Engine::Trees, Some(path)) => {
@@ -349,13 +369,26 @@ impl Waap {
             (Engine::Trees, None) => return Err("waap.engine is trees: set waap.trees to the trees' file".into()),
             (Engine::Scores, _) => {}
         }
-        let tuning = Tuning {
-            disabled_attack_types: cfg.disabled_attack_types.iter().cloned().collect(),
-            disabled_indicators: cfg.disabled_indicators.iter().cloned().collect(),
-            exceptions: cfg.exceptions.clone(),
-            monitoring: cfg.monitoring.iter().cloned().collect(),
+        let inspection = |own: &crate::site::SiteWaap| {
+            let tuning = Tuning {
+                disabled_attack_types: own.disabled_attack_types.as_ref().unwrap_or(&cfg.disabled_attack_types).iter().cloned().collect(),
+                disabled_indicators: own.disabled_indicators.as_ref().unwrap_or(&cfg.disabled_indicators).iter().cloned().collect(),
+                exceptions: own.exceptions.clone().unwrap_or_else(|| cfg.exceptions.clone()),
+                monitoring: own.monitoring.as_ref().unwrap_or(&cfg.monitoring).iter().cloned().collect(),
+            };
+            tuning.check(&model)?;
+            Ok::<_, String>(SiteInspection {
+                tuning,
+                sensitivity: own.sensitivity.unwrap_or(cfg.sensitivity),
+                max_body_bytes: own.max_body_bytes.unwrap_or(cfg.max_body_bytes),
+                beyond_limit: own.beyond_limit.unwrap_or(cfg.beyond_limit),
+            })
         };
-        tuning.check(&model).map_err(|e| format!("waap: {e}"))?;
+        let fleet = inspection(&Default::default()).map_err(|e| format!("waap: {e}"))?;
+        let mut by_site = HashMap::new();
+        for (site, own) in sites {
+            by_site.insert(site.clone(), inspection(own).map_err(|e| format!("site {site}: waap: {e}"))?);
+        }
 
         let mut learning = HashMap::new();
         if cfg.learning.enabled {
@@ -372,7 +405,7 @@ impl Waap {
                 None => serde_json::Value::Null,
             };
             let trusted_sources = cfg.learning.trusted_sources.as_ref().map(trusted_policy).transpose()?;
-            for site in sites {
+            for site in sites.iter().map(|(name, _)| name) {
                 let config = waf_waap::indicators::Config {
                     interval_minutes: cfg.learning.window_minutes,
                     trusted_sources: trusted_sources.clone(),
@@ -387,11 +420,9 @@ impl Waap {
         }
         Ok(Self {
             model,
-            tuning,
+            fleet,
+            sites: by_site,
             mode: cfg.mode,
-            sensitivity: cfg.sensitivity,
-            max_body_bytes: cfg.max_body_bytes,
-            beyond_limit: cfg.beyond_limit,
             time: cfg.time.clone(),
             learning,
             state_file: cfg.learning.state_file.clone(),
@@ -464,18 +495,14 @@ impl Waap {
         &self.model.version
     }
 
-    /// Whether a finding of this level is refused in prevent mode.
-    pub fn refuses(&self, threat: ThreatLevel) -> bool {
-        match self.sensitivity {
-            Sensitivity::Low => threat >= ThreatLevel::High,
-            Sensitivity::Medium => threat >= ThreatLevel::Medium,
-            Sensitivity::High => threat >= ThreatLevel::Low,
-        }
+    /// How `site`'s requests are inspected.
+    pub fn of(&self, site: &str) -> &SiteInspection {
+        self.sites.get(site).unwrap_or(&self.fleet)
     }
 
     /// The URL, headers and cookies.
     pub fn inspect_head<'h>(&self, origin: &Origin, headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone) -> Option<Verdict> {
-        engine::inspect(&self.model, &self.tuning, self.learning.get(origin.site), origin, Part::Head { headers }).map(Verdict::from)
+        engine::inspect(&self.model, &self.of(origin.site).tuning, self.learning.get(origin.site), origin, Part::Head { headers }).map(Verdict::from)
     }
 
     /// How long inspection may have spent on a request once `bytes` of its
@@ -489,8 +516,8 @@ impl Waap {
     /// than can be held back whole. It reads without what the site has
     /// learned: that needs the request's own strings, which do not outlive the
     /// call that inspects.
-    pub fn body_stream(&'static self, path: &str, content_type: Option<&[u8]>) -> BodyStream {
-        let mut inspector = Inspector::new(&self.model, &self.tuning, path);
+    pub fn body_stream(&'static self, site: &str, path: &str, content_type: Option<&[u8]>) -> BodyStream {
+        let mut inspector = Inspector::new(&self.model, &self.of(site).tuning, path);
         if let Some(content_type) = content_type {
             inspector.content_type(content_type);
         }
@@ -501,7 +528,7 @@ impl Waap {
     /// `origin.deadline`.
     pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> (Option<Verdict>, bool) {
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data: body };
-        let inspected = engine::inspect_part(&self.model, &self.tuning, self.learning.get(origin.site), origin, part);
+        let inspected = engine::inspect_part(&self.model, &self.of(origin.site).tuning, self.learning.get(origin.site), origin, part);
         (inspected.hit.map(Verdict::from), inspected.complete)
     }
 }

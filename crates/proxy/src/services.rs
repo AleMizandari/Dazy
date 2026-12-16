@@ -18,6 +18,8 @@ pub struct RulesReloader {
     pub path: String,
     pub interval: Duration,
     pub policy: Arc<ArcSwap<Policy>>,
+    /// What the sites' settings make of rules, which the file adds to.
+    pub made: Arc<Vec<crate::actions::SiteMade>>,
     /// Modification time of the version currently loaded.
     pub loaded: Option<SystemTime>,
     /// The challenge action cannot work without the sensor.
@@ -39,12 +41,12 @@ impl BackgroundService for RulesReloader {
             }
             // Remember the attempt either way, so a broken file is reported once, not every tick
             loaded = now;
-            match Policy::load(&self.path) {
+            match Policy::load(Some(&self.path), &self.made) {
                 Ok(policy) => {
                     if policy.uses_challenge() && !self.sensor_enabled {
                         warn!("rules use the challenge action but the sensor is off: those requests are refused");
                     }
-                    info!("rules reloaded: {} active", policy.rules.len());
+                    info!("rules reloaded: {} active", policy.len());
                     self.policy.store(Arc::new(policy));
                 }
                 Err(e) => warn!("rules not reloaded, keeping the previous set: {e}"),

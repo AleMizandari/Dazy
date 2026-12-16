@@ -12,8 +12,12 @@
 //!     POST /cache/purge {"tags": ["product-42"]}
 //!     POST /cache/purge {"tags": ["product-42"], "hosts": ["shop.example"]}
 //!     POST /cache/purge {"everything": true}
+//!     GET  /bans                           bans in force, why, and for how long
+//!     POST /bans/lift {"ip": "192.0.2.7", "network": false}
+//!     GET  /origins                        each site's origins and their health
 //!     GET  /cache/development              sites in development mode
 //!     POST /cache/development {"host": "shop.example"}                 3 hours
+//!     POST /cache/development {"site": "shop", "minutes": 60}          by the site's name
 //!     POST /cache/development {"host": "shop.example", "minutes": 30}
 //!     POST /cache/development {"host": "shop.example", "minutes": 0}   off
 //!
@@ -44,6 +48,9 @@ pub struct Admin {
     pub started: Instant,
     pub fleet: Option<waf_fleet::Fleet>,
     pub cache: Option<CacheAdmin>,
+    pub shield: Option<std::sync::Arc<waf_shield::Shield>>,
+    /// Every site, by name.
+    pub sites: Vec<(String, std::sync::Arc<crate::proxy::Site>)>,
 }
 
 /// What the admin listener operates the cache with.
@@ -70,9 +77,21 @@ struct Purge {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Development {
+    /// A host of the site, or `site`, its name.
+    #[serde(default)]
     host: String,
+    #[serde(default)]
+    site: String,
     /// Left out: three hours. Zero: off.
     minutes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lift {
+    ip: std::net::IpAddr,
+    #[serde(default)]
+    network: bool,
 }
 
 #[derive(Deserialize)]
@@ -185,9 +204,56 @@ impl Admin {
         }
     }
 
-    fn development(cache: &CacheAdmin, request: Development) -> Response<Vec<u8>> {
-        let Some(site) = cache.sites.get(request.host.trim()) else {
-            return reply(StatusCode::NOT_FOUND, json!({"error": "no site has that host"}));
+    async fn bans(&self, method: &str, path: &str, session: &mut ServerSession) -> Response<Vec<u8>> {
+        use waf_shield::Why;
+        let Some(shield) = &self.shield else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "the shield is off"}));
+        };
+        match (method, path) {
+            ("GET", "/bans") => {
+                let bans: Vec<_> = shield
+                    .bans(Instant::now())
+                    .into_iter()
+                    .map(|b| {
+                        let (why, reason, from) = match b.why {
+                            Why::Strikes(reason) => ("strikes", Some(reason.as_str()), None),
+                            Why::Unproven => ("unproven", None, None),
+                            Why::Fleet(id) => ("fleet", None, Some(format!("{id:016x}"))),
+                            Why::Manual => ("manual", None, None),
+                        };
+                        json!({"ip": b.addr.to_string(), "prefix": b.prefix, "network": b.network, "why": why, "reason": reason, "from": from, "left_secs": b.left.as_secs(), "level": b.level})
+                    })
+                    .collect();
+                reply(StatusCode::OK, json!({"bans": bans}))
+            }
+            ("POST", "/bans/lift") => match json_body::<Lift>(session).await {
+                Ok(lift) => {
+                    shield.unban(lift.ip, lift.network);
+                    log::info!("ban on {}{} lifted", lift.ip, if lift.network { "'s network" } else { "" });
+                    reply(StatusCode::OK, json!({"lifted": lift.ip.to_string()}))
+                }
+                Err(refused) => *refused,
+            },
+            _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),
+        }
+    }
+
+    fn origins(&self) -> Response<Vec<u8>> {
+        let sites: serde_json::Map<String, serde_json::Value> = self
+            .sites
+            .iter()
+            .map(|(name, site)| {
+                let origins: Vec<_> = site.lb.health().into_iter().map(|(address, weight, healthy)| json!({"address": address, "weight": weight, "healthy": healthy})).collect();
+                (name.clone(), json!(origins))
+            })
+            .collect();
+        reply(StatusCode::OK, json!({"sites": sites}))
+    }
+
+    fn development(cache: &CacheAdmin, names: &[&String], request: Development) -> Response<Vec<u8>> {
+        let by_name = (!request.site.is_empty()).then(|| names.iter().copied().find(|n| **n == request.site)).flatten();
+        let Some(site) = by_name.or_else(|| cache.sites.get(request.host.trim())) else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "no such site"}));
         };
         let length = match request.minutes {
             None => waf_cache::development::DEFAULT_LENGTH,
@@ -224,6 +290,12 @@ impl ServeHttp for Admin {
         if path.starts_with("/fleet") {
             return self.fleet(method.as_str(), &path, session).await;
         }
+        if path.starts_with("/bans") {
+            return self.bans(method.as_str(), &path, session).await;
+        }
+        if (method.as_str(), path.as_str()) == ("GET", "/origins") {
+            return self.origins();
+        }
         let Some(cache) = &self.cache else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "the cache is off"}));
         };
@@ -241,7 +313,7 @@ impl ServeHttp for Admin {
                 reply(StatusCode::OK, json!({"sites": sites}))
             }
             ("POST", "/cache/development") => match json_body(session).await {
-                Ok(request) => Self::development(cache, request),
+                Ok(request) => Self::development(cache, &self.sites.iter().map(|(name, _)| name).collect::<Vec<_>>(), request),
                 Err(refused) => *refused,
             },
             _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),

@@ -64,6 +64,24 @@ impl Balancer {
     }
 }
 
+impl Balancer {
+    /// Each backend, its weight, and whether its health check passes.
+    pub fn health(&self) -> Vec<(String, usize, bool)> {
+        fn of<S: BackendSelection + 'static>(lb: &LoadBalancer<S>) -> Vec<(String, usize, bool)>
+        where
+            S::Iter: BackendIter,
+        {
+            let backends = lb.backends();
+            backends.get_backend().iter().map(|b| (b.addr.to_string(), b.weight, backends.ready(b))).collect()
+        }
+        match self {
+            Self::RoundRobin(lb) => of(lb),
+            Self::Random(lb) => of(lb),
+            Self::IpHash(lb) => of(lb),
+        }
+    }
+}
+
 fn pick<S>(lb: &LoadBalancer<S>, key: &[u8]) -> Option<Backend>
 where
     S: BackendSelection + 'static,

@@ -398,6 +398,10 @@ impl Default for UpstreamDefaults {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
+    /// What the site is called in the rules file, the stats and the event
+    /// log. Its first host when left out.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Exact names or `*.example.com` wildcards.
     pub hosts: Vec<String>,
     /// Backends: `"host:port"`, or `{ addr: "host:port", weight: 3 }`.
@@ -418,10 +422,23 @@ pub struct SiteConfig {
     /// `true` for the whole site, or a list of path prefixes like `["/api/", "/graphql"]`.
     #[serde(default)]
     pub api: ApiScope,
-    /// Content inspection for this site, when it should differ from the `waap`
-    /// section: `off`, `detect` or `prevent`.
+    /// Content inspection for this site, where it differs from the `waap`
+    /// section: `off`, `detect` or `prevent`, or the settings that differ.
     #[serde(default)]
-    pub waap: Option<crate::waap::Mode>,
+    pub waap: Option<crate::site::WaapOverride>,
+    /// Protection paused: requests go to the origin without rules, bot checks
+    /// or content inspection. The shield still turns floods away.
+    #[serde(default)]
+    pub paused: bool,
+    /// Addresses always let in past the rules, or always refused.
+    #[serde(default)]
+    pub access: crate::site::Access,
+    /// What is done to kinds of client: bots, addresses, countries.
+    #[serde(default)]
+    pub bots: crate::site::Bots,
+    /// Where the origins' timeouts and checks differ from the `upstream` section.
+    #[serde(default)]
+    pub upstream: crate::site::SiteUpstream,
     /// Serve requests whose Host matches no site.
     #[serde(default)]
     pub default: bool,
@@ -434,11 +451,31 @@ pub struct SiteConfig {
     /// The site's certificate and key, for HTTPS.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
-    /// The dashboard's own site, with who may reach it: made from the
-    /// `dashboard` section, never written.
+    /// The dashboard's own site, and who may reach it which way: made from
+    /// the `dashboard` section, never written.
     #[serde(skip)]
     #[schemars(skip)]
-    pub dashboard: Option<Vec<String>>,
+    pub dashboard: Option<DashboardSite>,
+}
+
+/// Who may reach the dashboard on the public listeners, and on this server's
+/// `dashboard_listen`; `None`: not that way. An empty list lets anyone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DashboardSite {
+    pub public: Option<Vec<String>>,
+    pub private: Option<Vec<String>>,
+}
+
+/// Who may come when either list may: an empty list lets anyone.
+fn either(a: Option<Vec<String>>, b: &[String]) -> Option<Vec<String>> {
+    match a {
+        None => Some(b.to_vec()),
+        Some(a) if a.is_empty() || b.is_empty() => Some(Vec::new()),
+        Some(mut a) => {
+            a.extend(b.iter().filter(|n| !a.contains(n)).cloned().collect::<Vec<_>>());
+            Some(a)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
@@ -451,6 +488,13 @@ pub enum ApiScope {
 impl Default for ApiScope {
     fn default() -> Self {
         Self::Site(false)
+    }
+}
+
+impl SiteConfig {
+    /// Its name, or its first host.
+    pub fn name(&self) -> String {
+        self.name.clone().or_else(|| self.hosts.first().cloned()).unwrap_or_else(|| "default".into())
     }
 }
 
@@ -563,26 +607,50 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Its API is on this server, at the agent: the proxy serves it as one
-    /// more site, without the rules or content inspection, so that no rule can
-    /// keep the fleet's owners out of it.
+    /// Its API is on this server, at the agent, which nothing reaches but
+    /// the proxy: the proxy serves it as one more site, without the rules or
+    /// content inspection so that no rule can keep the fleet's owners out of
+    /// it, on the public listeners or on `dashboard_listen` alone. While a
+    /// change of way waits, both ways work; two of one host make one site.
     fn add_dashboard(&mut self) {
         let Some(dashboard) = &self.dashboard else { return };
-        for way in dashboard.ways().into_iter().filter(|w| w.mode == DashboardMode::Public) {
+        let mut hosts: Vec<(&DashboardConfig, DashboardSite)> = Vec::new();
+        for way in dashboard.ways() {
+            let at = match hosts.iter().position(|(w, _)| w.host == way.host) {
+                Some(at) => at,
+                None => {
+                    hosts.push((way, DashboardSite::default()));
+                    hosts.len() - 1
+                }
+            };
+            let reach = &mut hosts[at].1;
+            match way.mode {
+                DashboardMode::Public => reach.public = either(reach.public.take(), &way.allow),
+                DashboardMode::Private if self.dashboard_listen.is_some() => reach.private = either(reach.private.take(), &way.allow),
+                DashboardMode::Private => {}
+            }
+        }
+        let sites: Vec<_> = hosts.into_iter().filter(|(_, reach)| *reach != DashboardSite::default()).map(|(way, reach)| (way.host.clone(), way.tls.clone(), reach)).collect();
+        for (host, tls, reach) in sites {
             self.sites.push(SiteConfig {
-                hosts: vec![way.host.clone()],
+                name: None,
+                hosts: vec![host],
                 upstreams: vec![UpstreamConfig::Addr(DASHBOARD_API.into())],
                 load_balancing: LoadBalancing::default(),
                 upstream_tls: false,
                 upstream_sni: None,
                 force_https: true,
                 api: ApiScope::Paths(vec!["/api/".into()]),
-                waap: Some(crate::waap::Mode::Off),
+                waap: Some(crate::site::WaapOverride::Mode(crate::waap::Mode::Off)),
+                paused: false,
+                access: Default::default(),
+                bots: Default::default(),
+                upstream: Default::default(),
                 default: false,
                 cache: waf_cache::SiteCache { enabled: false, ..Default::default() },
                 compression: Default::default(),
-                tls: Some(way.tls.clone()),
-                dashboard: Some(way.allow.clone()),
+                tls: Some(tls),
+                dashboard: Some(reach),
             });
         }
     }
@@ -624,6 +692,10 @@ impl Config {
                 return Err(format!("sites[{i}]: no upstreams"));
             }
             site.compression.validate().map_err(|e| format!("sites[{i}]: {e}"))?;
+            crate::site::MadeRules::of(&site.access, &site.bots).map_err(|e| format!("sites[{i}]: {e}"))?;
+            if site.name.as_ref().is_some_and(|n| n.is_empty() || n.contains(char::is_whitespace)) {
+                return Err(format!("sites[{i}]: a name is one word"));
+            }
             if let ApiScope::Paths(prefixes) = &site.api {
                 if let Some(bad) = prefixes.iter().find(|p| !p.starts_with('/')) {
                     return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));
@@ -634,12 +706,19 @@ impl Config {
             listen.parse::<std::net::SocketAddr>().map_err(|e| format!("dashboard_listen {listen}: {e}"))?;
         }
         if let Some(dashboard) = &self.dashboard {
+            if dashboard.ways().iter().any(|w| w.mode == DashboardMode::Private) && self.dashboard_listen.is_none() {
+                log::info!("the dashboard is private, and this server has no dashboard_listen: it is not served here");
+            }
             for way in dashboard.ways() {
                 if way.host.is_empty() || way.host.contains(['/', ':', ' ']) {
                     return Err(format!("dashboard.host \"{}\" is not a host name", way.host));
                 }
                 waf_shield::AllowList::parse(&way.allow).map_err(|e| format!("dashboard: {e}"))?;
             }
+        }
+        let mut names = std::collections::HashSet::new();
+        if let Some(name) = self.sites.iter().map(SiteConfig::name).find(|n| !names.insert(n.clone())) {
+            return Err(format!("two sites are called {name}"));
         }
         if self.sites.iter().filter(|s| s.default).count() > 1 {
             return Err("more than one site marked `default`".into());
@@ -740,17 +819,28 @@ mod tests {
         let public = write("public.yaml", &format!("{site}dashboard:\n  {}", way("public", "dash.test")));
         let cfg = Config::load(&local(&public)).unwrap();
         let dash = cfg.sites.iter().find(|s| s.hosts == ["dash.test"]).expect("the dashboard's site");
-        assert_eq!(dash.dashboard.as_deref(), Some(&["10.0.0.0/8".to_string()][..]));
+        assert_eq!(dash.dashboard, Some(DashboardSite { public: Some(vec!["10.0.0.0/8".into()]), private: None }));
         assert_eq!(dash.tls.as_ref().unwrap().cert, "/x/d.pem");
         assert!(matches!(&dash.upstreams[0], UpstreamConfig::Addr(a) if a == DASHBOARD_API));
-        assert_eq!(dash.waap, Some(crate::waap::Mode::Off));
+        assert!(matches!(dash.waap, Some(crate::site::WaapOverride::Mode(crate::waap::Mode::Off))));
 
         let private = write("private.yaml", &format!("{site}dashboard:\n  {}", way("private", "dash.test")));
-        assert_eq!(Config::load(&local(&private)).unwrap().sites.len(), 1);
+        let cfg = Config::load(&local(&private)).unwrap();
+        let dash = cfg.sites.iter().find(|s| s.hosts == ["dash.test"]).expect("served on dashboard_listen");
+        assert_eq!(dash.dashboard, Some(DashboardSite { public: None, private: Some(vec!["10.0.0.0/8".into()]) }));
+        let elsewhere = write("elsewhere.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\nshared: {{ config: {private}, files: /x }}\n"));
+        assert_eq!(Config::load(&elsewhere).unwrap().sites.len(), 1, "a server without dashboard_listen does not serve it privately");
 
         let switching = write("switching.yaml", &format!("{site}dashboard:\n  {}  since: 5\n  before:\n    {}", way("private", "dash.test"), way("public", "old.test").replace("\n  ", "\n    ")));
         let cfg = Config::load(&local(&switching)).unwrap();
         assert!(cfg.sites.iter().any(|s| s.hosts == ["old.test"]), "the way before still works until the switch is confirmed");
+
+        let same_host = write("same.yaml", &format!("{site}dashboard:\n  {}  since: 5\n  before:\n    {}", way("private", "dash.test"), way("public", "dash.test").replace("\n  ", "\n    ").replace("10.0.0.0/8", "192.0.2.0/24")));
+        let cfg = Config::load(&local(&same_host)).unwrap();
+        let dash: Vec<_> = cfg.sites.iter().filter(|s| s.hosts == ["dash.test"]).collect();
+        assert_eq!(dash.len(), 1, "one host, one site");
+        assert_eq!(dash[0].dashboard, Some(DashboardSite { public: Some(vec!["192.0.2.0/24".into()]), private: Some(vec!["10.0.0.0/8".into()]) }));
+        assert_eq!(either(Some(vec!["a".into()]), &[]), Some(vec![]), "anyone, either way");
     }
 
     #[test]

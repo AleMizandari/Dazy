@@ -12,6 +12,7 @@ mod hostmap;
 mod logger;
 mod proxy;
 mod services;
+mod site;
 mod systemd;
 mod tls;
 mod uploads;
@@ -190,7 +191,16 @@ fn h2_limits() -> pingora::protocols::http::v2::server::H2Options {
 
 /// What a site is called in logs and in the learned state: its first host name.
 fn site_name(site: &config::SiteConfig) -> String {
-    site.hosts.first().cloned().unwrap_or_else(|| "default".into())
+    site.name()
+}
+
+/// Each site's settings, made rules.
+fn made_rules(cfg: &Config) -> Result<Vec<actions::SiteMade>, String> {
+    cfg.sites
+        .iter()
+        .filter(|s| s.dashboard.is_none())
+        .map(|s| Ok(actions::SiteMade { name: site_name(s), made: site::MadeRules::of(&s.access, &s.bots)? }))
+        .collect()
 }
 
 /// Any of a site's hosts names it.
@@ -208,14 +218,14 @@ fn check(cli: &Cli) -> Result<(), String> {
     let shared = cli.shared_config.clone().map(|config| config::SharedConfig { config, files: cli.shared_files.clone().unwrap_or_default() });
     let cfg = Config::load_with(&cli.config, shared.as_ref())?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?;
-    if let Some(path) = cli.rules.as_ref().or(cfg.rules.as_ref().map(|r| &r.path)) {
-        let policy = actions::Policy::load(path)?;
-        if policy.uses_challenge() && sensor.is_none() {
-            return Err(format!("{path}: the challenge action needs the `sensor` section in the config"));
-        }
+    let path = cli.rules.as_deref().or(cfg.rules.as_ref().map(|r| r.path.as_str()));
+    let policy = actions::Policy::load(path, &made_rules(&cfg)?)?;
+    if policy.uses_challenge() && sensor.is_none() {
+        return Err(format!("{}: the challenge action needs the `sensor` section in the config", path.unwrap_or("sites")));
     }
     let mut certs = HostMap::default();
-    for site in &cfg.sites {
+    // a dashboard reached only privately shows its certificate only there
+    for site in cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_none_or(|d| d.public.is_some())) {
         let Some(t) = &site.tls else { continue };
         let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
         for host in &site.hosts {
@@ -300,9 +310,9 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
-    let site_names: Vec<String> = cfg.sites.iter().map(site_name).collect();
+    let site_waap: Vec<(String, site::SiteWaap)> = cfg.sites.iter().map(|s| (site_name(s), s.waap.as_ref().map(site::WaapOverride::settings).unwrap_or_default())).collect();
     // Lives as long as the process: requests keep inspections that borrow it
-    let waap: Option<&'static waap::Waap> = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(|w| &*Box::leak(Box::new(w)));
+    let waap: Option<&'static waap::Waap> = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_waap)).transpose()?.map(|w| &*Box::leak(Box::new(w)));
     let shield = cfg
         .shield
         .clone()
@@ -349,23 +359,20 @@ fn run(cli: Cli) -> Result<(), String> {
         None => None,
     };
     // Loaded before the server starts so a bad rule fails -t instead of going live
-    let rules = match &cfg.rules {
-        Some(rc) => {
-            let loaded = services::modified(&rc.path);
-            let policy = actions::Policy::load(&rc.path)?;
-            if policy.uses_challenge() && sensor.is_none() {
-                return Err(format!("{}: the challenge action needs the `sensor` section in the config", rc.path));
-            }
-            info!("rules: {} active from {}", policy.rules.len(), rc.path);
-            Some((Arc::new(arc_swap::ArcSwap::from_pointee(policy)), loaded))
-        }
-        None => None,
-    };
+    let made = Arc::new(made_rules(&cfg)?);
+    let loaded = cfg.rules.as_ref().and_then(|rc| services::modified(&rc.path));
+    let policy = actions::Policy::load(cfg.rules.as_ref().map(|rc| rc.path.as_str()), &made)?;
+    if policy.uses_challenge() && sensor.is_none() {
+        return Err(format!("{}: the challenge action needs the `sensor` section in the config", cfg.rules.as_ref().map_or("sites", |rc| rc.path.as_str())));
+    }
+    info!("rules: {} active", policy.len());
+    let policy = Arc::new(arc_swap::ArcSwap::from_pointee(policy));
 
     // Certificates are loaded before the server is created so config errors surface with -t
     let mut certs = HostMap::default();
     let mut fallback_cert = None;
-    for site in &cfg.sites {
+    // a dashboard reached only privately shows its certificate only there
+    for site in cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_none_or(|d| d.public.is_some())) {
         let Some(t) = &site.tls else { continue };
         let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
         for host in &site.hosts {
@@ -396,6 +403,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let mut sites = HostMap::default();
     let mut default_site = None;
+    let mut named_sites = Vec::new();
     for (i, sc) in cfg.sites.iter().enumerate() {
         let sni = sc.upstream_sni.clone().unwrap_or_else(|| sc.hosts[0].clone());
         let mut check = if sc.upstream_tls {
@@ -403,10 +411,11 @@ fn run(cli: Cli) -> Result<(), String> {
         } else {
             TcpHealthCheck::new()
         };
-        check.peer_template.options.connection_timeout = Some(Duration::from_millis(cfg.upstream.connect_timeout_ms));
+        let upstream = sc.upstream.over(&cfg.upstream);
+        check.peer_template.options.connection_timeout = Some(Duration::from_millis(upstream.connect_timeout_ms));
         let health = balancer::HealthCheck {
             check,
-            interval: Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)),
+            interval: Duration::from_secs(upstream.health_check_interval_secs.max(1)),
         };
         let name = format!("health-check-{i}");
         let lb = balancer::Balancer::start(sc.load_balancing, &sc.upstreams, health, &name, &mut server)
@@ -419,10 +428,20 @@ fn run(cli: Cli) -> Result<(), String> {
             upstream_sni: sni,
             force_https: sc.force_https,
             api: sc.api.clone(),
-            waap: sc.waap,
+            waap: sc.waap.as_ref().and_then(|w| w.settings().mode),
+            paused: sc.paused,
+            sensor: sc.bots.sensor.unwrap_or(true),
+            upstream,
             cache: sc.cache.clone(),
             compression: sc.compression.clone(),
-            dashboard: sc.dashboard.as_ref().map(|allow| waf_shield::AllowList::parse(allow)).transpose()?,
+            dashboard: sc
+                .dashboard
+                .as_ref()
+                .map(|d| {
+                    let parse = |allow: &Option<Vec<String>>| allow.as_ref().map(|a| waf_shield::AllowList::parse(a)).transpose();
+                    Ok::<_, String>(proxy::DashboardAccess { public: parse(&d.public)?, private: parse(&d.private)? })
+                })
+                .transpose()?,
         });
         for host in &sc.hosts {
             // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
@@ -430,6 +449,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err(format!("host {host} is configured more than once"));
             }
         }
+        named_sites.push((site.name.clone(), site.clone()));
         if sc.default {
             default_site = Some(site);
         }
@@ -508,20 +528,17 @@ fn run(cli: Cli) -> Result<(), String> {
         None => None,
     };
 
-    let policy = rules.map(|(policy, loaded)| {
-        let rc = cfg.rules.as_ref().expect("rules imply their config");
-        if rc.reload_secs > 0 {
-            let reloader = services::RulesReloader {
-                path: rc.path.clone(),
-                interval: Duration::from_secs(rc.reload_secs),
-                policy: policy.clone(),
-                loaded,
-                sensor_enabled: sensor.is_some(),
-            };
-            server.add_service(background_service("rules-reload", reloader));
-        }
-        policy
-    });
+    if let Some(rc) = cfg.rules.as_ref().filter(|rc| rc.reload_secs > 0) {
+        let reloader = services::RulesReloader {
+            path: rc.path.clone(),
+            interval: Duration::from_secs(rc.reload_secs),
+            policy: policy.clone(),
+            made: made.clone(),
+            loaded,
+            sensor_enabled: sensor.is_some(),
+        };
+        server.add_service(background_service("rules-reload", reloader));
+    }
 
     let waf = proxy::WafProxy {
         sites,
@@ -538,6 +555,7 @@ fn run(cli: Cli) -> Result<(), String> {
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
+        private_listen: cfg.dashboard_listen.as_ref().and_then(|l| l.parse().ok()),
         stats: stats.clone(),
         events,
         uploads,
@@ -581,6 +599,27 @@ fn run(cli: Cli) -> Result<(), String> {
         service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
     }
 
+    // the dashboard alone, privately: its own listener and certificate
+    let private_listen = cfg.dashboard_listen.as_ref().map(|l| l.parse::<std::net::SocketAddr>()).transpose().map_err(|e| format!("dashboard_listen: {e}"))?;
+    let private_sites: Vec<_> = cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_some_and(|d| d.private.is_some())).collect();
+    if let (Some(listen), Some(first)) = (private_listen, private_sites.first()) {
+        let mut by_host = HostMap::default();
+        let mut fallback = None;
+        for site in &private_sites {
+            let t = site.tls.as_ref().expect("the dashboard has a certificate");
+            let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
+            by_host.insert(&site.hosts[0], ck.clone());
+            fallback.get_or_insert(ck);
+        }
+        let store = Arc::new(tls::CertStore { by_host, fallback: fallback.expect("one site at least") });
+        let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store))).map_err(|e| format!("tls setup: {e}"))?;
+        settings.enable_h2();
+        let guard = guard.clone();
+        settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
+        service.endpoints().add_listener(ListenerConfig::tcp(listen.to_string()).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
+        info!("the dashboard: privately at {listen}, as {}", first.hosts[0]);
+    }
+
     info!(
         "starting: {} threads, http {:?}, https {:?}, {} site(s)",
         server.configuration.threads,
@@ -594,7 +633,14 @@ fn run(cli: Cli) -> Result<(), String> {
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        let app = admin::Admin { token, started: std::time::Instant::now(), fleet, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
+        let app = admin::Admin {
+            token,
+            started: std::time::Instant::now(),
+            fleet,
+            cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }),
+            shield: shield.clone(),
+            sites: named_sites,
+        };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);

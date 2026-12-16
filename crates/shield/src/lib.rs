@@ -331,6 +331,32 @@ struct Ban {
     until_ms: u64,
     /// Bans before this one, within the memory period.
     level: u32,
+    why: Why,
+}
+
+/// Why an address or network is banned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// Strikes: it kept going over a limit, the last time this one.
+    Strikes(Reason),
+    /// During an attack it kept being refused without proving itself.
+    Unproven,
+    /// Another server of the fleet banned it: the one of this id.
+    Fleet(u64),
+    /// Someone banned it by hand.
+    Manual,
+}
+
+/// A ban in force, as [`Shield::bans`] lists it.
+#[derive(Debug, Clone, Copy)]
+pub struct BanInfo {
+    pub addr: IpAddr,
+    pub prefix: u8,
+    pub network: bool,
+    pub why: Why,
+    pub left: Duration,
+    /// Bans before this one, within the memory period.
+    pub level: u32,
 }
 
 /// An address, or a network (`true`) at the configured prefix length.
@@ -735,6 +761,9 @@ impl Shield {
                 }
             }
         }
+        if !self.cfg.attack.challenge {
+            return Decision::Allow;
+        }
         let challenge = Decision::Challenge {
             reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
         };
@@ -751,7 +780,7 @@ impl Shield {
         if client.unproven.take(now_ms, patience.per_sec, patience.burst, 1.0).is_ok() {
             return refusal;
         }
-        self.impose((addr, false), now_ms, None);
+        self.impose((addr, false), now_ms, None, Why::Unproven);
         self.share((addr, false), now_ms);
         Decision::Drop { reason: Reason::Banned }
     }
@@ -795,11 +824,11 @@ impl Shield {
     pub fn check_miss(&self, miss: &Miss, now: Instant) -> Decision {
         let now_ms = self.ms(now);
         let addr = net::canonical(miss.ip);
-        if self.allow.contains(addr) {
+        let m = &self.cfg.cache_misses;
+        if !m.enabled || self.allow.contains(addr) {
             return Decision::Allow;
         }
         let addr = net::client(addr);
-        let m = &self.cfg.cache_misses;
         let client = self.client(addr);
         if let Err(wait) = client.miss.take(now_ms, m.per_ip.per_sec, m.per_ip.burst, 1.0) {
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::CacheMissRate);
@@ -886,7 +915,7 @@ impl Shield {
             let now_s = (now_ms / 1000) as u32;
             if entry.strikes.strike(now_s, b.strike_window_secs).is_some_and(|n| n >= b.strikes) {
                 entry.strikes.clear();
-                self.impose(key, now_ms, None);
+                self.impose(key, now_ms, None, Why::Strikes(reason));
                 self.share(key, now_ms);
                 let reason = if key.1 { Reason::NetworkBanned } else { Reason::Banned };
                 return Decision::Drop { reason };
@@ -896,7 +925,7 @@ impl Shield {
     }
 
     /// Bans `key`, for `duration` or else for the base time doubled per earlier offence.
-    fn impose(&self, key: BanKey, now_ms: u64, duration: Option<Duration>) {
+    fn impose(&self, key: BanKey, now_ms: u64, duration: Option<Duration>, why: Why) {
         let _lock = self.ban_lock.lock().unwrap_or_else(|e| e.into_inner());
         let b = &self.cfg.bans;
         let level = match self.bans.get(&key) {
@@ -912,6 +941,7 @@ impl Shield {
             Ban {
                 until_ms: now_ms + ms,
                 level,
+                why,
             },
         );
         self.ban_filter.set(key);
@@ -976,7 +1006,7 @@ impl Shield {
     /// A ban another server imposed. Never one of the allow list, never longer
     /// than this shield's longest, and never shortening a ban already here.
     /// Returns whether it was imposed.
-    pub fn impose_shared(&self, ban: SharedBan, now: Instant) -> bool {
+    pub fn impose_shared(&self, ban: SharedBan, now: Instant, from: u64) -> bool {
         let addr = net::canonical(ban.addr);
         if self.allow.contains(addr) || ban.secs == 0 || (ban.network && !self.cfg.bans.ban_networks) {
             return false;
@@ -987,8 +1017,24 @@ impl Shield {
         if self.bans.get(&key).is_some_and(|held| held.until_ms >= now_ms + ms) {
             return false;
         }
-        self.impose(key, now_ms, Some(Duration::from_millis(ms)));
+        self.impose(key, now_ms, Some(Duration::from_millis(ms)), Why::Fleet(from));
         true
+    }
+
+    /// The bans in force, longest left first.
+    pub fn bans(&self, now: Instant) -> Vec<BanInfo> {
+        let now_ms = self.ms(now);
+        let mut bans: Vec<BanInfo> = self
+            .bans
+            .iter()
+            .filter(|(_, ban)| now_ms < ban.until_ms)
+            .map(|(key, ban)| {
+                let (addr, prefix) = self.ban_target(key);
+                BanInfo { addr, prefix, network: key.1, why: ban.why, left: Duration::from_millis(ban.until_ms - now_ms), level: ban.level }
+            })
+            .collect();
+        bans.sort_by_key(|b| std::cmp::Reverse(b.left));
+        bans
     }
 
     /// Whether `ban` takes in `ip`, at this shield's network size.
@@ -1008,7 +1054,7 @@ impl Shield {
     pub fn ban(&self, ip: IpAddr, network: bool, duration: Option<Duration>, now: Instant) {
         let key = self.key_of(net::canonical(ip), network);
         let now_ms = self.ms(now);
-        self.impose(key, now_ms, duration);
+        self.impose(key, now_ms, duration, Why::Manual);
         self.share(key, now_ms);
     }
 

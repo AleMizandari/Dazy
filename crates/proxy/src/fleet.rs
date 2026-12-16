@@ -52,9 +52,9 @@ impl waf_fleet::Host for Local {
         self.shield.as_ref().is_some_and(|s| s.covers(shared(ban), addr))
     }
 
-    fn impose(&self, ban: Ban) {
+    fn impose(&self, ban: Ban, from: &str) {
         if let Some(shield) = &self.shield {
-            shield.impose_shared(shared(ban), Instant::now());
+            shield.impose_shared(shared(ban), Instant::now(), u64::from_str_radix(from, 16).unwrap_or_default());
         }
     }
 

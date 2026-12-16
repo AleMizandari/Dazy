@@ -68,6 +68,8 @@ pub struct ShieldConfig {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheMissConfig {
+    /// Off: misses are not watched.
+    pub enabled: bool,
     /// Such misses per address. A first visit to a site misses on every file
     /// once (the burst); a person never keeps missing at this rate.
     pub per_ip: Rate,
@@ -84,7 +86,7 @@ pub struct CacheMissConfig {
 
 impl Default for CacheMissConfig {
     fn default() -> Self {
-        Self { per_ip: Rate::new(10.0, 100.0), path_misses: 300, window_secs: 10, guard_secs: 120 }
+        Self { enabled: true, per_ip: Rate::new(10.0, 100.0), path_misses: 300, window_secs: 10, guard_secs: 120 }
     }
 }
 
@@ -267,6 +269,10 @@ pub struct AttackConfig {
     /// Refusals (challenges, throttles) an address may be given during an
     /// attack without proving itself. Past that, it is banned.
     pub patience: Rate,
+    /// During an attack, visitors that have not proven themselves are given
+    /// the challenge. Off: only the tightened limits and the throttling of
+    /// what carries the surge.
+    pub challenge: bool,
 }
 
 impl Default for AttackConfig {
@@ -286,6 +292,7 @@ impl Default for AttackConfig {
             warmup_secs: 60.0,
             tighten_factor: 4.0,
             patience: Rate::new(0.5, 30.0),
+            challenge: true,
         }
     }
 }

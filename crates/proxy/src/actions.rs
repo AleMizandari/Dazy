@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use waf_ratelimit::{Limit, RateLimiter};
-use waf_rules::{Facts, RuleSet};
+use waf_rules::{Facts, RuleFile, RuleSet, RuleSource};
 use waf_security::challenge::Mode;
 
 pub enum Action {
@@ -157,29 +157,81 @@ fn error_status(action: &str, status: u16) -> Result<u16, String> {
     }
 }
 
-/// The rules plus the action each one resolved to, swapped in as one unit.
-pub struct Policy {
+/// One list of rules plus the action each resolved to.
+pub struct Rules {
     pub rules: RuleSet,
     /// Parallel to `rules.rules()`.
     pub actions: Vec<Action>,
+    /// What each rule's rate-limit counters are kept under: a site's own
+    /// rules count apart from another site's of the same id.
+    pub counters: Vec<String>,
+}
+
+impl Rules {
+    fn compile(sources: Vec<(RuleSource, String)>) -> Result<Self, String> {
+        let counters_of: std::collections::HashMap<String, String> = sources.iter().map(|(r, counter)| (r.id.clone(), counter.clone())).collect();
+        let rules = RuleSet::compile(sources.into_iter().map(|(r, _)| r))?;
+        let actions = rules.rules().iter().map(|rule| Action::compile(&rule.action, &rule.params).map_err(|e| format!("rule '{}': {e}", rule.id))).collect::<Result<_, _>>()?;
+        let counters = rules.rules().iter().map(|rule| counters_of[&rule.id].clone()).collect();
+        Ok(Self { rules, actions, counters })
+    }
+}
+
+/// The rules every site runs, and each site's set: those, its own, and what
+/// its settings make. Swapped in as one unit.
+pub struct Policy {
+    /// For requests of no site.
+    pub all: Rules,
+    /// By site name.
+    pub sites: std::collections::HashMap<String, Rules>,
+}
+
+/// A site's settings, made rules.
+pub struct SiteMade {
+    pub name: String,
+    pub made: crate::site::MadeRules,
 }
 
 impl Policy {
-    pub fn load(path: &str) -> Result<Self, String> {
-        let rules = RuleSet::load(path)?;
-        let actions = rules
-            .rules()
-            .iter()
-            .map(|rule| {
-                Action::compile(&rule.action, &rule.params)
-                    .map_err(|e| format!("{path}: rule '{}': {e}", rule.id))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { rules, actions })
+    pub fn load(path: Option<&str>, sites: &[SiteMade]) -> Result<Self, String> {
+        let file = match path {
+            Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}")).and_then(|text| RuleFile::parse(&text)).map_err(|e| format!("{path}: {e}"))?,
+            None => RuleFile::default(),
+        };
+        Self::compile(file, sites).map_err(|e| format!("{}: {e}", path.unwrap_or("rules")))
+    }
+
+    pub fn compile(mut file: RuleFile, sites: &[SiteMade]) -> Result<Self, String> {
+        if let Some(unknown) = file.sites.keys().find(|name| !sites.iter().any(|s| &s.name == *name)) {
+            return Err(format!("rules for site {unknown}, which is not configured"));
+        }
+        let fleet: Vec<(RuleSource, String)> = file.rules.into_iter().map(|r| (r.clone(), r.id)).collect();
+        let all = Rules::compile(fleet.clone())?;
+        let mut by_site = std::collections::HashMap::new();
+        for site in sites {
+            let own = file.sites.remove(&site.name).unwrap_or_default().ordered().map_err(|e| format!("site {}: {e}", site.name))?;
+            let counted = |rules: Vec<RuleSource>| rules.into_iter().map(|r| {
+                let counter = format!("{}/{}", site.name, r.id);
+                (r, counter)
+            }).collect::<Vec<_>>();
+            let sources: Vec<_> = counted(site.made.first.clone()).into_iter().chain(fleet.iter().cloned()).chain(counted(own)).chain(counted(site.made.last.clone())).collect();
+            by_site.insert(site.name.clone(), Rules::compile(sources).map_err(|e| format!("site {}: {e}", site.name))?);
+        }
+        Ok(Self { all, sites: by_site })
+    }
+
+    /// The rules for a request to `site`.
+    pub fn of(&self, site: Option<&str>) -> &Rules {
+        site.and_then(|s| self.sites.get(s)).unwrap_or(&self.all)
     }
 
     pub fn uses_challenge(&self) -> bool {
-        self.actions.iter().any(|a| matches!(a, Action::Challenge(_)))
+        std::iter::once(&self.all).chain(self.sites.values()).flat_map(|r| &r.actions).any(|a| matches!(a, Action::Challenge(_)))
+    }
+
+    /// Rules in force, across all sites, each counted once.
+    pub fn len(&self) -> usize {
+        std::iter::once(&self.all).chain(self.sites.values()).flat_map(|r| r.rules.rules()).map(|r| &r.id).collect::<std::collections::HashSet<_>>().len()
     }
 }
 
@@ -409,8 +461,37 @@ mod tests {
     #[test]
     fn the_example_rules_load() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/rules.example.yaml");
-        let policy = Policy::load(path).unwrap();
-        assert!(policy.actions.iter().any(|a| matches!(a, Action::Cache(o) if o.bypass)));
+        let policy = Policy::load(Some(path), &[]).unwrap();
+        assert!(policy.all.actions.iter().any(|a| matches!(a, Action::Cache(o) if o.bypass)));
+    }
+
+    #[test]
+    fn each_site_runs_its_own_rules_after_the_fleet_s() {
+        let file = RuleFile::parse(
+            "rules:\n  - { id: all, expression: ssl, action: log }\nsites:\n  a.test:\n    custom: [{ id: mine, expression: ssl, action: block }]\n    rate_limits: [{ id: login, expression: ssl, action: rate_limit, params: { requests: 5, period: 60 } }]\n    cache: [{ id: imgs, expression: ssl, action: cache, params: { ttl: 60 } }]\n",
+        )
+        .unwrap();
+        let access: crate::site::Access = serde_yaml::from_str("block: [\"192.0.2.1\"]").unwrap();
+        let bots: crate::site::Bots = serde_yaml::from_str("categories: { ai-crawler: block }").unwrap();
+        let sites = [
+            SiteMade { name: "a.test".into(), made: crate::site::MadeRules::of(&access, &bots).unwrap() },
+            SiteMade { name: "b.test".into(), made: Default::default() },
+        ];
+        let policy = Policy::compile(file, &sites).unwrap();
+        let ids = |site| policy.of(site).rules.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(Some("a.test")), ["site.access.block", "all", "mine", "login", "imgs", "site.bots.category"]);
+        assert_eq!(ids(Some("b.test")), ["all"]);
+        assert_eq!(ids(None), ["all"]);
+        assert_eq!(ids(Some("nowhere")), ["all"]);
+        assert_eq!(policy.of(Some("a.test")).counters[3], "a.test/login", "a site's limits count apart from another's");
+        assert_eq!(policy.of(Some("a.test")).counters[1], "all", "the fleet's count across sites, as before");
+
+        let parse = |text: &str| RuleFile::parse(text).unwrap();
+        assert!(Policy::compile(parse("sites:\n  c.test: {}\n"), &sites).err().unwrap().contains("not configured"));
+        let wrong = parse("sites:\n  a.test:\n    rate_limits: [{ id: x, expression: ssl, action: block }]\n");
+        assert!(Policy::compile(wrong, &sites).err().unwrap().contains("rate_limits take rate_limit"));
+        let twice = parse("rules: [{ id: x, expression: ssl, action: log }]\nsites:\n  a.test:\n    custom: [{ id: x, expression: ssl, action: log }]\n");
+        assert!(Policy::compile(twice, &sites).err().unwrap().contains("more than once"));
     }
 
     #[test]
