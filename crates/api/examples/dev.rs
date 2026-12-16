@@ -74,16 +74,37 @@ sites:
       - { id: account, description: Account, expression: 'starts_with(http.request.uri.path, "/account")', action: cache, params: { bypass: true } }
 "#;
 
+/// A server's own settings, for checking a version.
+const LOCAL: &str = "listeners:\n  http: [\"127.0.0.1:18080\"]\n  https: [\"127.0.0.1:18443\"]\n";
+
 /// Bans and origins as a proxy would answer, and what it was told to do.
 struct Dev {
     done: Mutex<Vec<String>>,
 }
 
 impl Host for Dev {
+    /// What a server would do: the proxy reads the version with its own settings.
     fn check(&self, doc: &Doc) -> Result<(), String> {
-        serde_yaml::from_str::<serde_yaml::Value>(&doc.yaml).map_err(|e| format!("settings: {e}"))?;
-        serde_yaml::from_str::<serde_yaml::Value>(&doc.rules).map_err(|e| format!("rules: {e}"))?;
-        Ok(())
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let write = |name: &str, body: &[u8]| std::fs::write(at(name), body).map_err(|e| e.to_string());
+        std::fs::create_dir(at("files")).map_err(|e| e.to_string())?;
+        write("local.yaml", LOCAL.as_bytes())?;
+        write("settings.yaml", doc.yaml.as_bytes())?;
+        write("rules.yaml", doc.rules.as_bytes())?;
+        for (name, body) in &doc.files {
+            write(&format!("files/{name}"), body)?;
+        }
+        let out = std::process::Command::new(env!("CARGO"))
+            .args(["run", "-q", "-p", "waf-proxy", "--", "-c", &at("local.yaml"), "--check", "--shared-config", &at("settings.yaml"), "--shared-files", &at("files"), "--rules", &at("rules.yaml")])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        Err(error.lines().filter(|line| !line.contains(" INFO ")).collect::<Vec<_>>().join("\n").replace(&at(""), "shared/"))
     }
     fn schema(&self) -> Result<Value, String> {
         let out = std::process::Command::new(env!("CARGO")).args(["run", "-q", "-p", "waf-proxy", "--", "--schema"]).output().map_err(|e| e.to_string())?;

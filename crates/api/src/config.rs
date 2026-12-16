@@ -168,6 +168,34 @@ pub async fn put_file(State(api): State<Api>, caller: Caller, headers: HeaderMap
     .await
 }
 
+/// Several files saved as one version: a certificate and its key change together.
+#[derive(Deserialize)]
+pub struct Files {
+    files: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    message: String,
+}
+
+pub async fn put_files(State(api): State<Api>, caller: Caller, headers: HeaderMap, Json(body): Json<Files>) -> Answer {
+    caller.need(Scope::Config)?;
+    caller.need_sudo()?;
+    if body.files.is_empty() {
+        return Err(Fail::bad("give at least one file"));
+    }
+    let mut files = Vec::with_capacity(body.files.len());
+    for (name, base64) in body.files {
+        valid_file(&name)?;
+        let content = B64.decode(base64.trim()).map_err(|e| Fail::bad(format!("{name}: base64: {e}")))?;
+        files.push((name, content));
+    }
+    change(&api, &caller, &headers, body.message, |doc| {
+        for (name, content) in files {
+            doc.files.insert(name, content.into());
+        }
+    })
+    .await
+}
+
 pub async fn delete_file(State(api): State<Api>, caller: Caller, headers: HeaderMap, Path(name): Path<String>) -> Answer {
     caller.need(Scope::Config)?;
     caller.need_sudo()?;
@@ -218,7 +246,16 @@ pub async fn rollback(State(api): State<Api>, caller: Caller, headers: HeaderMap
     caller.need(Scope::Config)?;
     caller.need(Scope::Rules)?;
     let old = api.0.node.state().get(body.version).map(|v| v.doc.clone()).ok_or_else(|| Fail::missing(format!("no version {} in the history", body.version)))?;
-    change(&api, &caller, &headers, format!("back to version {}", body.version), |doc| *doc = old).await
+    // how the dashboard is reached stays as it is: that changes only through PUT /dashboard
+    change(&api, &caller, &headers, format!("back to version {}", body.version), |doc| {
+        let (_, way) = crate::dashboard::split(&doc.yaml);
+        let (mut settings, _) = crate::dashboard::split(&old.yaml);
+        if !way.is_empty() && !settings.is_empty() && !settings.ends_with('\n') {
+            settings.push('\n');
+        }
+        *doc = Doc { yaml: settings + &way, ..old };
+    })
+    .await
 }
 
 pub async fn schema(State(api): State<Api>, caller: Caller) -> Answer {

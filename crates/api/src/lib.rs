@@ -204,6 +204,7 @@ pub fn router(api: Api) -> Router {
         .route("/config", get(config::current).put(config::put_both))
         .route("/config/settings", put(config::put_settings))
         .route("/config/rules", put(config::put_rules))
+        .route("/config/files", put(config::put_files))
         .route("/config/files/{name}", put(config::put_file).delete(config::delete_file))
         .route("/config/check", post(config::check))
         .route("/config/versions", get(config::versions))

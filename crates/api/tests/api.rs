@@ -479,6 +479,34 @@ mod dashboard {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_keeps_the_way_in_and_files_go_together() {
+        let fleet = fleet().await;
+        let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+        let ann = fleet.login("ann", &secret, -1, "192.0.2.52").await;
+        fleet.sudo(&ann, &secret, 0).await;
+        let before = fleet.node.state().current().unwrap().version;
+        set(&fleet, PUBLIC).await;
+        let etag = format!("\"v{}\"", fleet.node.state().current().unwrap().version);
+        let back = fleet.call(&ann, "POST", "/config/rollback", Some(json!({ "version": before })), Some(&etag)).await;
+        assert_eq!(back.status, StatusCode::BAD_REQUEST, "only the way in differs, so nothing changes: {}", back.body);
+
+        let etag = format!("\"v{}\"", fleet.node.state().current().unwrap().version);
+        let files = json!({ "files": { "d.pem": "Y2VydA==", "d.key": "a2V5" } });
+        let saved = fleet.call(&ann, "PUT", "/config/files", Some(files), Some(&etag)).await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        let state = fleet.node.state();
+        let current = state.current().unwrap();
+        assert_eq!((&current.doc.files["d.pem"][..], &current.doc.files["d.key"][..]), (&b"cert"[..], &b"key"[..]), "both in one version");
+        let etag = format!("\"v{}\"", current.version);
+        let back = fleet.call(&ann, "POST", "/config/rollback", Some(json!({ "version": before })), Some(&etag)).await;
+        assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+        let state = fleet.node.state();
+        let current = state.current().unwrap();
+        assert!(current.doc.files.is_empty(), "the files are as they were");
+        assert_eq!(read(&current.doc.yaml).unwrap().unwrap().host, "dash.test", "the way in stays");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unconfirmed_way_in_is_undone() {
         let fleet = fleet().await;
         let since = now() - 60;

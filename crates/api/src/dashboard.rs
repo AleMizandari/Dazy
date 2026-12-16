@@ -75,19 +75,23 @@ fn is_top_level(line: &str) -> bool {
     !line.starts_with([' ', '\t', '#', '\n', '\r', '-']) && !line.trim().is_empty()
 }
 
-/// The settings with the `dashboard` section put in place of the one there.
-pub fn write(settings: &str, way: Option<&Way>) -> String {
-    let mut out = String::new();
+/// The settings without their `dashboard` section, and that section as written.
+pub fn split(settings: &str) -> (String, String) {
+    let (mut rest, mut section) = (String::new(), String::new());
     let mut inside = false;
     for line in settings.split_inclusive('\n') {
         if is_top_level(line) {
             inside = line.trim_end() == format!("{SECTION}:")
                 || line.starts_with(&format!("{SECTION}: "));
         }
-        if !inside {
-            out.push_str(line);
-        }
+        if inside { &mut section } else { &mut rest }.push_str(line);
     }
+    (rest, section)
+}
+
+/// The settings with the `dashboard` section put in place of the one there.
+pub fn write(settings: &str, way: Option<&Way>) -> String {
+    let (mut out, _) = split(settings);
     if let Some(way) = way {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');

@@ -123,11 +123,13 @@ key cannot make keys, or do what needs confirming.
 | `GET /origins` | each site's origins and whether their health checks pass, as this server sees them |
 | `POST /cache/purge` `{ site, everything \| urls \| prefix \| tags }` | empties a site's cache on every server |
 | `GET`, `PUT /cache/development` `{ site, on }` | sites whose requests skip the cache, for three hours |
+| `PUT /config/files` `{ files: { name: base64 }, message }` | several shared files saved as one version: a certificate and its key together |
 
 A purge, a lifted ban and development mode reach every server through the
 shared state: a server that was away catches up when it is back. `GET /config`
 describes each shared file that is a certificate: whom it is for, its names,
-its issuer and until when.
+its issuer and until when. A rollback brings back an older version's settings,
+rules and files, but keeps how the dashboard is reached as it is now.
 
 A change to the configuration names the version it starts from in
 `If-Match`, as `GET /config`'s `ETag` gives it: if another was saved since,
