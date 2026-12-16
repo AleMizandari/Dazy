@@ -29,7 +29,9 @@ dashboard:
   certificate. Use a port above 1023.
 
 Either way the proxy is in front: the agent, which runs the API, listens on
-`127.0.0.1:7702` only, and the shield and its bans apply to whoever comes.
+`127.0.0.1:7702` only, and the shield and its bans apply to whoever comes. The
+agent also serves the dashboard's pages, from the release the server runs
+(`dashboard/README.md`); every other path is the dashboard's.
 
 `PUT /dashboard` changes it, as an owner. The new way and the old both work
 for two minutes; `POST /dashboard/confirm`, sent through the new way, keeps
