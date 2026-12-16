@@ -52,7 +52,7 @@ pub fn init() -> Result<(), String> {
         let name: String = format!("{folder}-{base}").chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect();
         let body = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         yaml = yaml.replace(&*path.to_string_lossy(), &format!("file:{name}"));
-        files.insert(name.trim_start_matches(['.', '-']).to_string(), body);
+        files.insert(name.trim_start_matches(['.', '-']).to_string(), body.into());
     }
     let saved = ask(&Ask::Init { doc: Doc { yaml, rules, files } })?;
     println!("The fleet's configuration starts at version {} with this server's settings.", saved["version"]);

@@ -65,7 +65,7 @@ impl Api {
         Self(Arc::new(Inner { node, host, limits: limit::Limits::default(), hashing: Semaphore::new(HASHING) }))
     }
 
-    fn admin(&self) -> Admin {
+    fn admin(&self) -> std::sync::Arc<Admin> {
         self.0.node.state().admin
     }
 

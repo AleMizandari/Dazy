@@ -168,11 +168,18 @@ fn put(path: &Path, body: &[u8]) -> Result<(), String> {
     write_file(path, body).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The settings but for their sites. The proxy takes a change of its sites,
+/// and of the shared files, while it runs; anything else needs a new process.
+fn beyond_sites(text: &str) -> Option<serde_yaml::Mapping> {
+    let mut settings: serde_yaml::Mapping = serde_yaml::from_str::<Option<_>>(text).ok()?.unwrap_or_default();
+    settings.remove("sites");
+    Some(settings)
+}
+
 fn install(version: u64, doc: &Doc) -> Result<(), String> {
     fs::create_dir_all(live("files")).map_err(|e| format!("{}: {e}", live("files").display()))?;
-    let reload = read_live("settings.yaml").as_deref() != Some(doc.yaml.as_bytes())
-        || live_files() != doc.files
-        || !settings::config().is_ok_and(|c| is_localized(&c));
+    let before = read_live("settings.yaml").and_then(|b| String::from_utf8(b).ok());
+    let reload = before.as_deref().and_then(beyond_sites).is_none_or(|b| Some(b) != beyond_sites(&doc.yaml)) || !settings::config().is_ok_and(|c| is_localized(&c));
     for (name, body) in &doc.files {
         put(&live("files").join(name), body)?;
     }
@@ -208,6 +215,14 @@ mod tests {
         assert!(local.contains("shared:\n  config: /var/lib/dazy/shared/settings.yaml\n  files: /var/lib/dazy/shared/files\n"));
         assert!(is_localized(&local) && !is_localized(CONFIG));
         assert_eq!(localize(&local), local);
+    }
+
+    #[test]
+    fn only_a_change_beyond_the_sites_needs_a_new_process() {
+        let a = "# the fleet\nshield: { allow: [] }\nsites:\n  - hosts: [a.test]\n";
+        assert_eq!(beyond_sites(a), beyond_sites("shield: { allow: [] }\nsites:\n  - hosts: [a.test, b.test]\n  - hosts: [c.test]\n"));
+        assert_ne!(beyond_sites(a), beyond_sites("shield: { allow: [10.0.0.0/8] }\nsites: []\n"));
+        assert!(beyond_sites("sites: [").is_none());
     }
 
     #[test]

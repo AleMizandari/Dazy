@@ -62,7 +62,7 @@ async fn follow(servers: &[Server]) {
 }
 
 fn change(base: u64, yaml: &str) -> Change {
-    Change { base, doc: Doc { yaml: yaml.into(), ..Doc::default() }, author: "test".into(), message: String::new(), time: 0, from: String::new(), via: String::new() }
+    Change { base, doc: Doc { yaml: yaml.into(), ..Doc::default() }, author: "test".into(), message: String::new(), time: 0, from: String::new(), via: String::new(), same_files: false }
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {

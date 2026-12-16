@@ -134,8 +134,8 @@ async fn main() {
     waf_fleet::found(&store).unwrap();
     let node = Node::start(&control_dir.path().join("control"), &store, "79.137.197.11:7701".into()).await.unwrap();
     let (cert, key) = certificate();
-    let files = [("example-fullchain.pem".to_string(), cert), ("example-privkey.pem".to_string(), key)].into_iter().collect();
-    let first = Change { base: 0, doc: Doc { yaml: SETTINGS.into(), rules: RULES.into(), files }, author: "root@fra-1".into(), message: "Add the sites".into(), time: now() - 86400, from: "local".into(), via: "fra-1".into() };
+    let files = [("example-fullchain.pem".to_string(), cert.into()), ("example-privkey.pem".to_string(), key.into())].into_iter().collect();
+    let first = Change { base: 0, doc: Doc { yaml: SETTINGS.into(), rules: RULES.into(), files }, author: "root@fra-1".into(), message: "Add the sites".into(), time: now() - 86400, from: "local".into(), via: "fra-1".into(), same_files: false };
     node.init(Command::Change(first)).await.unwrap();
 
     let token = waf_api::crypto::token();

@@ -50,7 +50,7 @@ async fn fleet() -> Fleet {
     let store = waf_fleet::Store::new(fleet_dir.path());
     waf_fleet::found(&store).unwrap();
     let node = Node::start(&control_dir.path().join("control"), &store, "127.0.0.1:1".into()).await.unwrap();
-    let first = Change { base: 0, doc: Doc { yaml: "sites: []\n".into(), rules: "rules: []\n".into(), ..Doc::default() }, author: "root@test".into(), message: String::new(), time: 0, from: String::new(), via: String::new() };
+    let first = Change { base: 0, doc: Doc { yaml: "sites: []\n".into(), rules: "rules: []\n".into(), ..Doc::default() }, author: "root@test".into(), message: String::new(), time: 0, from: String::new(), via: String::new(), same_files: false };
     node.init(Command::Change(first)).await.unwrap();
     let api = router(Api::new(node.clone(), Arc::new(Fake)));
     Fleet { node, api, _dirs: (fleet_dir, control_dir) }
@@ -280,7 +280,7 @@ async fn running_the_sites_and_deploying_settings_and_rules_together() {
     assert_eq!(purge(json!({ "site": "shop", "urls": ["https://other.test/x.css"] })).await.status, StatusCode::BAD_REQUEST, "only the site's own");
     assert_eq!(purge(json!({ "site": "shop" })).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(purge(json!({ "site": "nope", "everything": true })).await.status, StatusCode::NOT_FOUND);
-    let tasks = fleet.node.state().admin.tasks;
+    let tasks = fleet.node.state().admin.tasks.clone();
     assert_eq!(tasks.len(), 4, "a lift, a purge of everything and one per address");
     assert!(matches!(&tasks[1].work, waf_control::admin::Work::Purge { purge } if purge["hosts"] == json!(["shop.test"])));
 
@@ -407,7 +407,7 @@ mod dashboard {
         let state = fleet.node.state();
         let current = state.current().unwrap();
         let doc = Doc { yaml: yaml.into(), ..current.doc.clone() };
-        let change = Change { base: current.version, doc, author: "root@test".into(), message: String::new(), time: now(), from: String::new(), via: String::new() };
+        let change = Change { base: current.version, doc, author: "root@test".into(), message: String::new(), time: now(), from: String::new(), via: String::new(), same_files: false };
         fleet.node.propose(change).await.unwrap();
         // the state is read through a watch, which may lag the commit for a moment
         for _ in 0..100 {

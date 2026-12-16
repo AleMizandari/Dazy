@@ -5027,6 +5027,7 @@ dependencies = [
 name = "waf-control"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "log",
  "openraft",
@@ -5079,6 +5080,7 @@ dependencies = [
  "clap",
  "env_logger",
  "flate2",
+ "futures-util",
  "http",
  "libc",
  "log",

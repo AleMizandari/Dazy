@@ -129,6 +129,7 @@ async fn put(
         time: now(),
         from: caller.from.to_string(),
         via: api.0.host.name(),
+        same_files: false,
     };
     save(&api.0.node, api.0.host.clone(), change)
         .await
@@ -286,6 +287,7 @@ pub async fn undo_unconfirmed(
         time: now(),
         from: String::new(),
         via: host.name(),
+        same_files: false,
     };
     crate::save(node, host, change).await.map(Some)
 }

@@ -18,7 +18,7 @@ fn listing(doc: &Doc) -> Value {
     let files: serde_json::Map<String, Value> = doc
         .files
         .iter()
-        .map(|(name, body)| (name.clone(), json!({ "size": body.len(), "sha256": crate::crypto::hex(&Sha256::digest(body)), "certificate": certificate(body) })))
+        .map(|(name, body)| (name.clone(), json!({ "size": body.len(), "sha256": crate::crypto::hex(&Sha256::digest(&body[..])), "certificate": certificate(body) })))
         .collect();
     json!({ "settings": doc.yaml, "rules": doc.rules, "files": files })
 }
@@ -97,7 +97,7 @@ async fn change(api: &Api, caller: &Caller, headers: &HeaderMap, message: String
     if !crate::dashboard::same(&current.doc.yaml, &doc.yaml) {
         return Err(Fail::conflict("how the dashboard is reached is changed with PUT /dashboard, which makes sure the new way works"));
     }
-    let change = Change { base, doc, author: caller.actor.clone(), message, time: now(), from: caller.from.to_string(), via: api.0.host.name() };
+    let change = Change { base, doc, author: caller.actor.clone(), message, time: now(), from: caller.from.to_string(), via: api.0.host.name(), same_files: false };
     match save(&api.0.node, api.0.host.clone(), change).await {
         Ok(version) => Ok(([(header::ETAG, etag(version))], Json(json!({ "version": version })))
             .into_response()),
@@ -163,7 +163,7 @@ pub async fn put_file(State(api): State<Api>, caller: Caller, headers: HeaderMap
     valid_file(&name)?;
     let content = B64.decode(body.base64.trim()).map_err(|e| Fail::bad(format!("base64: {e}")))?;
     change(&api, &caller, &headers, body.message, |doc| {
-        doc.files.insert(name, content);
+        doc.files.insert(name, content.into());
     })
     .await
 }

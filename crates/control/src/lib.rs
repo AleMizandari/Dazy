@@ -251,7 +251,12 @@ impl Node {
     }
 
     /// Proposes a change here, or to the leader if this server is not it.
-    pub async fn propose(&self, change: Change) -> Result<Outcome, String> {
+    /// Proposes `change`; its files go only if they differ from the base version's.
+    pub async fn propose(&self, mut change: Change) -> Result<Outcome, String> {
+        if self.state().current().is_some_and(|v| v.version == change.base && v.doc.files == change.doc.files) {
+            change.doc.files.clear();
+            change.same_files = true;
+        }
         self.submit(Command::Change(change)).await
     }
 

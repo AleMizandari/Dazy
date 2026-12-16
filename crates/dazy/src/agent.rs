@@ -299,23 +299,23 @@ async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
                     return Err(format!("a shared file's name is letters, digits, '.', '_' and '-': {name}"));
                 }
                 match body {
-                    Some(body) => doc.files.insert(name, body),
+                    Some(body) => doc.files.insert(name, body.into()),
                     None => doc.files.remove(&name),
                 };
             }
             if doc == current.doc {
                 return Err("nothing changed".into());
             }
-            propose(node, Change { base, doc, author, message, time: now(), from: "the command line".into(), via: host() }).await
+            propose(node, Change { base, doc, author, message, time: now(), from: "the command line".into(), via: host(), same_files: false }).await
         }
         Ask::Rollback { version } => {
             let old = state.get(version).ok_or(format!("no version {version} in the history"))?;
             let message = format!("back to version {version}");
-            propose(node, Change { base: state.version(), doc: old.doc.clone(), author, message, time: now(), from: "the command line".into(), via: host() }).await
+            propose(node, Change { base: state.version(), doc: old.doc.clone(), author, message, time: now(), from: "the command line".into(), via: host(), same_files: false }).await
         }
         Ask::Init { doc } => {
             check(doc.clone()).await?;
-            let first = Change { base: 0, doc, author, message: "the configuration this server had".into(), time: now(), from: "the command line".into(), via: host() };
+            let first = Change { base: 0, doc, author, message: "the configuration this server had".into(), time: now(), from: "the command line".into(), via: host(), same_files: false };
             outcome(node.init(Command::Change(first)).await?)
         }
         Ask::Force => {
