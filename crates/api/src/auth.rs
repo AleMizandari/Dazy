@@ -178,7 +178,7 @@ pub(crate) fn ticket(api: &Api, ticket: &str) -> Result<User, Fail> {
 pub async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Option<u64>, recovery: Option<String>, nonce: Option<(String, u64)>, how: &str) -> Answer {
     let (token, csrf, now) = (crypto::token(), crypto::token(), now());
     let hash = sha256(&token);
-    let session = Session { user: user.name.clone(), csrf: csrf.clone(), created: now, seen: now, expires: now + LIFETIME, from: client.ip.to_string(), sudo_until: 0 };
+    let session = Session { user: user.name.clone(), csrf: csrf.clone(), created: now, seen: now, expires: now + LIFETIME, from: client.ip.to_string(), sudo_until: 0, via: api.0.host.name() };
     let op = Op::OpenSession { hash, session, totp_step, recovery, nonce };
     if let Err(e) = api.submit(op, audit(api, client, &user.name, "login", how)).await {
         return Err(failed(api, client, &user.name, &e.1).await);
@@ -213,6 +213,36 @@ pub async fn logout(State(api): State<Api>, caller: Caller) -> Answer {
     api.submit(Op::CloseSession { hash }, caller.audit(&api, "logout", &caller.user, "")).await?;
     let cookie = format!("{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0");
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "signed_out": true }))).into_response())
+}
+
+/// A session as its user is shown it: by the start of its hash, which is no
+/// way into it.
+fn session_id(hash: &str) -> &str {
+    &hash[..hash.len().min(16)]
+}
+
+pub async fn sessions(State(api): State<Api>, caller: Caller) -> Answer {
+    let admin = api.admin();
+    let mut list: Vec<_> = admin
+        .sessions
+        .iter()
+        .filter(|(_, s)| s.user == caller.user)
+        .map(|(hash, s)| json!({ "id": session_id(hash), "from": s.from, "via": s.via, "created": s.created, "seen": s.seen, "this": caller.session.as_deref() == Some(hash.as_str()) }))
+        .collect();
+    list.sort_by_key(|s| std::cmp::Reverse(s["seen"].as_u64()));
+    ok(json!(list))
+}
+
+pub async fn end_session(State(api): State<Api>, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Answer {
+    let hash = api
+        .admin()
+        .sessions
+        .iter()
+        .find(|(hash, s)| s.user == caller.user && session_id(hash) == id && id.len() == 16)
+        .map(|(hash, _)| hash.clone())
+        .ok_or_else(|| Fail::missing("no such session of yours"))?;
+    api.submit(Op::CloseSession { hash }, caller.audit(&api, "session.end", &caller.user, &id)).await?;
+    ok(json!({ "ended": id }))
 }
 
 pub async fn me(State(api): State<Api>, caller: Caller) -> Answer {

@@ -27,6 +27,16 @@ impl Host for Fake {
     fn name(&self) -> String {
         "dazy-test".into()
     }
+    fn proxy(&self, method: &str, path: &str, _body: &str) -> Result<Value, String> {
+        match (method, path) {
+            ("GET", "/bans") => Ok(json!({ "bans": [
+                { "ip": "192.0.2.7", "prefix": 32, "network": false, "why": "strikes", "reason": "rate", "from": null, "left_secs": 60, "level": 0 },
+                { "ip": "198.51.100.0", "prefix": 24, "network": true, "why": "fleet", "reason": null, "from": "00000000000000ab", "left_secs": 30, "level": 1 },
+            ] })),
+            ("GET", "/origins") => Ok(json!({ "sites": { "a.test": [{ "address": "127.0.0.1:1", "weight": 1, "healthy": true }] } })),
+            _ => Err(format!("no {method} {path}")),
+        }
+    }
 }
 
 struct Fleet {
@@ -243,6 +253,74 @@ async fn roles_keys_and_confirmation() {
     assert_eq!(removed.status, StatusCode::CONFLICT, "the last owner stays");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_the_sites_and_deploying_settings_and_rules_together() {
+    let fleet = fleet().await;
+    let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+    let ann = fleet.login("ann", &secret, -1, "192.0.2.30").await;
+
+    let settings = "sites:\n  - name: shop\n    hosts: [shop.test, \"*.shop.test\"]\n    upstreams: [\"127.0.0.1:1\"]\n";
+    let rules = "rules: []\nsites:\n  shop: {}\n";
+    let both = fleet.call(&ann, "PUT", "/config", Some(json!({ "settings": settings, "rules": rules, "message": "a shop" })), Some("\"v1\"")).await;
+    assert_eq!((both.status, both.body["version"].as_u64()), (StatusCode::OK, Some(2)), "{}", both.body);
+    let config = fleet.call(&ann, "GET", "/config", None, None).await;
+    assert_eq!((config.body["settings"].as_str(), config.body["rules"].as_str()), (Some(settings), Some(rules)), "one version holds both");
+    assert_eq!(fleet.call(&ann, "PUT", "/config", Some(json!({ "message": "nothing" })), Some("\"v2\"")).await.status, StatusCode::BAD_REQUEST);
+
+    let bans = fleet.call(&ann, "GET", "/bans", None, None).await;
+    assert_eq!(bans.body["bans"][0]["by"], "dazy-test", "a ban of this server's");
+    assert_eq!(bans.body["bans"][1]["by"], "00000000000000ab", "a server's that has not said its name");
+    let lifted = fleet.call(&ann, "POST", "/bans/lift", Some(json!({ "ip": "192.0.2.7" })), None).await;
+    assert_eq!(lifted.status, StatusCode::OK, "{}", lifted.body);
+    assert_eq!(fleet.call(&ann, "GET", "/origins", None, None).await.body["sites"]["a.test"][0]["healthy"], true);
+
+    let purge = |body: Value| fleet.call(&ann, "POST", "/cache/purge", Some(body), None);
+    assert_eq!(purge(json!({ "site": "shop", "everything": true })).await.status, StatusCode::OK);
+    assert_eq!(purge(json!({ "site": "shop", "urls": ["https://a.shop.test/x.css", "shop.test/y.js"] })).await.status, StatusCode::OK);
+    assert_eq!(purge(json!({ "site": "shop", "urls": ["https://other.test/x.css"] })).await.status, StatusCode::BAD_REQUEST, "only the site's own");
+    assert_eq!(purge(json!({ "site": "shop" })).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(purge(json!({ "site": "nope", "everything": true })).await.status, StatusCode::NOT_FOUND);
+    let tasks = fleet.node.state().admin.tasks;
+    assert_eq!(tasks.len(), 4, "a lift, a purge of everything and one per address");
+    assert!(matches!(&tasks[1].work, waf_control::admin::Work::Purge { purge } if purge["hosts"] == json!(["shop.test"])));
+
+    let on = fleet.call(&ann, "PUT", "/cache/development", Some(json!({ "site": "shop", "on": true })), None).await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert!(fleet.call(&ann, "GET", "/cache/development", None, None).await.body["sites"]["shop"]["until"].as_u64().unwrap() > now() + 10_000);
+    fleet.call(&ann, "PUT", "/cache/development", Some(json!({ "site": "shop", "on": false })), None).await;
+    assert_eq!(fleet.call(&ann, "GET", "/cache/development", None, None).await.body["sites"], json!({}));
+
+    let token = fleet.invite("vic", Role::Viewer).await;
+    let vic_secret = fleet.activate(&token).await;
+    let vic = fleet.login("vic", &vic_secret, -1, "192.0.2.31").await;
+    assert_eq!(fleet.call(&vic, "GET", "/bans", None, None).await.status, StatusCode::OK);
+    assert_eq!(fleet.call(&vic, "POST", "/bans/lift", Some(json!({ "ip": "192.0.2.7" })), None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(fleet.call(&vic, "POST", "/cache/purge", Some(json!({ "site": "shop", "everything": true })), None).await.status, StatusCode::FORBIDDEN);
+
+    let audit = fleet.call(&ann, "GET", "/audit?action=cache", None, None).await;
+    assert_eq!(audit.body.as_array().unwrap().len(), 5);
+    let users = fleet.call(&ann, "GET", "/users", None, None).await;
+    assert!(users.body.as_array().unwrap().iter().all(|u| u["last_seen"].as_u64().is_some()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_sees_and_ends_their_own_sessions() {
+    let fleet = fleet().await;
+    let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+    let laptop = fleet.login("ann", &secret, -1, "192.0.2.40").await;
+    let phone = fleet.login("ann", &secret, 0, "192.0.2.41").await;
+    let listed = fleet.call(&laptop, "GET", "/me/sessions", None, None).await.body;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let other = listed.as_array().unwrap().iter().find(|s| s["this"] == false).unwrap();
+    assert_eq!((other["from"].as_str(), other["via"].as_str()), (Some("192.0.2.41"), Some("dazy-test")));
+    let id = other["id"].as_str().unwrap();
+    assert_eq!(id.len(), 16);
+    assert_eq!(fleet.call(&laptop, "DELETE", "/me/sessions/abc", None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(fleet.call(&laptop, "DELETE", &format!("/me/sessions/{id}"), None, None).await.status, StatusCode::OK);
+    assert_eq!(fleet.call(&phone, "GET", "/me", None, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(fleet.call(&laptop, "GET", "/me", None, None).await.status, StatusCode::OK);
+}
+
 mod passkeys {
     use super::*;
     use webauthn_authenticator_rs::softpasskey::SoftPasskey;
@@ -321,7 +399,7 @@ mod passkeys {
 
 mod dashboard {
     use super::*;
-    use waf_api::dashboard::{read, Mode, Private};
+    use waf_api::dashboard::{read, Mode};
 
     const PUBLIC: &str = "sites: []\ndashboard:\n  mode: public\n  host: dash.test\n  tls: { cert: \"file:d.pem\", key: \"file:d.key\" }\n";
 
@@ -335,6 +413,23 @@ mod dashboard {
 
     fn private() -> Value {
         json!({ "mode": "private", "host": "dash.test", "tls": { "cert": "file:d.pem", "key": "file:d.key" }, "allow": ["10.0.0.0/8"] })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_way_in_can_be_undone_at_once() {
+        let fleet = fleet().await;
+        set(&fleet, PUBLIC).await;
+        let secret = fleet.activate(&fleet.invite("ann", Role::Owner).await).await;
+        let ann = fleet.login("ann", &secret, -1, "192.0.2.51").await;
+        assert_eq!(fleet.call(&ann, "POST", "/dashboard/undo", None, None).await.status, StatusCode::BAD_REQUEST, "nothing to undo");
+        fleet.sudo(&ann, &secret, 0).await;
+        assert_eq!(fleet.call(&ann, "PUT", "/dashboard", Some(private()), None).await.status, StatusCode::OK);
+        let public_way = Who { ..ann.clone() };
+        let wrong_way = fleet.call(&public_way, "POST", "/dashboard/confirm", None, None).await;
+        assert_eq!(wrong_way.status, StatusCode::FORBIDDEN);
+        assert_eq!(fleet.call(&ann, "POST", "/dashboard/undo", None, None).await.status, StatusCode::OK);
+        let way = read(&fleet.node.state().current().unwrap().doc.yaml).unwrap().unwrap();
+        assert_eq!((way.mode, way.before), (Mode::Public, None));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -366,7 +461,7 @@ mod dashboard {
             .header(header::ORIGIN, "https://dash.test")
             .header(header::COOKIE, ann.cookie.clone().unwrap())
             .header("x-dazy-csrf", ann.csrf.clone().unwrap())
-            .extension(Private)
+            .header("x-dazy-way", "private")
             .body(Body::empty())
             .unwrap();
         let confirmed = fleet.api.clone().oneshot(request).await.unwrap();

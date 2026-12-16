@@ -1193,7 +1193,6 @@ dependencies = [
  "futures-util",
  "libc",
  "log",
- "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -4988,10 +4987,8 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "http-body-util",
- "hyper",
- "hyper-util",
  "log",
- "rustls",
+ "rcgen",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5000,12 +4997,12 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tower",
  "waf-control",
  "waf-fleet",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+ "x509-parser",
 ]
 
 [[package]]

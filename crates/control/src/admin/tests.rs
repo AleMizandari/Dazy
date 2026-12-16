@@ -11,7 +11,7 @@ fn activate(admin: &mut Admin, name: &str) -> Result<(), String> {
 }
 
 fn session(user: &str, expires: u64) -> Session {
-    Session { user: user.into(), csrf: "c".into(), created: 20, seen: 20, expires, from: String::new(), sudo_until: 0 }
+    Session { user: user.into(), csrf: "c".into(), created: 20, seen: 20, expires, from: String::new(), sudo_until: 0, via: String::new() }
 }
 
 fn open(admin: &mut Admin, hash: &str, at: u64, step: Option<u64>, recovery: Option<&str>) -> Result<(), String> {
@@ -115,4 +115,24 @@ fn a_passkey_answer_opens_one_session() {
     assert!(admin.nonces.contains_key("n1"));
     admin.apply(&Op::Note, 300, None).unwrap();
     assert!(admin.nonces.is_empty(), "spent challenges are forgotten once they expire");
+}
+
+#[test]
+fn tasks_are_numbered_and_bounded_and_development_mode_ends() {
+    let mut admin = Admin::default();
+    for _ in 0..MAX_TASKS + 5 {
+        admin.apply(&Op::AddTask { work: Work::Lift { ip: "192.0.2.1".into(), network: false } }, 10, None).unwrap();
+    }
+    assert_eq!(admin.tasks.len(), MAX_TASKS);
+    assert_eq!((admin.tasks.front().unwrap().id, admin.tasks.back().unwrap().id), (6, MAX_TASKS as u64 + 5));
+
+    let dev = |site: &str, until| Op::Development { site: site.into(), until };
+    admin.apply(&dev("a", 100), 10, None).unwrap();
+    admin.apply(&dev("b", 50), 10, None).unwrap();
+    assert_eq!(admin.development.len(), 2);
+    admin.apply(&dev("a", 0), 20, None).unwrap();
+    assert_eq!(admin.development.keys().collect::<Vec<_>>(), ["b"]);
+    admin.apply(&Op::Note, 60, None).unwrap();
+    admin.apply(&dev("c", 200), 60, None).unwrap();
+    assert_eq!(admin.development.keys().collect::<Vec<_>>(), ["c"], "an ended one is forgotten");
 }

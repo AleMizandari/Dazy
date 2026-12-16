@@ -205,12 +205,7 @@ pub async fn change(State(api): State<Api>, caller: Caller, Json(body): Json<New
     ok(json!({ "version": version, "confirm_by": confirm_by }))
 }
 
-/// Marks requests that came through the agent's own private listener.
-#[derive(Clone, Copy)]
-pub struct Private;
-
 pub async fn confirm(State(api): State<Api>, caller: Caller, headers: HeaderMap, extensions: axum::http::Extensions) -> Answer {
-    let private = extensions.get::<Private>().is_some();
     let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     caller.need(Scope::Users)?;
     let state = api.0.node.state();
@@ -226,10 +221,11 @@ pub async fn confirm(State(api): State<Api>, caller: Caller, headers: HeaderMap,
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    let through_proxy = peer.is_none_or(|p| p.is_loopback()) && !private;
+    // the proxy on this server says which way in it was reached by
+    let way_in = peer.is_none_or(|p| p.is_loopback()).then(|| headers.get("x-dazy-way").and_then(|v| v.to_str().ok())).flatten();
     let came_the_new_way = match way.mode {
-        Mode::Public => through_proxy && name == way.host,
-        Mode::Private => private,
+        Mode::Public => way_in == Some("public") && name == way.host,
+        Mode::Private => way_in == Some("private"),
     };
     if !came_the_new_way {
         return Err(Fail::forbidden(
@@ -244,6 +240,19 @@ pub async fn confirm(State(api): State<Api>, caller: Caller, headers: HeaderMap,
         "the dashboard's new way in, confirmed".into(),
     )
     .await?;
+    ok(json!({ "version": version }))
+}
+
+/// Goes back to the way before a change, without waiting for it to time out.
+pub async fn undo(State(api): State<Api>, caller: Caller) -> Answer {
+    caller.need(Scope::Users)?;
+    let state = api.0.node.state();
+    let current = state.current().ok_or_else(|| Fail::missing("no configuration yet"))?;
+    let before = read(&current.doc.yaml)
+        .map_err(Fail::conflict)?
+        .and_then(|w| w.before)
+        .ok_or_else(|| Fail::bad("no change waits to be confirmed"))?;
+    let version = put(&api, &caller, current.version, write(&current.doc.yaml, Some(&before.alone())), "the dashboard's new way in, undone".into()).await?;
     ok(json!({ "version": version }))
 }
 

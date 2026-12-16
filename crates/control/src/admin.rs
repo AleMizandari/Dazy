@@ -10,6 +10,9 @@ pub const MAX_KEYS: usize = 1000;
 pub const MAX_AUDIT: usize = 10_000;
 pub const MAX_PASSKEYS: usize = 10;
 pub const MAX_NONCES: usize = 10_000;
+/// Tasks kept for servers that were away to catch up on.
+pub const MAX_TASKS: usize = 100;
+pub const MAX_DEVELOPMENT: usize = 1000;
 /// Failed logins to one account within `LOCK_SECS` that lock it for as long.
 pub const LOCK_AFTER: usize = 10;
 pub const LOCK_SECS: u64 = 900;
@@ -83,6 +86,9 @@ pub struct Session {
     pub from: String,
     /// Until when it may do what needs the password and second factor again.
     pub sudo_until: u64,
+    /// The server it was last used through.
+    #[serde(default)]
+    pub via: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -124,6 +130,35 @@ pub struct Admin {
     /// Challenges answered, until they expire: each answer is good once.
     #[serde(default)]
     pub nonces: BTreeMap<String, u64>,
+    /// What every server's proxy is to do once, oldest first.
+    #[serde(default)]
+    pub tasks: VecDeque<Task>,
+    /// Sites whose requests skip the cache, until when, by site name.
+    #[serde(default)]
+    pub development: BTreeMap<String, Development>,
+}
+
+/// Something every server's proxy does once, numbered so that each server
+/// knows which it has done.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub id: u64,
+    pub time: u64,
+    pub work: Work,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// Empties the cache of what `purge` names, as the proxy's admin
+    /// listener takes it: `{"hosts": [...]}`, `{"url": ...}`, ...
+    Purge { purge: serde_json::Value },
+    /// Lifts a ban.
+    Lift { ip: String, network: bool },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Development {
+    pub until: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -147,11 +182,20 @@ pub enum Op {
     /// taken here, so it cannot be used twice, on any server.
     OpenSession { hash: String, session: Session, totp_step: Option<u64>, recovery: Option<String>, nonce: Option<(String, u64)> },
     CloseSession { hash: String },
-    TouchSession { hash: String, seen: u64 },
+    TouchSession {
+        hash: String,
+        seen: u64,
+        #[serde(default)]
+        via: String,
+    },
     Sudo { hash: String, until: u64, totp_step: Option<u64>, nonce: Option<(String, u64)> },
     AddKey { key: ApiKey },
     RevokeKey { id: String },
     TouchKey { id: String, at: u64 },
+    /// Every server's proxy is to do this once.
+    AddTask { work: Work },
+    /// The site's requests skip the cache until `until`; 0 ends it.
+    Development { site: String, until: u64 },
     /// Only the audit entry: a refused login, say.
     Note,
 }
@@ -345,9 +389,12 @@ impl Admin {
                 self.sessions.remove(hash);
                 Ok(())
             }
-            Op::TouchSession { hash, seen } => {
+            Op::TouchSession { hash, seen, via } => {
                 if let Some(session) = self.sessions.get_mut(hash) {
                     session.seen = session.seen.max(*seen);
+                    if !via.is_empty() {
+                        session.via = via.clone();
+                    }
                 }
                 Ok(())
             }
@@ -375,6 +422,25 @@ impl Admin {
             Op::TouchKey { id, at } => {
                 if let Some(key) = self.keys.get_mut(id) {
                     key.last_used = key.last_used.max(*at);
+                }
+                Ok(())
+            }
+            Op::AddTask { work } => {
+                let id = self.tasks.back().map_or(1, |t| t.id + 1);
+                self.tasks.push_back(Task { id, time: at, work: work.clone() });
+                while self.tasks.len() > MAX_TASKS {
+                    self.tasks.pop_front();
+                }
+                Ok(())
+            }
+            Op::Development { site, until } => {
+                self.development.retain(|_, d| d.until > at);
+                if *until <= at {
+                    self.development.remove(site);
+                } else if self.development.len() >= MAX_DEVELOPMENT && !self.development.contains_key(site) {
+                    return Err(format!("{MAX_DEVELOPMENT} sites are in development mode already"));
+                } else {
+                    self.development.insert(site.clone(), Development { until: *until });
                 }
                 Ok(())
             }

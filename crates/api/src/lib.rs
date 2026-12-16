@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod dashboard;
 mod keys;
 mod limit;
+mod ops;
 mod passkey;
 mod users;
 
@@ -40,6 +41,8 @@ pub trait Host: Send + Sync + 'static {
     fn release(&self) -> String;
     /// This server's name, for the audit log.
     fn name(&self) -> String;
+    /// Asks this server's proxy, at its admin listener (blocking).
+    fn proxy(&self, method: &str, path: &str, body: &str) -> Result<Value, String>;
 }
 
 #[derive(Clone)]
@@ -187,7 +190,9 @@ pub fn router(api: Api) -> Router {
         .route("/me/totp/start", post(auth::totp_start))
         .route("/me/totp/finish", post(auth::totp_finish))
         .route("/me/recovery", post(auth::recovery_codes))
-        .route("/config", get(config::current))
+        .route("/me/sessions", get(auth::sessions))
+        .route("/me/sessions/{id}", axum::routing::delete(auth::end_session))
+        .route("/config", get(config::current).put(config::put_both))
         .route("/config/settings", put(config::put_settings))
         .route("/config/rules", put(config::put_rules))
         .route("/config/files/{name}", put(config::put_file).delete(config::delete_file))
@@ -199,6 +204,12 @@ pub fn router(api: Api) -> Router {
         .route("/fleet", get(config::fleet))
         .route("/dashboard", get(dashboard::get).put(dashboard::change))
         .route("/dashboard/confirm", post(dashboard::confirm))
+        .route("/dashboard/undo", post(dashboard::undo))
+        .route("/bans", get(ops::bans))
+        .route("/bans/lift", post(ops::lift))
+        .route("/origins", get(ops::origins))
+        .route("/cache/purge", post(ops::purge))
+        .route("/cache/development", get(ops::development).put(ops::set_development))
         .route("/audit", get(config::audit))
         .route("/users", get(users::list).post(users::invite))
         .route("/users/{name}", axum::routing::delete(users::remove))
@@ -218,28 +229,6 @@ pub fn router(api: Api) -> Router {
 
 pub async fn serve(api: Api, listener: TcpListener) -> std::io::Result<()> {
     axum::serve(listener, router(api).into_make_service_with_connect_info::<SocketAddr>()).await
-}
-
-/// The dashboard's private way in: TLS on an address of the server's own,
-/// for the addresses in `allow` (anyone, if it is empty).
-pub async fn serve_private(api: Api, listener: TcpListener, tls: Arc<rustls::ServerConfig>, allow: Vec<(std::net::IpAddr, u8)>) {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let app = router(api);
-    loop {
-        let Ok((stream, peer)) = listener.accept().await else { continue };
-        let peer_ip = peer.ip().to_canonical();
-        if !allow.is_empty() && !allow.iter().any(|(net, len)| in_network(peer_ip, *net, *len)) {
-            continue;
-        }
-        let (acceptor, app) = (acceptor.clone(), app.clone());
-        tokio::spawn(async move {
-            let Ok(Ok(stream)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await else { return };
-            let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer))).layer(axum::Extension(dashboard::Private));
-            let service = hyper_util::service::TowerToHyperService::new(app);
-            let connection = hyper::server::conn::http1::Builder::new().header_read_timeout(std::time::Duration::from_secs(10)).serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), connection).await;
-        });
-    }
 }
 
 pub fn in_network(ip: std::net::IpAddr, net: std::net::IpAddr, len: u8) -> bool {

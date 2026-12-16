@@ -15,8 +15,9 @@ const INVITE: u64 = 24 * 3600;
 
 pub async fn list(State(api): State<Api>, caller: Caller) -> Answer {
     caller.need(Scope::Read)?;
-    let users: Vec<_> = api
-        .admin()
+    let admin = api.admin();
+    let seen = |name: &str| admin.sessions.values().filter(|s| s.user == name).map(|s| s.seen).max();
+    let users: Vec<_> = admin
         .users
         .values()
         .map(|u| {
@@ -29,6 +30,7 @@ pub async fn list(State(api): State<Api>, caller: Caller) -> Answer {
                 "invited_until": u.invite.as_ref().map(|i| i.expires),
                 "locked_until": (u.locked_until > now()).then_some(u.locked_until),
                 "created": u.created,
+                "last_seen": seen(&u.name),
             })
         })
         .collect();

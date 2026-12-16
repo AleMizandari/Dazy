@@ -139,8 +139,8 @@ impl FromRequestParts<Api> for Caller {
                 return Err(Fail::forbidden("the request does not come from the dashboard"));
             }
         }
-        if session.seen + TOUCH_SESSION < now {
-            touch(api, Op::TouchSession { hash: hash.clone(), seen: now });
+        if session.seen + TOUCH_SESSION < now || session.via != api.0.host.name() {
+            touch(api, Op::TouchSession { hash: hash.clone(), seen: now, via: api.0.host.name() });
         }
         Ok(Self {
             actor: user.name.clone(),

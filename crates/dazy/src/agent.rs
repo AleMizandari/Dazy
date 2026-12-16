@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{interval, sleep};
-use waf_control::admin::{Audit, Invite, Op, Role};
+use waf_control::admin::{Audit, Invite, Op, Role, Work};
 use waf_control::{hex, Change, Command, Doc, Node, Outcome, State};
 
 const FOLLOW_EVERY: Duration = Duration::from_secs(5);
@@ -56,6 +56,11 @@ impl waf_api::Host for ApiHost {
     fn name(&self) -> String {
         host()
     }
+
+    fn proxy(&self, method: &str, path: &str, body: &str) -> Result<serde_json::Value, String> {
+        let answer = crate::admin::send(method, path, body)?;
+        serde_json::from_str(&answer).map_err(|e| format!("the proxy's answer: {e}"))
+    }
 }
 
 pub type Answer = Result<serde_json::Value, String>;
@@ -92,10 +97,10 @@ async fn serve() -> Result<(), String> {
     }
     tokio::spawn(follow(node.clone(), store));
     tokio::spawn(apply(node.clone()));
+    tokio::spawn(operate(node.clone()));
     let api = waf_api::Api::new(node.clone(), Arc::new(ApiHost));
     let local = tokio::net::TcpListener::bind(paths::API).await.map_err(|e| format!("{}: {e}", paths::API))?;
-    tokio::spawn(waf_api::serve(api.clone(), local));
-    tokio::spawn(private(node.clone(), api));
+    tokio::spawn(waf_api::serve(api, local));
     answer(node).await
 }
 
@@ -121,70 +126,6 @@ async fn follow(node: Arc<Node>, store: waf_fleet::Store) {
     }
 }
 
-/// The private way in, as this server has it: address, certificate, key, who may come.
-type PrivateWay = (std::net::SocketAddr, Vec<u8>, Vec<u8>, Vec<String>);
-
-fn private_way() -> Option<PrivateWay> {
-    let local: serde_yaml::Value = serde_yaml::from_str(&settings::config().ok()?).ok()?;
-    let listen = local.get("dashboard_listen")?.as_str()?.parse().ok()?;
-    let shared = std::fs::read_to_string(Path::new(paths::SHARED).join("settings.yaml")).ok()?;
-    let way = waf_api::dashboard::read(&shared).ok()??;
-    let private = way.ways().into_iter().find(|w| w.mode == waf_api::dashboard::Mode::Private)?.clone();
-    let file = |reference: &str| std::fs::read(Path::new(paths::SHARED).join("files").join(reference.strip_prefix("file:")?)).ok();
-    Some((listen, file(&private.tls.cert)?, file(&private.tls.key)?, private.allow))
-}
-
-fn tls(cert: &[u8], key: &[u8]) -> Result<Arc<rustls::ServerConfig>, String> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let certs = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>().map_err(|e| format!("the certificate: {e}"))?;
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("the key: {e}"))?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-/// Serves the dashboard on this server's own address while the fleet's way in is private.
-async fn private(node: Arc<Node>, api: waf_api::Api) {
-    let mut versions = node.watch();
-    let mut every = interval(Duration::from_secs(10));
-    let (mut serving, mut task): (Option<PrivateWay>, Option<tokio::task::JoinHandle<()>>) = (None, None);
-    loop {
-        tokio::select! {
-            _ = versions.changed() => {}
-            _ = every.tick() => {}
-        }
-        let wanted = tokio::task::spawn_blocking(private_way).await.ok().flatten();
-        if wanted == serving {
-            continue;
-        }
-        if let Some(task) = task.take() {
-            task.abort();
-            log::info!("the dashboard's private way in is closed");
-        }
-        serving = wanted.clone();
-        let Some((listen, cert, key, allow)) = wanted else { continue };
-        let started = async {
-            let config = tls(&cert, &key)?;
-            let networks = waf_api::networks(&allow)?;
-            let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("{listen}: {e}"))?;
-            Ok::<_, String>(tokio::spawn(waf_api::serve_private(api.clone(), listener, config, networks)))
-        };
-        match started.await {
-            Ok(handle) => {
-                log::info!("the dashboard is served privately at {listen}");
-                task = Some(handle);
-            }
-            Err(e) => log::warn!("the dashboard's private way in: {e}"),
-        }
-    }
-}
-
 async fn apply(node: Arc<Node>) {
     let mut versions = node.watch();
     let mut retry = interval(RETRY_EVERY);
@@ -198,6 +139,68 @@ async fn apply(node: Arc<Node>) {
             _ = retry.tick() => {}
         }
     }
+}
+
+/// Does what the fleet asked of every server's proxy: each task once, here
+/// too if this server was away when it was asked, and development mode as
+/// the fleet has it.
+async fn operate(node: Arc<Node>) {
+    let mut states = node.watch();
+    let mut every = interval(RETRY_EVERY);
+    let done_file = Path::new(paths::CONTROL).join("tasks-done");
+    let mut done: u64 = std::fs::read_to_string(&done_file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    loop {
+        let admin = states.borrow_and_update().admin.clone();
+        let due: Vec<_> = admin.tasks.iter().filter(|t| t.id > done).cloned().collect();
+        let development = admin.development.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut last = None;
+            for task in due {
+                let (path, body) = match &task.work {
+                    Work::Purge { purge } => ("/cache/purge", purge.to_string()),
+                    Work::Lift { ip, network } => ("/bans/lift", serde_json::json!({ "ip": ip, "network": network }).to_string()),
+                };
+                match crate::admin::send("POST", path, &body) {
+                    Ok(_) => last = Some(task.id),
+                    Err(e) => {
+                        log::warn!("task {}: {e}", task.id);
+                        break;
+                    }
+                }
+            }
+            if let Err(e) = keep_development(&development) {
+                log::warn!("development mode: {e}");
+            }
+            last
+        })
+        .await;
+        if let Ok(Some(last)) = outcome {
+            done = last;
+            if let Err(e) = waf_control::write_file(&done_file, done.to_string().as_bytes()) {
+                log::warn!("{}: {e}", done_file.display());
+            }
+        }
+        tokio::select! {
+            changed = states.changed() => if changed.is_err() { return },
+            _ = every.tick() => {}
+        }
+    }
+}
+
+/// Puts this server's proxy in development mode for the sites the fleet
+/// has in it, and out of it for the rest.
+fn keep_development(wanted: &BTreeMap<String, waf_control::admin::Development>) -> Result<(), String> {
+    let now = now();
+    let on: serde_json::Value = serde_json::from_str(&crate::admin::request("GET", "/cache/development")?).map_err(|e| e.to_string())?;
+    let on: Vec<&str> = on["sites"].as_array().into_iter().flatten().filter_map(|s| s["site"].as_str()).collect();
+    let set = |site: &str, minutes: u64| crate::admin::send("POST", "/cache/development", &serde_json::json!({ "site": site, "minutes": minutes }).to_string()).map(drop);
+    for (site, dev) in wanted.iter().filter(|(_, d)| d.until > now) {
+        set(site, (dev.until - now).div_ceil(60).min(1440))?;
+    }
+    for site in on.iter().filter(|s| !wanted.get(**s).is_some_and(|d| d.until > now)) {
+        set(site, 0)?;
+    }
+    Ok(())
 }
 
 async fn answer(node: Arc<Node>) -> Result<(), String> {

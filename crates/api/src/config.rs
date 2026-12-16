@@ -15,9 +15,38 @@ use waf_control::admin::Scope;
 use waf_control::{hex, Change, Doc, Version};
 
 fn listing(doc: &Doc) -> Value {
-    let files: serde_json::Map<String, Value> =
-        doc.files.iter().map(|(name, body)| (name.clone(), json!({ "size": body.len(), "sha256": crate::crypto::hex(&Sha256::digest(body)) }))).collect();
+    let files: serde_json::Map<String, Value> = doc
+        .files
+        .iter()
+        .map(|(name, body)| (name.clone(), json!({ "size": body.len(), "sha256": crate::crypto::hex(&Sha256::digest(body)), "certificate": certificate(body) })))
+        .collect();
     json!({ "settings": doc.yaml, "rules": doc.rules, "files": files })
+}
+
+/// What a PEM file's first certificate says of itself: whom it is for, who
+/// signed it, the names it covers and until when.
+fn certificate(pem: &[u8]) -> Option<Value> {
+    use x509_parser::prelude::*;
+    let (_, pem) = parse_x509_pem(pem).ok()?;
+    if pem.label != "CERTIFICATE" {
+        return None;
+    }
+    let cert = pem.parse_x509().ok()?;
+    let first = |name: &X509Name| name.iter_common_name().next().and_then(|cn| cn.as_str().ok()).map(str::to_string);
+    let names: Vec<String> = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|san| san.value.general_names.iter().filter_map(|n| if let GeneralName::DNSName(dns) = n { Some(dns.to_string()) } else { None }).collect())
+        .unwrap_or_default();
+    let issuer = first(cert.issuer()).or_else(|| cert.issuer().iter_organization().next().and_then(|o| o.as_str().ok()).map(str::to_string));
+    Some(json!({
+        "subject": first(cert.subject()),
+        "issuer": issuer,
+        "names": names,
+        "not_before": cert.validity().not_before.timestamp(),
+        "not_after": cert.validity().not_after.timestamp(),
+    }))
 }
 
 fn shown(version: &Version) -> Value {
@@ -86,6 +115,32 @@ pub async fn put_settings(State(api): State<Api>, caller: Caller, headers: Heade
 pub async fn put_rules(State(api): State<Api>, caller: Caller, headers: HeaderMap, Json(body): Json<Text>) -> Answer {
     caller.need(Scope::Rules)?;
     change(&api, &caller, &headers, body.message, |doc| doc.rules = body.text).await
+}
+
+/// The settings, the rules or both, saved as one version.
+#[derive(Deserialize)]
+pub struct Both {
+    settings: Option<String>,
+    rules: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+pub async fn put_both(State(api): State<Api>, caller: Caller, headers: HeaderMap, Json(body): Json<Both>) -> Answer {
+    if body.settings.is_none() && body.rules.is_none() {
+        return Err(Fail::bad("give settings, rules or both"));
+    }
+    if body.settings.is_some() {
+        caller.need(Scope::Config)?;
+    }
+    if body.rules.is_some() {
+        caller.need(Scope::Rules)?;
+    }
+    change(&api, &caller, &headers, body.message, |doc| {
+        doc.yaml = body.settings.unwrap_or(std::mem::take(&mut doc.yaml));
+        doc.rules = body.rules.unwrap_or(std::mem::take(&mut doc.rules));
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -180,12 +235,23 @@ pub async fn fleet(State(api): State<Api>, caller: Caller) -> Answer {
         .await
         .into_iter()
         .map(|(id, answer)| match answer {
-            Ok(peer) => json!({ "id": hex(id), "reachable": true, "release": peer.release, "applied": peer.applied, "error": peer.error }),
+            Ok(peer) => json!({ "id": hex(id), "name": peer.name, "reachable": true, "release": peer.release, "applied": peer.applied, "error": peer.error }),
             Err(e) => json!({ "id": hex(id), "reachable": false, "error": e }),
         })
         .collect();
+    let members = node.members();
+    let address = |id: u64| members.get(&id).map(|a| a.rsplit_once(':').map_or(a.as_str(), |(ip, _)| ip).to_string());
+    let others: Vec<Value> = others
+        .into_iter()
+        .map(|mut other| {
+            let id = other["id"].as_str().and_then(|id| u64::from_str_radix(id, 16).ok()).unwrap_or_default();
+            other["address"] = address(id).into();
+            other
+        })
+        .collect();
+    let mine = node.advertise().rsplit_once(':').map_or(node.advertise(), |(ip, _)| ip).to_string();
     ok(json!({
-        "server": { "id": hex(status.id), "name": api.0.host.name(), "release": api.0.host.release() },
+        "server": { "id": hex(status.id), "name": api.0.host.name(), "release": api.0.host.release(), "address": mine, "applied": node.reported().applied, "error": node.reported().error },
         "leader": status.leader.map(hex),
         "voters": status.voters.into_iter().map(hex).collect::<Vec<_>>(),
         "learners": status.learners.into_iter().map(hex).collect::<Vec<_>>(),
@@ -217,4 +283,23 @@ pub async fn audit(State(api): State<Api>, caller: Caller, Query(page): Query<Pa
         .take(limit)
         .collect();
     ok(json!(entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_says_whom_it_is_for_and_until_when() {
+        let mut params = rcgen::CertificateParams::new(vec!["example.com".into(), "*.example.com".into()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "example.com");
+        params.not_after = rcgen::date_time_ymd(2030, 1, 2);
+        let cert = params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
+        let shown = certificate(cert.pem().as_bytes()).unwrap();
+        assert_eq!(shown["subject"], "example.com");
+        assert_eq!(shown["names"], json!(["example.com", "*.example.com"]));
+        assert_eq!(shown["not_after"], 1_893_542_400);
+        assert!(certificate(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n").is_none());
+        assert!(certificate(b"not a pem").is_none());
+    }
 }

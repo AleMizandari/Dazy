@@ -44,6 +44,9 @@ const ADD: Duration = Duration::from_secs(10);
 /// What an agent reports of itself to the others.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerStatus {
+    /// The server's host name.
+    #[serde(default)]
+    pub name: String,
     pub release: String,
     /// The version this server runs.
     pub applied: u64,
@@ -197,6 +200,21 @@ impl Node {
 
     pub fn watch(&self) -> watch::Receiver<State> {
         self.machine.watch()
+    }
+
+    /// The other servers, and where their agents listen.
+    pub fn members(&self) -> BTreeMap<u64, String> {
+        self.members.all()
+    }
+
+    /// Where the others reach this server's agent.
+    pub fn advertise(&self) -> &str {
+        &self.advertise
+    }
+
+    /// What this server last reported of itself.
+    pub fn reported(&self) -> PeerStatus {
+        self.status.borrow().clone()
     }
 
     pub fn report(&self, status: PeerStatus) {

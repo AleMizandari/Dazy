@@ -147,7 +147,7 @@ fn live_files() -> BTreeMap<String, Vec<u8>> {
 /// Puts the current version in place, if it is newer than the one here and this server's proxy takes it.
 pub fn apply(state: &State) -> PeerStatus {
     let release = serving().map(|r| r.id).unwrap_or_default();
-    let status = |applied, error| PeerStatus { release: release.clone(), applied, error };
+    let status = |applied, error| PeerStatus { name: crate::agent::host(), release: release.clone(), applied, error };
     let Some(current) = state.current() else { return status(applied(), None) };
     if current.version <= applied() {
         return status(applied(), None);
