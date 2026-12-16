@@ -26,7 +26,9 @@ dashboard:
   address in that server's own `dashboard_listen` (in `/etc/dazy/waf.yaml`),
   such as an address on a private network or VPN, and serves nothing else
   there. The public listeners neither answer for it nor show its
-  certificate. Use a port above 1023.
+  certificate. Use a port above 1023, and reach it by a host name (a DNS or
+  hosts-file entry for the private address): passkeys do not work at an IP
+  address.
 
 Either way the proxy is in front: the agent, which runs the API, listens on
 `127.0.0.1:7702` only, and the shield and its bans apply to whoever comes. The

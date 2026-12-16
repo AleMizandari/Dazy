@@ -19,8 +19,25 @@ const CHALLENGE: u64 = 5 * 60;
 fn webauthn(headers: &HeaderMap) -> Result<Webauthn, Fail> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).ok_or_else(|| Fail::bad("no Host header"))?;
     let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+    if name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
+        return Err(Fail::bad(format!("passkeys belong to a host name, and this page was reached at the address {name}: open the dashboard by its name")));
+    }
     let origin = Url::parse(&format!("https://{host}")).map_err(|e| Fail::bad(e.to_string()))?;
     WebauthnBuilder::new(name, &origin).and_then(|b| b.rp_name("Dazy").build()).map_err(|e| Fail::bad(format!("passkeys: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passkeys_need_a_host_name() {
+        let at = |host: &str| webauthn(&HeaderMap::from_iter([(header::HOST, host.parse().unwrap())]));
+        assert!(at("dash.example.com").is_ok() && at("localhost:5173").is_ok());
+        for address in ["10.0.0.5:8443", "127.0.0.1", "[::1]:443"] {
+            assert!(at(address).err().unwrap().1.contains("host name"), "{address}");
+        }
+    }
 }
 
 fn user_id(name: &str) -> Uuid {

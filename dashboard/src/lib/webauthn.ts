@@ -12,7 +12,10 @@ const encode = (b: ArrayBuffer): string =>
     .replace(/\//g, "_")
     .replace(/=+$/, "");
 
-export const supported = () => typeof window.PublicKeyCredential === "function";
+/// Passkeys belong to a host name: a page reached at an IP address cannot use them.
+const byAddress = () => /^[\d.]+$|^\[.*\]$/.test(location.hostname);
+
+export const supported = () => typeof window.PublicKeyCredential === "function" && !byAddress();
 
 /// Makes a passkey from the server's `options` (a CreationChallengeResponse).
 export async function create(options: any): Promise<any> {
