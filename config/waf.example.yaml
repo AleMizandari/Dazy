@@ -209,6 +209,8 @@ shield:
     ceiling: 5000                     #   or past this, whatever the usual level
     tighten_factor: 4                 # limits divided by this during an attack, and
                                       # visitors without a challenge pass are challenged
+    challenge: true                   # false: no challenge during an attack, only the
+                                      # tightened limits and the heavy hitters' throttling
     patience: { per_sec: 0.5, burst: 30 }   # refusals an address may be given during an
                                       # attack without passing the check; past that,
                                       # it is banned
@@ -216,6 +218,7 @@ shield:
     enabled: true                     # path or network carrying most of the surge is
                                       # throttled by itself: botnets on many addresses
   cache_misses:                       # cache busting: `?x=<random>` so nothing is a hit
+    enabled: true
     per_ip: { per_sec: 10, burst: 100 }   # misses on what should be cached, per address
     path_misses: 300                  # misses with a query on one path, all addresses
     window_secs: 10                   # together, that put the path under guard: then
@@ -318,7 +321,7 @@ cache:
 
 # The dashboard and its API (docs/api.md): `public`, served by every server's
 # proxy at `host`, outside the rules; or `private`, served by each server's
-# agent at its own `dashboard_listen`. Shared, and changed with the API's
+# proxy on a listener of its own at `dashboard_listen`, and nowhere else. Shared, and changed with the API's
 # PUT /dashboard, which undoes a change not confirmed within two minutes.
 # dashboard:
 #   mode: public

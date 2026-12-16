@@ -22,10 +22,14 @@ dashboard:
   behind the shield. The rules and content inspection leave it alone, so that
   no rule can keep the fleet's owners out. Point `host` at the servers as you
   would a site.
-- **Private:** only each server's agent serves it, at the address in that
-  server's own `dashboard_listen` (in `/etc/dazy/waf.yaml`), such as an
-  address on a private network or VPN. Nothing about it is on the public
-  address. Use a port above 1023.
+- **Private:** each server's proxy serves it on a listener of its own, at the
+  address in that server's own `dashboard_listen` (in `/etc/dazy/waf.yaml`),
+  such as an address on a private network or VPN, and serves nothing else
+  there. The public listeners neither answer for it nor show its
+  certificate. Use a port above 1023.
+
+Either way the proxy is in front: the agent, which runs the API, listens on
+`127.0.0.1:7702` only, and the shield and its bans apply to whoever comes.
 
 `PUT /dashboard` changes it, as an owner. The new way and the old both work
 for two minutes; `POST /dashboard/confirm`, sent through the new way, keeps
@@ -108,6 +112,18 @@ key cannot make keys, or do what needs confirming.
 | `GET`, `POST /users`; `PUT /users/{name}/role`; `POST /users/{name}/reset`, `/users/{name}/unlock`; `DELETE /users/{name}` | users |
 | `GET`, `POST /keys`; `DELETE /keys/{id}` | API keys |
 | `GET /audit?limit=&before=&actor=&action=` | the audit log, newest first |
+| `PUT /config` `{ settings, rules, message }` | settings and rules saved as one version |
+| `GET /me/sessions`; `DELETE /me/sessions/{id}` | one's own sessions, and ending one |
+| `POST /dashboard/undo` | goes back to the way in before a change, at once |
+| `GET /bans`; `POST /bans/lift` `{ ip, network }` | bans in force, why, by which server, for how long; lifting one on every server |
+| `GET /origins` | each site's origins and whether their health checks pass, as this server sees them |
+| `POST /cache/purge` `{ site, everything \| urls \| prefix \| tags }` | empties a site's cache on every server |
+| `GET`, `PUT /cache/development` `{ site, on }` | sites whose requests skip the cache, for three hours |
+
+A purge, a lifted ban and development mode reach every server through the
+shared state: a server that was away catches up when it is back. `GET /config`
+describes each shared file that is a certificate: whom it is for, its names,
+its issuer and until when.
 
 A change to the configuration names the version it starts from in
 `If-Match`, as `GET /config`'s `ETag` gives it: if another was saved since,
