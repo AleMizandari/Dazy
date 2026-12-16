@@ -1,7 +1,7 @@
 use crate::actions::{Action, Policy};
 use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
-use crate::hostmap::{strip_port, HostMap};
+use crate::hostmap::strip_port;
 use crate::inject::{self, Csp, Injector};
 use crate::tls::Connection;
 use crate::uploads::{Refused, Upload, Uploads};
@@ -34,9 +34,9 @@ use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, S
 use waf_stats::Stats;
 
 pub struct Site {
-    /// Its first host name.
+    /// Its name: its first host unless it has one.
     pub name: String,
-    pub lb: Balancer,
+    pub lb: Arc<Balancer>,
     pub upstream_tls: bool,
     pub upstream_sni: String,
     pub force_https: bool,
@@ -63,8 +63,8 @@ pub struct DashboardAccess {
 }
 
 pub struct WafProxy {
-    pub sites: HostMap<Arc<Site>>,
-    pub default_site: Option<Arc<Site>>,
+    /// The sites, swapped as a whole when they change.
+    pub routes: crate::routes::Live,
     pub limits: Limits,
     pub upstream: UpstreamDefaults,
     pub access_log: bool,
@@ -566,7 +566,7 @@ impl WafProxy {
     fn count(&self, session: &Session, ctx: &Ctx, stats: &Stats) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let tls = is_tls(session);
         let behaviour = ctx
@@ -617,7 +617,7 @@ impl WafProxy {
     fn record(&self, session: &Session, e: Option<&Error>, ctx: &Ctx, events: &waf_events::Events) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let header = |name: http::HeaderName| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
         // put together only for the few requests that have them
@@ -1271,11 +1271,10 @@ impl ProxyHttp for WafProxy {
         let req = session.req_header();
         let host = request_host(req).map(str::to_string);
         // Unknown hosts are refused further down, after the rules have seen them
-        let site = host
-            .as_deref()
-            .and_then(|h| self.sites.get(h))
-            .or(self.default_site.as_ref())
-            .cloned();
+        let routes = self.routes.load();
+        let site = host.as_deref().and_then(|h| routes.sites.get(h)).or(routes.default_site.as_ref()).cloned();
+        drop(routes);
+        ctx.routed = site.clone();
         // `dashboard_listen` serves the dashboard and nothing else, and the
         // public listeners serve it only while it is public
         let local = session.server_addr().and_then(|a| a.as_inet()).copied();
@@ -1303,7 +1302,6 @@ impl ProxyHttp for WafProxy {
         }
         let paused = site.as_ref().is_some_and(|s| s.paused);
         ctx.unruled |= paused;
-        ctx.routed = site.clone();
         let req = session.req_header();
         let is_api = site.as_ref().is_some_and(|s| s.api.covers(&waf_rules::normal::path(req.uri.path())));
 

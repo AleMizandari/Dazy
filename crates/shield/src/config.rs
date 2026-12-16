@@ -356,7 +356,8 @@ pub struct CapacityConfig {
     /// Bans, kept apart so a flood of new addresses cannot evict them.
     pub bans: usize,
     /// Sites tracked for attack detection; requests for further site names only count
-    /// globally. Pass the configured site name, not the raw Host header.
+    /// globally. Pass the configured site name, not the raw Host header. The
+    /// proxy raises it to twice its sites and more, so every site has its own.
     pub sites: usize,
     /// Paths tracked for cache busting.
     pub paths: usize,

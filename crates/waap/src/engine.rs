@@ -62,7 +62,7 @@ const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
 
 /// One place where findings are to be ignored, fully or in part. Every condition
 /// that is set has to hold.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Exception {
     /// Request path starts with this.
@@ -76,7 +76,7 @@ pub struct Exception {
 }
 
 /// How detection is adjusted for a deployment.
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tuning {
     /// Kinds of attack that are not reported, by the model's names ("SQL Injection", ...).

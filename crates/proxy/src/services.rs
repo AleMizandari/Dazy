@@ -1,59 +1,11 @@
 //! Background jobs that run beside the proxy.
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use log::{info, warn};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use crate::actions::Policy;
-
-pub fn modified(path: &str) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Picks up edits to the rules file without a restart.
-pub struct RulesReloader {
-    pub path: String,
-    pub interval: Duration,
-    pub policy: Arc<ArcSwap<Policy>>,
-    /// What the sites' settings make of rules, which the file adds to.
-    pub made: Arc<Vec<crate::actions::SiteMade>>,
-    /// Modification time of the version currently loaded.
-    pub loaded: Option<SystemTime>,
-    /// The challenge action cannot work without the sensor.
-    pub sensor_enabled: bool,
-}
-
-#[async_trait]
-impl BackgroundService for RulesReloader {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut loaded = self.loaded;
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(self.interval) => {}
-                _ = shutdown.changed() => return,
-            }
-            let now = modified(&self.path);
-            if now == loaded {
-                continue;
-            }
-            // Remember the attempt either way, so a broken file is reported once, not every tick
-            loaded = now;
-            match Policy::load(Some(&self.path), &self.made) {
-                Ok(policy) => {
-                    if policy.uses_challenge() && !self.sensor_enabled {
-                        warn!("rules use the challenge action but the sensor is off: those requests are refused");
-                    }
-                    info!("rules reloaded: {} active", policy.len());
-                    self.policy.store(Arc::new(policy));
-                }
-                Err(e) => warn!("rules not reloaded, keeping the previous set: {e}"),
-            }
-        }
-    }
-}
 
 /// Keeps content inspection's learning going: closes its time windows and
 /// writes what was learned to disk.
@@ -93,8 +45,8 @@ impl BackgroundService for WaapLearning {
 /// attack ends.
 pub struct ShieldTicker {
     pub shield: Arc<waf_shield::Shield>,
-    /// Site names, to report on each.
-    pub sites: Vec<String>,
+    /// The sites, to report on each.
+    pub routes: crate::routes::Live,
 }
 
 impl ShieldTicker {
@@ -126,7 +78,7 @@ impl ShieldTicker {
 impl BackgroundService for ShieldTicker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let mut all = None;
-        let mut sites = vec![None; self.sites.len()];
+        let mut sites: std::collections::HashMap<String, Option<std::time::Instant>> = Default::default();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -134,8 +86,10 @@ impl BackgroundService for ShieldTicker {
             }
             self.shield.tick(std::time::Instant::now());
             self.report(None, &mut all);
-            for (site, was) in self.sites.iter().zip(sites.iter_mut()) {
-                self.report(Some(site), was);
+            let routes = self.routes.load();
+            sites.retain(|name, _| routes.named.iter().any(|s| &s.name == name));
+            for site in &routes.named {
+                self.report(Some(&site.name), sites.entry(site.name.clone()).or_default());
             }
         }
     }
@@ -274,8 +228,8 @@ impl BackgroundService for EventsWatch {
 pub struct StatsWriter {
     pub stats: Arc<waf_stats::Stats>,
     pub shield: Option<Arc<waf_shield::Shield>>,
-    /// Site names, for the shield's state of each.
-    pub sites: Vec<String>,
+    /// The sites, for the shield's state of each.
+    pub routes: crate::routes::Live,
 }
 
 /// Values per breakdown in the file.
@@ -306,9 +260,9 @@ impl StatsWriter {
             if let Some(all) = shield_state(s, None) {
                 shield.insert("(all)".into(), all);
             }
-            for site in &self.sites {
-                if let Some(state) = shield_state(s, Some(site)) {
-                    shield.insert(site.clone(), state);
+            for site in &self.routes.load().named {
+                if let Some(state) = shield_state(s, Some(&site.name)) {
+                    shield.insert(site.name.clone(), state);
                 }
             }
         }

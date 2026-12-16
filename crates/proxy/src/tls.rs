@@ -165,7 +165,7 @@ static INFO_INDEX: LazyLock<InfoIndex> =
 pub struct HandshakeGuard {
     pub shield: Option<Arc<Shield>>,
     /// Site name by host, for the SNI.
-    pub sites: HostMap<String>,
+    pub routes: crate::routes::Live,
     pub stats: Option<Arc<Stats>>,
 }
 
@@ -176,7 +176,8 @@ impl HandshakeGuard {
         };
         let sni = hello.servername(NameType::HOST_NAME);
         debug!("client hello: ja4={} ja3={} sni={}", info.ja4, info.ja3, sni.unwrap_or("-"));
-        let site = sni.and_then(|name| self.sites.get(name)).map(String::as_str);
+        let routes = self.routes.load();
+        let site = sni.and_then(|name| routes.hosts.get(name)).map(String::as_str);
         if let Some(shield) = &self.shield {
             let handshake = Handshake {
                 site,
@@ -241,12 +242,18 @@ pub struct CertStore {
     pub fallback: Arc<CertKey>,
 }
 
-pub struct SniResolver(pub Arc<CertStore>);
+/// Picks the certificate by the SNI, from the sites as they are now: the
+/// public listeners', or with `private` the dashboard's on `dashboard_listen`.
+pub struct SniResolver {
+    pub routes: crate::routes::Live,
+    pub private: bool,
+}
 
 #[async_trait]
 impl TlsAccept for SniResolver {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
-        let store = &self.0;
+        let routes = self.routes.load();
+        let Some(store) = (if self.private { &routes.private_certs } else { &routes.certs }) else { return };
         let ck = ssl
             .servername(NameType::HOST_NAME)
             .and_then(|name| store.by_host.get(name))

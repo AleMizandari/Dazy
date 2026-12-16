@@ -2,7 +2,9 @@
 //! judges what a request contains; this decides what to do about it.
 
 use serde::Deserialize;
+use arc_swap::ArcSwap;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use waf_waap::engine::{self, Exception, Hit, Inspector, Learning, Origin, Part, Tuning};
@@ -320,8 +322,9 @@ impl From<Hit> for Verdict {
 
 /// How one site's requests are inspected: the `waap` section, with what the
 /// site sets differently.
+#[derive(Clone, Copy)]
 pub struct SiteInspection {
-    tuning: Tuning,
+    tuning: &'static Tuning,
     sensitivity: Sensitivity,
     pub max_body_bytes: usize,
     pub beyond_limit: BeyondLimit,
@@ -338,16 +341,41 @@ impl SiteInspection {
     }
 }
 
+/// Each distinct tuning, kept for the life of the process: an inspection that
+/// reads a body as it arrives holds on to its tuning past any reload. Sites
+/// change their tuning seldom, and each is a few lists.
+fn intern(tuning: Tuning) -> &'static Tuning {
+    static KEPT: Mutex<Vec<&'static Tuning>> = Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = kept.iter().find(|t| ***t == tuning) {
+        return known;
+    }
+    let leaked: &'static Tuning = Box::leak(Box::new(tuning));
+    kept.push(leaked);
+    leaked
+}
+
+/// What the sites learn from their own traffic. A site's state is made with
+/// its first inspected request: it holds a copy of the model's score tables,
+/// a few megabytes, which sites without traffic need not have.
+struct Learner {
+    window_minutes: u64,
+    trusted_sources: Option<waf_waap::indicators::trusted_sources::TrustedSourcesPolicy>,
+    sites: ArcSwap<HashMap<String, Arc<Learning>>>,
+    /// What was saved for sites not inspected since the start.
+    saved: Mutex<serde_json::Map<String, serde_json::Value>>,
+}
+
 pub struct Waap {
     model: Model,
+    cfg: WaapConfig,
     /// Requests of no site.
     fleet: SiteInspection,
-    /// By site name.
-    sites: HashMap<String, SiteInspection>,
+    /// By site name; swapped when the sites change.
+    sites: ArcSwap<HashMap<String, SiteInspection>>,
     pub mode: Mode,
     pub time: TimeConfig,
-    /// What each site has learned, by site name. Empty when learning is off.
-    learning: HashMap<String, Learning>,
+    learner: Option<Learner>,
     state_file: Option<String>,
     budget: BudgetConfig,
     spent: PerSecond,
@@ -369,62 +397,37 @@ impl Waap {
             (Engine::Trees, None) => return Err("waap.engine is trees: set waap.trees to the trees' file".into()),
             (Engine::Scores, _) => {}
         }
-        let inspection = |own: &crate::site::SiteWaap| {
-            let tuning = Tuning {
-                disabled_attack_types: own.disabled_attack_types.as_ref().unwrap_or(&cfg.disabled_attack_types).iter().cloned().collect(),
-                disabled_indicators: own.disabled_indicators.as_ref().unwrap_or(&cfg.disabled_indicators).iter().cloned().collect(),
-                exceptions: own.exceptions.clone().unwrap_or_else(|| cfg.exceptions.clone()),
-                monitoring: own.monitoring.as_ref().unwrap_or(&cfg.monitoring).iter().cloned().collect(),
-            };
-            tuning.check(&model)?;
-            Ok::<_, String>(SiteInspection {
-                tuning,
-                sensitivity: own.sensitivity.unwrap_or(cfg.sensitivity),
-                max_body_bytes: own.max_body_bytes.unwrap_or(cfg.max_body_bytes),
-                beyond_limit: own.beyond_limit.unwrap_or(cfg.beyond_limit),
-            })
-        };
-        let fleet = inspection(&Default::default()).map_err(|e| format!("waap: {e}"))?;
-        let mut by_site = HashMap::new();
-        for (site, own) in sites {
-            by_site.insert(site.clone(), inspection(own).map_err(|e| format!("site {site}: waap: {e}"))?);
-        }
-
-        let mut learning = HashMap::new();
-        if cfg.learning.enabled {
-            if cfg.learning.window_minutes == 0 {
-                return Err("waap.learning.window_minutes must be at least 1".into());
-            }
-            let saved: serde_json::Value = match &cfg.learning.state_file {
-                Some(path) => match std::fs::read_to_string(path) {
-                    Ok(text) => serde_json::from_str(&text).map_err(|e| format!("waap.learning.state_file {path}: {e}"))?,
-                    // nothing learned yet
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
-                    Err(e) => return Err(format!("waap.learning.state_file {path}: {e}")),
-                },
-                None => serde_json::Value::Null,
-            };
-            let trusted_sources = cfg.learning.trusted_sources.as_ref().map(trusted_policy).transpose()?;
-            for site in sites.iter().map(|(name, _)| name) {
-                let config = waf_waap::indicators::Config {
-                    interval_minutes: cfg.learning.window_minutes,
-                    trusted_sources: trusted_sources.clone(),
-                    ..Default::default()
-                };
-                let state = Learning::new(&model, config).map_err(|e| format!("waap.learning: {e}"))?;
-                if let Some(saved) = saved.get(site) {
-                    state.load(saved).map_err(|e| format!("waap.learning.state_file, site {site}: {e}"))?;
+        let learner = match cfg.learning.enabled {
+            false => None,
+            true => {
+                if cfg.learning.window_minutes == 0 {
+                    return Err("waap.learning.window_minutes must be at least 1".into());
                 }
-                learning.insert(site.clone(), state);
+                let saved = match &cfg.learning.state_file {
+                    Some(path) => match std::fs::read_to_string(path) {
+                        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("waap.learning.state_file {path}: {e}"))?,
+                        // nothing learned yet
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+                        Err(e) => return Err(format!("waap.learning.state_file {path}: {e}")),
+                    },
+                    None => serde_json::Map::new(),
+                };
+                Some(Learner {
+                    window_minutes: cfg.learning.window_minutes,
+                    trusted_sources: cfg.learning.trusted_sources.as_ref().map(trusted_policy).transpose()?,
+                    sites: ArcSwap::default(),
+                    saved: Mutex::new(saved),
+                })
             }
-        }
-        Ok(Self {
+        };
+        let mut waap = Self {
+            fleet: SiteInspection { tuning: intern(Tuning::default()), sensitivity: cfg.sensitivity, max_body_bytes: cfg.max_body_bytes, beyond_limit: cfg.beyond_limit },
             model,
-            fleet,
-            sites: by_site,
+            cfg: cfg.clone(),
+            sites: ArcSwap::default(),
             mode: cfg.mode,
             time: cfg.time.clone(),
-            learning,
+            learner,
             state_file: cfg.learning.state_file.clone(),
             budget: cfg.budget.clone(),
             spent: PerSecond::default(),
@@ -432,7 +435,70 @@ impl Waap {
             started: std::time::Instant::now(),
             source_identifiers: waf_waap::source_id::SourceIdentifiers::new(&cfg.learning.source_identifiers)
                 .map_err(|e| format!("waap.learning.source_identifiers: {e}"))?,
+        };
+        waap.fleet = waap.inspection(&Default::default()).map_err(|e| format!("waap: {e}"))?;
+        waap.set_sites(waap.inspections(sites)?);
+        Ok(waap)
+    }
+
+    fn inspection(&self, own: &crate::site::SiteWaap) -> Result<SiteInspection, String> {
+        let cfg = &self.cfg;
+        let tuning = Tuning {
+            disabled_attack_types: own.disabled_attack_types.as_ref().unwrap_or(&cfg.disabled_attack_types).iter().cloned().collect(),
+            disabled_indicators: own.disabled_indicators.as_ref().unwrap_or(&cfg.disabled_indicators).iter().cloned().collect(),
+            exceptions: own.exceptions.clone().unwrap_or_else(|| cfg.exceptions.clone()),
+            monitoring: own.monitoring.as_ref().unwrap_or(&cfg.monitoring).iter().cloned().collect(),
+        };
+        tuning.check(&self.model)?;
+        Ok(SiteInspection {
+            tuning: intern(tuning),
+            sensitivity: own.sensitivity.unwrap_or(cfg.sensitivity),
+            max_body_bytes: own.max_body_bytes.unwrap_or(cfg.max_body_bytes),
+            beyond_limit: own.beyond_limit.unwrap_or(cfg.beyond_limit),
         })
+    }
+
+    /// How each of `sites` is inspected, checked against the model.
+    pub fn inspections(&self, sites: &[(String, crate::site::SiteWaap)]) -> Result<HashMap<String, SiteInspection>, String> {
+        sites.iter().map(|(site, own)| Ok((site.clone(), self.inspection(own).map_err(|e| format!("site {site}: waap: {e}"))?))).collect()
+    }
+
+    /// The sites from now on. What sites that are gone had learned goes with them.
+    pub fn set_sites(&self, sites: HashMap<String, SiteInspection>) {
+        if let Some(learner) = &self.learner {
+            learner.saved.lock().unwrap_or_else(|e| e.into_inner()).retain(|site, _| sites.contains_key(site));
+            let kept: HashMap<String, Arc<Learning>> = learner.sites.load().iter().filter(|(site, _)| sites.contains_key(*site)).map(|(s, l)| (s.clone(), l.clone())).collect();
+            learner.sites.store(Arc::new(kept));
+        }
+        self.sites.store(Arc::new(sites));
+    }
+
+    /// What `site` has learned, made with its first inspected request.
+    fn learned(&self, site: &str) -> Option<Arc<Learning>> {
+        let learner = self.learner.as_ref()?;
+        if let Some(known) = learner.sites.load().get(site) {
+            return Some(known.clone());
+        }
+        if !self.sites.load().contains_key(site) {
+            return None;
+        }
+        // the saved state is taken under its lock, so a site is made once
+        let mut saved = learner.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = learner.sites.load().get(site) {
+            return Some(known.clone());
+        }
+        let config = waf_waap::indicators::Config { interval_minutes: learner.window_minutes, trusted_sources: learner.trusted_sources.clone(), ..Default::default() };
+        let state = Learning::new(&self.model, config).ok()?;
+        if let Some(before) = saved.remove(site) {
+            if let Err(e) = state.load(&before) {
+                log::warn!("content inspection: what {site} had learned is not read again: {e}");
+            }
+        }
+        let state = Arc::new(state);
+        let mut sites = HashMap::clone(&learner.sites.load());
+        sites.insert(site.to_string(), state.clone());
+        learner.sites.store(Arc::new(sites));
+        Some(state)
     }
 
     /// Decides whether a request is inspected. `bot_score` is the request's bot
@@ -471,12 +537,13 @@ impl Waap {
     }
 
     pub fn learns(&self) -> bool {
-        !self.learning.is_empty()
+        self.learner.is_some()
     }
 
     /// Closes learning windows that are due. True if any site closed one.
     pub fn tick(&self, since_start: Duration) -> bool {
-        self.learning.values().fold(false, |closed, site| site.tick(since_start) | closed)
+        let Some(learner) = &self.learner else { return false };
+        learner.sites.load().values().fold(false, |closed, site| site.tick(since_start) | closed)
     }
 
     /// Writes what was learned to the state file, if one is configured.
@@ -484,7 +551,9 @@ impl Waap {
         let Some(path) = &self.state_file else {
             return Ok(());
         };
-        let state: serde_json::Map<String, serde_json::Value> = self.learning.iter().map(|(site, learned)| (site.clone(), learned.save())).collect();
+        let Some(learner) = &self.learner else { return Ok(()) };
+        let mut state = learner.saved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        state.extend(learner.sites.load().iter().map(|(site, learned)| (site.clone(), learned.save())));
         // written beside the file and moved over it, so a crash never leaves half a file
         let partial = format!("{path}.tmp");
         std::fs::write(&partial, serde_json::Value::Object(state).to_string()).map_err(|e| format!("write {partial}: {e}"))?;
@@ -496,13 +565,13 @@ impl Waap {
     }
 
     /// How `site`'s requests are inspected.
-    pub fn of(&self, site: &str) -> &SiteInspection {
-        self.sites.get(site).unwrap_or(&self.fleet)
+    pub fn of(&self, site: &str) -> SiteInspection {
+        self.sites.load().get(site).copied().unwrap_or(self.fleet)
     }
 
     /// The URL, headers and cookies.
     pub fn inspect_head<'h>(&self, origin: &Origin, headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone) -> Option<Verdict> {
-        engine::inspect(&self.model, &self.of(origin.site).tuning, self.learning.get(origin.site), origin, Part::Head { headers }).map(Verdict::from)
+        engine::inspect(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), origin, Part::Head { headers }).map(Verdict::from)
     }
 
     /// How long inspection may have spent on a request once `bytes` of its
@@ -517,7 +586,7 @@ impl Waap {
     /// learned: that needs the request's own strings, which do not outlive the
     /// call that inspects.
     pub fn body_stream(&'static self, site: &str, path: &str, content_type: Option<&[u8]>) -> BodyStream {
-        let mut inspector = Inspector::new(&self.model, &self.of(site).tuning, path);
+        let mut inspector = Inspector::new(&self.model, self.of(site).tuning, path);
         if let Some(content_type) = content_type {
             inspector.content_type(content_type);
         }
@@ -528,7 +597,7 @@ impl Waap {
     /// `origin.deadline`.
     pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> (Option<Verdict>, bool) {
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data: body };
-        let inspected = engine::inspect_part(&self.model, &self.of(origin.site).tuning, self.learning.get(origin.site), origin, part);
+        let inspected = engine::inspect_part(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), origin, part);
         (inspected.hit.map(Verdict::from), inspected.complete)
     }
 }

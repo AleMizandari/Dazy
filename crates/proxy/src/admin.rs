@@ -36,7 +36,6 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use waf_cache::{DevelopmentMode, Store};
 
-use crate::hostmap::HostMap;
 
 /// Bodies are small JSON; more than this is refused.
 const MAX_BODY: usize = 64 * 1024;
@@ -49,16 +48,14 @@ pub struct Admin {
     pub fleet: Option<waf_fleet::Fleet>,
     pub cache: Option<CacheAdmin>,
     pub shield: Option<std::sync::Arc<waf_shield::Shield>>,
-    /// Every site, by name.
-    pub sites: Vec<(String, std::sync::Arc<crate::proxy::Site>)>,
+    /// The sites as they are now.
+    pub routes: crate::routes::Live,
 }
 
 /// What the admin listener operates the cache with.
 pub struct CacheAdmin {
     pub store: &'static Store,
     pub development: &'static DevelopmentMode,
-    /// Every host, to the name of its site.
-    pub sites: HostMap<String>,
 }
 
 #[derive(Deserialize)]
@@ -240,19 +237,22 @@ impl Admin {
 
     fn origins(&self) -> Response<Vec<u8>> {
         let sites: serde_json::Map<String, serde_json::Value> = self
-            .sites
+            .routes
+            .load()
+            .named
             .iter()
-            .map(|(name, site)| {
+            .filter(|site| site.dashboard.is_none())
+            .map(|site| {
                 let origins: Vec<_> = site.lb.health().into_iter().map(|(address, weight, healthy)| json!({"address": address, "weight": weight, "healthy": healthy})).collect();
-                (name.clone(), json!(origins))
+                (site.name.clone(), json!(origins))
             })
             .collect();
         reply(StatusCode::OK, json!({"sites": sites}))
     }
 
-    fn development(cache: &CacheAdmin, names: &[&String], request: Development) -> Response<Vec<u8>> {
-        let by_name = (!request.site.is_empty()).then(|| names.iter().copied().find(|n| **n == request.site)).flatten();
-        let Some(site) = by_name.or_else(|| cache.sites.get(request.host.trim())) else {
+    fn development(cache: &CacheAdmin, routes: &crate::routes::Routes, request: Development) -> Response<Vec<u8>> {
+        let by_name = (!request.site.is_empty()).then(|| routes.named.iter().map(|s| &s.name).find(|n| **n == request.site)).flatten();
+        let Some(site) = by_name.or_else(|| routes.hosts.get(request.host.trim())) else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "no such site"}));
         };
         let length = match request.minutes {
@@ -313,7 +313,7 @@ impl ServeHttp for Admin {
                 reply(StatusCode::OK, json!({"sites": sites}))
             }
             ("POST", "/cache/development") => match json_body(session).await {
-                Ok(request) => Self::development(cache, &self.sites.iter().map(|(name, _)| name).collect::<Vec<_>>(), request),
+                Ok(request) => Self::development(cache, &self.routes.load(), request),
                 Err(refused) => *refused,
             },
             _ => reply(StatusCode::NOT_FOUND, json!({"error": "no such endpoint"})),
