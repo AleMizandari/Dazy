@@ -86,9 +86,19 @@ written over theirs. While the servers run different releases, changes are
 refused until all are upgraded.
 
 Each server puts a new version in place after checking it again with its own
-local settings: rules are swapped in the running proxy; anything else goes
-through a reload, without dropping connections. A server that cannot take a
-version keeps the one before and says why in `dazy config status`.
+local settings. The rules, the sites and the shared files are swapped in the
+running proxy, which keeps everything it holds in memory: bans, counters,
+what it learned, the cache. Anything else (the shield, content inspection's
+model, the dashboard's way in) goes through a reload, which starts a new
+process without dropping connections. A server that cannot take a version
+keeps the one before and says why in `dazy config status`.
+
+Many sites cost little: a site's origins are health-checked by one task for
+all of them, and what content inspection learns of a site is kept from its
+first inspected request on. Five hundred sites take about 100 MB beside what
+the proxy needs anyway, and each site content inspection learns from about
+3 MB more; the shared settings hold the last 100 versions, or
+fewer past 64 MB, each file kept once.
 
 Versions are agreed with Raft: one is saved once more than half of the
 servers have it, so three servers go on with one lost, five with two. With
