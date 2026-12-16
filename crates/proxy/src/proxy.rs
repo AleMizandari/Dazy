@@ -870,6 +870,10 @@ impl WafProxy {
                     let key = rl.key(&self.limiter, &policy.counters[index], &facts);
                     match self.limiter.check(key, &rl.limit) {
                         Decision::Allow => Flow::Continue,
+                        Decision::Limited { .. } if rl.log_only => {
+                            info!("rule {} would refuse: {} \"{} {}{}\" (log only)", rule.id, facts.ip, facts.method, facts.host, facts.uri);
+                            Flow::Continue
+                        }
                         Decision::Limited { retry_after } => {
                             outcome = Some(Outcome::Refuse("rate-limited", rl.status, String::new(), Some(retry_after)));
                             Flow::Stop

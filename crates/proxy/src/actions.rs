@@ -290,6 +290,8 @@ pub struct RateLimit {
     by: Vec<By>,
     /// Response status when over the limit.
     pub status: u16,
+    /// Over the limit, the request is recorded and goes on: for trying a limit out.
+    pub log_only: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -308,6 +310,9 @@ struct RateLimitParams {
     /// The response status when over the limit.
     #[serde(default = "too_many_requests")]
     status: u16,
+    /// Only record what would be refused, and let it go on: for trying a limit out.
+    #[serde(default)]
+    log_only: bool,
 }
 
 fn by_ip() -> Vec<String> {
@@ -356,6 +361,7 @@ impl RateLimit {
             },
             by,
             status: p.status,
+            log_only: p.log_only,
         })
     }
 
@@ -427,6 +433,7 @@ mod tests {
         assert!(action("allow", "{ status: 403 }").is_err());
         assert!(action("blok", "~").err().unwrap().contains("unknown action"));
         assert!(matches!(action("challenge", "~"), Ok(Action::Challenge(Mode::Managed))));
+        assert!(matches!(action("rate_limit", "{ requests: 5, period: 60, log_only: true }"), Ok(Action::RateLimit(rl)) if rl.log_only));
         assert!(matches!(action("challenge", "{ mode: interactive }"), Ok(Action::Challenge(Mode::Interactive))));
         assert!(action("challenge", "{ mode: hard }").is_err());
         assert!(action("challenge", "{ level: 1 }").is_err());
