@@ -33,6 +33,8 @@ pub enum Ask {
     Invite { name: String, role: Option<Role>, reset: bool },
     Unlock { name: String },
     Users,
+    /// Takes a server out of the fleet, on every server.
+    RemoveServer { id: String },
 }
 
 /// What the API asks of this server.
@@ -174,6 +176,11 @@ async fn operate(node: Arc<Node>) {
                 let (path, body) = match &task.work {
                     Work::Purge { purge } => ("/cache/purge", purge.to_string()),
                     Work::Lift { ip, network } => ("/bans/lift", serde_json::json!({ "ip": ip, "network": network }).to_string()),
+                    Work::Remove { id } if fleet::has_member(id) => ("/fleet/remove", serde_json::json!({ "id": id }).to_string()),
+                    Work::Remove { .. } => {
+                        last = Some(task.id);
+                        continue;
+                    }
                 };
                 match crate::admin::send("POST", path, &body) {
                     Ok(_) => last = Some(task.id),
@@ -360,6 +367,10 @@ async fn handle(node: &Node, ask: Ask, author: String) -> Answer {
         Ask::Unlock { name } => {
             admin(node, Op::Unlock { name: name.clone() }, &author, "user.unlock", &name).await?;
             Ok(serde_json::json!({ "unlocked": name }))
+        }
+        Ask::RemoveServer { id } => {
+            admin(node, Op::AddTask { work: Work::Remove { id: id.clone() } }, &author, "fleet.remove", &id).await?;
+            Ok(serde_json::json!({ "removed": id }))
         }
         Ask::Users => Ok(state
             .admin

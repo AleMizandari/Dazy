@@ -211,6 +211,8 @@ pub enum Work {
     Purge { purge: serde_json::Value },
     /// Lifts a ban.
     Lift { ip: String, network: bool },
+    /// Takes a server out of the fleet: the only way the others take it out.
+    Remove { id: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
