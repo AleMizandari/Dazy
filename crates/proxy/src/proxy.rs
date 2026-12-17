@@ -16,10 +16,10 @@ use pingora::protocols::ALPN;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
-use pingora_cache::key::HashBinary;
+use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::lock::CacheKeyLockImpl;
 use pingora_cache::{CacheKey, CacheMeta, CachePhase, RespCacheable};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
@@ -27,6 +27,7 @@ use waf_security::behaviour::{self, Behaviour, Kind};
 use waf_security::bot::{self, Verdict};
 use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
+use waf_security::packed::Packed;
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
 use waf_security::verified_bots::{Bot as NamedBot, Verification, VerifiedBots};
@@ -89,10 +90,30 @@ pub struct WafProxy {
 }
 
 /// The response cache, as the proxy uses it.
+/// 32 shards of uncacheable addresses, each kept as a 16-byte hash.
+pub type Predictor = pingora_cache::predictor::Predictor<32>;
+
+/// Whether the sensor's script went into the copy cached at an address.
+pub type TaggedPages = quick_cache::sync::Cache<u128, bool>;
+
+/// On a page from the origin with the script put in, so that a copy served
+/// from the cache is known to have it. Never sent to visitors.
+const TAGGED: &str = "x-waf-tagged";
+
+fn tagged_key(session: &Session) -> u128 {
+    u128::from_be_bytes(session.cache.cache_key().primary_bin())
+}
+
 pub struct Cache {
     pub store: &'static waf_cache::Store,
     /// Lets one request fetch a missing object while others for it wait.
     pub lock: &'static CacheKeyLockImpl,
+    /// Addresses whose last response could not be kept: their next request
+    /// goes past the cache, and past the lock, until one can be.
+    pub predictor: &'static Predictor,
+    /// Which cached pages have the script in them: a page without a `</head>`
+    /// does not, and one not known to is not counted as having been tagged.
+    pub tagged: &'static TaggedPages,
     /// Larger responses are not kept.
     pub max_object: usize,
     /// Sites whose requests go past the cache for now.
@@ -147,8 +168,6 @@ pub struct Ctx {
     injector: Option<Injector>,
     /// Compresses the response from the origin, before it is cached.
     encoder: Option<waf_cache::compress::Encoder>,
-    /// Compresses a page the sensor goes into, after the script is in.
-    page_encoder: Option<waf_cache::compress::Encoder>,
     /// The worst thing content inspection found in this request.
     waf: Option<WaapVerdict>,
     /// Refuse the request if its body turns out to be an attack.
@@ -265,12 +284,8 @@ fn accepts_gzip(session: &Session) -> bool {
         .is_some_and(|v| v.contains("gzip"))
 }
 
-fn gzip(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 2), flate2::Compression::new(3));
-    encoder.write_all(data).expect("writing to memory");
-    encoder.finish().expect("writing to memory")
-}
+/// The challenge page with its fixed text compressed once.
+static CHALLENGE_PAGE: LazyLock<Packed> = LazyLock::new(|| Packed::new(waf_security::challenge::Page::fixed()));
 
 impl WafProxy {
     /// Serves the sensor script, or takes in one of its reports.
@@ -345,9 +360,9 @@ impl WafProxy {
         }
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(script.as_bytes())
+            script.gzip()
         } else {
-            script.into_bytes()
+            script.text().into_bytes()
         };
         respond(session, 200, &headers, body.into()).await
     }
@@ -382,9 +397,9 @@ impl WafProxy {
         ];
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(script.as_bytes())
+            script.gzip()
         } else {
-            script.into_bytes()
+            script.text().into_bytes()
         };
         respond(session, 200, &headers, body.into()).await
     }
@@ -420,7 +435,7 @@ impl WafProxy {
             }
         };
         let visitor = checks.visitor_key(client, &sid);
-        let (page, id) = if checks.locked(visitor) {
+        let page = if checks.locked(visitor) {
             ctx.action = Some("challenge-denied");
             checks.page(&host, client_ip, None)
         } else {
@@ -428,13 +443,13 @@ impl WafProxy {
             let link = format!("{}?g={}", inject::CHECK_PATH, checks.script_link(&sid, GateRequest { client, visitor, score, mode }));
             checks.page(&host, client_ip, Some(&link))
         };
-        ctx.challenge_id = Some(id);
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(page.as_bytes())
+            CHALLENGE_PAGE.gzip(&page.values.iter().map(String::as_str).collect::<Vec<_>>())
         } else {
-            page.into_bytes()
+            page.html().into_bytes()
         };
+        ctx.challenge_id = Some(page.id);
         // 403, so a script does not mistake this page for the one it asked for
         respond(session, 403, &headers, body.into()).await
     }
@@ -996,8 +1011,10 @@ impl WafProxy {
         }
     }
 
-    /// Puts the sensor's script into a page, when the page lets it run.
-    fn inject(&self, session: &Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+    /// Puts the sensor's script into a page from the origin, when the page lets
+    /// it run, before the page is compressed and cached: a copy served from the
+    /// cache has it already.
+    fn tag_page(resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
         let content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
         let is_html = content_type.trim_start().to_ascii_lowercase().starts_with("text/html");
         if resp.status != 200 || !is_html || resp.headers.contains_key(http::header::CONTENT_ENCODING) {
@@ -1019,10 +1036,17 @@ impl WafProxy {
         if resp.version != http::Version::HTTP_10 {
             resp.insert_header(http::header::TRANSFER_ENCODING, "chunked")?;
         }
-        if let Some(cookie) = ctx.new_cookie.take() {
-            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
-        }
+        resp.insert_header(TAGGED, "1")?;
         Ok(())
+    }
+
+    /// The visitor was given a page with the script in it: from the origin
+    /// now, or from the cache when that copy is known to have had it put in.
+    fn page_tagged(&self, session: &Session, ctx: &Ctx) {
+        if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
+            let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+            sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()));
+        }
     }
 }
 
@@ -1595,8 +1619,8 @@ impl ProxyHttp for WafProxy {
         }
         // A copy kept in an encoding this visitor does not take (an origin
         // that ignored what it was asked for) is unpacked on the way out.
-        // Pages the sensor goes into are asked for uncompressed and
-        // compressed here after the script is in (`page_encoder`).
+        // Pages the sensor goes into are asked for uncompressed, and the
+        // script put in before they are compressed and cached (`tag_page`).
         let Session { downstream_session, downstream_modules_ctx, .. } = session;
         if let Some(compression) = downstream_modules_ctx.get_mut::<ResponseCompression>() {
             compression.adjust_decompression(true);
@@ -1620,7 +1644,7 @@ impl ProxyHttp for WafProxy {
             ctx.cache_bypass = Some("development");
             return Ok(());
         }
-        session.cache.enable(cache.store, None, None, Some(cache.lock), None);
+        session.cache.enable(cache.store, None, Some(cache.predictor), Some(cache.lock), None);
         session.cache.set_max_file_size_bytes(cache.max_object);
         Ok(())
     }
@@ -1685,20 +1709,22 @@ impl ProxyHttp for WafProxy {
     }
 
     fn cache_vary_filter(&self, meta: &CacheMeta, ctx: &mut Ctx, req: &RequestHeader) -> Option<HashBinary> {
-        // pages the sensor goes into are asked for uncompressed
-        waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""), &cache_rule(ctx).key)
+        waf_cache::policy::variance(meta, req, ctx.may_inject, &cache_rule(ctx).key)
     }
 
-    /// Compresses what the origin sent uncompressed, before it is cached.
+    /// Puts the sensor's script into pages and compresses what the origin
+    /// sent uncompressed, before it is cached.
     async fn upstream_response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
         ctx.origin_took = ctx.origin_started.map(|at| at.elapsed());
-        let Some(site) = &ctx.site else {
+        let Some(compressible) = ctx.site.as_ref().map(|site| waf_cache::compress::compressible(resp, &site.compression)) else {
             return Ok(());
         };
-        // pages the sensor may go into are compressed after it is in
-        if ctx.may_inject || !waf_cache::compress::compressible(resp, &site.compression) {
-            return Ok(());
+        if ctx.may_inject && session.req_header().method != http::Method::HEAD {
+            Self::tag_page(resp, ctx)?;
         }
+        let Some(site) = ctx.site.as_ref().filter(|_| compressible) else {
+            return Ok(());
+        };
         // the copy for one encoding is not the copy for another
         waf_cache::compress::vary_on_encoding(resp)?;
         let req = session.req_header();
@@ -1712,7 +1738,21 @@ impl ProxyHttp for WafProxy {
         Ok(())
     }
 
-    fn upstream_response_body_filter(&self, _session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<Option<Duration>> {
+    fn upstream_response_body_filter(&self, session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<Option<Duration>> {
+        if let Some(injector) = &mut ctx.injector {
+            let already = injector.injected();
+            injector.feed(body, end_of_stream);
+            let (injected, settled) = (injector.injected(), injector.injected() || end_of_stream);
+            if injected && !already && session.subrequest_ctx.is_none() {
+                self.page_tagged(session, ctx);
+            }
+            if let (Some(cache), true, true) = (&self.cache, settled, session.cache.enabled()) {
+                cache.tagged.insert(tagged_key(session), injected);
+            }
+            if settled {
+                ctx.injector = None;
+            }
+        }
         if let Some(encoder) = &mut ctx.encoder {
             encoder.feed(body, end_of_stream)?;
         }
@@ -1731,44 +1771,19 @@ impl ProxyHttp for WafProxy {
                 resp.insert_header(http::header::CACHE_CONTROL, browser)?;
             }
         }
-        if !ctx.may_inject {
+        let tagged = resp.remove_header(TAGGED).is_some();
+        if !ctx.may_inject || !tagged {
             return Ok(());
         }
-        let compress = ctx.site.as_ref().filter(|site| waf_cache::compress::compressible(resp, &site.compression)).map(|site| site.compression.clone());
-        if compress.is_some() {
-            waf_cache::compress::vary_on_encoding(resp)?;
+        if let Some(cookie) = ctx.new_cookie.take() {
+            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
         }
-        self.inject(session, resp, ctx)?;
-        // A copy the origin has just confirmed is handed over without the
-        // call that ends a body: an encoder would be left holding the page.
-        let ends = session.cache.phase() != CachePhase::Revalidated;
-        if let Some(settings) = compress.filter(|_| ends && session.req_header().method != http::Method::HEAD) {
-            ctx.page_encoder = waf_cache::compress::Encoder::start(resp, waf_cache::policy::encoding(session.req_header()), &settings, false)?;
+        // from the origin, the page is counted once the script is in it
+        let cached = matches!(session.cache.phase(), CachePhase::Hit | CachePhase::Stale | CachePhase::StaleUpdating | CachePhase::Revalidated | CachePhase::RevalidatedNoCache(_));
+        if cached && self.cache.as_ref().is_some_and(|cache| cache.tagged.get(&tagged_key(session)) == Some(true)) {
+            self.page_tagged(session, ctx);
         }
         Ok(())
-    }
-
-    fn response_body_filter(
-        &self,
-        session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut Ctx,
-    ) -> Result<Option<Duration>> {
-        if let Some(injector) = &mut ctx.injector {
-            let already = injector.injected();
-            injector.feed(body, end_of_stream);
-            if !already && injector.injected() {
-                if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
-                    let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
-                    sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()));
-                }
-            }
-        }
-        if let Some(encoder) = &mut ctx.page_encoder {
-            encoder.feed(body, end_of_stream)?;
-        }
-        Ok(None)
     }
 
     async fn request_body_filter(

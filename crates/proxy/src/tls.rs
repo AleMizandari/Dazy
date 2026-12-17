@@ -2,11 +2,11 @@
 
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
-use log::{debug, error};
+use log::{debug, error, warn};
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext;
-use pingora::tls::pkey::{PKey, Private};
+use pingora::tls::pkey::{Id, PKey, Private};
 use pingora::tls::ssl::{ClientHello, NameType, SelectCertError, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
@@ -228,6 +228,9 @@ impl CertKey {
             .and_then(|_| check.set_private_key(&key))
             .and_then(|_| check.check_private_key())
             .map_err(|e| format!("{key_path}: not usable with {cert_path}: {e}"))?;
+        if key.id() == Id::RSA {
+            warn!("{cert_path}: an RSA certificate; a new TLS connection costs the proxy about 2.5 times what it does with ECDSA (P-256)");
+        }
         Ok(Self {
             leaf,
             chain: certs.collect(),

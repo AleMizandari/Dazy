@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PASS_COOKIE: &str = "__waf_pass";
@@ -31,6 +32,52 @@ const MAX_BITS: u8 = 23;
 /// Nobody sees a box appear and clicks it faster than this.
 const MIN_REACTION: Duration = Duration::from_millis(300);
 const PAGE: &str = include_str!("challenge.html");
+
+/// The challenge page cut where its values go.
+struct Template {
+    /// The fixed text, in order.
+    fixed: Vec<&'static str>,
+    /// The value that follows each fixed piece but the last.
+    names: Vec<&'static str>,
+}
+
+static TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
+    let (mut fixed, mut names) = (Vec::new(), Vec::new());
+    let mut rest = PAGE;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let (name, after) = after.split_once("}}").expect("placeholders are closed");
+        fixed.push(before);
+        names.push(name);
+        rest = after;
+    }
+    fixed.push(rest);
+    Template { fixed, names }
+});
+
+/// A challenge page filled in for one visitor.
+pub struct Page {
+    /// What goes between the pieces of [`Page::fixed`], in order.
+    pub values: Vec<String>,
+    pub id: String,
+}
+
+impl Page {
+    /// The page's fixed text, cut where the values go.
+    pub fn fixed() -> &'static [&'static str] {
+        &TEMPLATE.fixed
+    }
+
+    pub fn html(&self) -> String {
+        let mut html = String::with_capacity(PAGE.len() + self.values.iter().map(String::len).sum::<usize>());
+        for (i, fixed) in TEMPLATE.fixed.iter().enumerate() {
+            html.push_str(fixed);
+            if let Some(value) = self.values.get(i) {
+                html.push_str(value);
+            }
+        }
+        html
+    }
+}
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -507,32 +554,27 @@ impl Challenge {
     /// the check; without one it is the final refusal. Also returns the id
     /// printed on the page. The script is loaded, not part of the page, so that
     /// a flood that runs none gets only the small page.
-    pub fn page(&self, host: &str, ip: Option<IpAddr>, script: Option<&str>) -> (String, String) {
+    pub fn page(&self, host: &str, ip: Option<IpAddr>, script: Option<&str>) -> Page {
         let id: String = random::<8>().iter().map(|b| format!("{b:02x}")).collect();
         let host = escape(host);
         let ip = ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
         let time = utc(now_secs());
         let script = script.map(|src| format!(r#"<script src="{}" onerror="{SCRIPT_RETRY}"></script>"#, escape(src))).unwrap_or_default();
         let state = if script.is_empty() { "denied" } else { "checking" };
-
-        let mut html = String::with_capacity(PAGE.len() + script.len() + 256);
-        let mut rest = PAGE;
-        while let Some((before, after)) = rest.split_once("{{") {
-            let (key, after) = after.split_once("}}").expect("placeholders are closed");
-            html.push_str(before);
-            html.push_str(match key {
-                "host" => &host,
-                "state" => state,
-                "id" => &id,
-                "ip" => &ip,
-                "time" => &time,
-                "script" => &script,
+        let values = TEMPLATE
+            .names
+            .iter()
+            .map(|name| match *name {
+                "host" => host.clone(),
+                "state" => state.to_string(),
+                "id" => id.clone(),
+                "ip" => ip.clone(),
+                "time" => time.clone(),
+                "script" => script.clone(),
                 other => unreachable!("unknown placeholder {other}"),
-            });
-            rest = after;
-        }
-        html.push_str(rest);
-        (html, id)
+            })
+            .collect();
+        Page { values, id }
     }
 }
 
@@ -880,7 +922,8 @@ mod tests {
     #[test]
     fn page_is_filled_in_safely() {
         let c = challenge();
-        let (html, id) = c.page("exa<mple>.com", "2001:db8::1".parse().ok(), Some("/__waf/c.js?g=1.2\"><x>{{host}}"));
+        let page = c.page("exa<mple>.com", "2001:db8::1".parse().ok(), Some("/__waf/c.js?g=1.2\"><x>{{host}}"));
+        let (html, id) = (page.html(), page.id);
         assert!(html.contains("exa&lt;mple&gt;.com") && !html.contains("exa<mple>"));
         assert!(html.contains(&id) && html.contains("2001:db8::1"));
         assert!(html.contains(r#"data-s="checking""#));
@@ -888,7 +931,7 @@ mod tests {
         // that looks like a placeholder is left alone
         assert!(html.contains(r#"<script src="/__waf/c.js?g=1.2&quot;&gt;&lt;x&gt;{{host}}" onerror="#), "{html}");
         assert_eq!(html.matches("<script").count(), 1);
-        let (html, _) = c.page("example.com", None, None);
+        let html = c.page("example.com", None, None).html();
         assert!(html.contains(r#"data-s="denied""#) && !html.contains("<script"));
     }
 
