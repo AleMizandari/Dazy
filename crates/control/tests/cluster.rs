@@ -119,3 +119,26 @@ async fn a_server_of_another_fleet_is_not_heard() {
     assert_eq!(answers.len(), 1);
     assert!(answers[0].1.is_err(), "a stranger was answered: {:?} by {}", answers[0].1, hex(ours[0].node.id));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_answers_what_the_others_ask_and_a_stranger_is_not_answered() {
+    let servers = start(2).await;
+    servers[0].node.init(Command::Change(change(0, "a: 1"))).await.unwrap();
+    follow(&servers).await;
+    // a server answers within its fleet once it has the fleet's state
+    until("the second to hold version 1", || servers[1].node.state().version() == 1).await;
+    let asked = servers[1].node.id;
+    let wait = Duration::from_secs(5);
+    let before = servers[0].node.ask("/stats?range=hour", wait).await;
+    assert!(before[0].1.as_ref().is_err_and(|e| e.contains("answers no questions")), "{before:?}");
+    servers[1].node.answer_with(Arc::new(|question: String| Box::pin(async move { Ok(serde_json::json!({ "server": "b", "answer": question })) })));
+    let answers = servers[0].node.ask("/stats?range=hour", wait).await;
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, asked);
+    assert_eq!(answers[0].1.as_ref().unwrap()["answer"], "/stats?range=hour");
+
+    let theirs = start(1).await;
+    let stranger = &theirs[0].node;
+    stranger.follow(BTreeMap::from([(asked, servers[1].addr.clone())])).await;
+    assert!(stranger.ask("/stats", wait).await[0].1.is_err(), "only members are answered");
+}

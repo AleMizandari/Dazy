@@ -37,6 +37,9 @@ pub enum Request {
     PreVote(VoteRequest<TypeConfig>),
     Snapshot(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>, Vec<u8>),
     Propose(Box<Command>),
+    /// A question for the server itself, not for the fleet's state: what its
+    /// proxy counted, say. Answered by what the agent set with `Node::answer_with`.
+    Ask(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +49,7 @@ pub enum Reply {
     Vote(VoteResponse<TypeConfig>),
     Snapshot(SnapshotResponse<TypeConfig>),
     Proposed(Result<Outcome, String>),
+    Answered(Result<serde_json::Value, String>),
     Refused(String),
 }
 
@@ -220,6 +224,7 @@ pub struct Server {
     pub members: Members,
     pub status: watch::Receiver<PeerStatus>,
     pub propose: Arc<dyn Fn(Command) -> futures_util::future::BoxFuture<'static, Result<Outcome, String>> + Send + Sync>,
+    pub answer: crate::Answerer,
 }
 
 impl Server {
@@ -275,6 +280,13 @@ impl Server {
                 self.raft.install_full_snapshot(vote, snapshot).await.map_or_else(|e| refused(&e), Reply::Snapshot)
             }
             Request::Propose(command) => Reply::Proposed((self.propose)(*command).await),
+            Request::Ask(question) => {
+                let answer = self.answer.read().unwrap_or_else(|e| e.into_inner()).clone();
+                Reply::Answered(match answer {
+                    Some(answer) => answer(question).await,
+                    None => Err("this server answers no questions yet".into()),
+                })
+            }
         }
     }
 }

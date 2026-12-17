@@ -69,6 +69,16 @@ impl waf_api::Host for ApiHost {
 
 pub type Answer = Result<serde_json::Value, String>;
 
+/// What another server asks of this one: what its proxy counted, read only.
+async fn answer_peer(question: String) -> Answer {
+    let path = question.split('?').next().unwrap_or_default();
+    if path != "/stats" && path != "/events" {
+        return Err(format!("{path}: not a question this server answers"));
+    }
+    let answer = tokio::task::spawn_blocking(move || waf_api::Host::proxy(&ApiHost, "GET", &question, "")).await.map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "server": waf_api::Host::name(&ApiHost), "answer": answer }))
+}
+
 pub fn run() -> Result<(), String> {
     env_logger::Builder::new().filter_level(log::LevelFilter::Info).format_timestamp(None).init();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
@@ -92,6 +102,7 @@ async fn serve() -> Result<(), String> {
     let address = Host::read().public_address.ok_or("this server has no IPv4 address to be reached at")?;
     let node = Node::start(Path::new(paths::CONTROL), &store, format!("{address}:{port}")).await?;
     node.serve(SocketAddr::from(([0, 0, 0, 0], port))).await?;
+    node.answer_with(Arc::new(|question: String| Box::pin(answer_peer(question))));
     log::info!("server {} on port {port}", hex(node.id));
     if let Ok(seed) = std::fs::read(paths::SEED) {
         let state: State = serde_json::from_slice(&seed).map_err(|e| format!("{}: {e}", paths::SEED))?;

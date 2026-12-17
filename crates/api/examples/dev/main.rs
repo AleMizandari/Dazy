@@ -1,9 +1,12 @@
 //! The API on 127.0.0.1:7702, for working on the dashboard: a fleet of one
 //! server in a temporary folder, with a few sites, rules and a certificate,
-//! and an owner to invite. Nothing is kept when it stops.
+//! an owner to invite, and a week of made-up traffic for the analytics.
+//! Nothing is kept when it stops.
 //!
 //!     cargo run -p waf-api --example dev
 //!     cd dashboard && npm run dev
+
+mod traffic;
 
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -80,6 +83,39 @@ const LOCAL: &str = "listeners:\n  http: [\"127.0.0.1:18080\"]\n  https: [\"127.
 /// Bans and origins as a proxy would answer, and what it was told to do.
 struct Dev {
     done: Mutex<Vec<String>>,
+    stats: Arc<waf_stats::Stats>,
+    events: std::path::PathBuf,
+}
+
+/// What the dev server's proxy would answer at /stats and /events.
+fn analytics(dev: &Dev, path: &str) -> Option<Result<Value, String>> {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let query: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+    let param = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let number = |name: &str| param(name).and_then(|v| v.parse::<u64>().ok());
+    match path {
+        "/stats" => {
+            let range = waf_stats::Range::named(&param("range").unwrap_or_default()).unwrap_or(waf_stats::Range::Hour);
+            Some(Ok(serde_json::to_value(dev.stats.report(param("site").as_deref(), range)).unwrap()))
+        }
+        "/events" => {
+            let filters = query.iter().filter(|(k, _)| k == "f").map(|(_, v)| waf_events::query::Filter::parse(v)).collect::<Result<Vec<_>, _>>();
+            let q = waf_events::query::Query {
+                site: param("site"),
+                from: number("from").unwrap_or(0),
+                to: number("to").unwrap_or(u64::MAX),
+                before: number("before"),
+                filters: match filters {
+                    Ok(f) => f,
+                    Err(e) => return Some(Err(e)),
+                },
+                limit: number("limit").unwrap_or(50) as usize,
+                step: number("step").unwrap_or(60_000),
+            };
+            Some(waf_events::query::search(&dev.events, &q).map(|page| serde_json::to_value(page).unwrap()).map_err(|e| e.to_string()))
+        }
+        _ => None,
+    }
 }
 
 impl Host for Dev {
@@ -120,6 +156,9 @@ impl Host for Dev {
         Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dashboard/dist").into())
     }
     fn proxy(&self, method: &str, path: &str, body: &str) -> Result<Value, String> {
+        if let Some(answer) = analytics(self, path) {
+            return answer;
+        }
         self.done.lock().unwrap().push(format!("{method} {path} {body}"));
         match (method, path) {
             ("GET", "/bans") => Ok(json!({ "bans": [
@@ -163,7 +202,10 @@ async fn main() {
     let op = Op::Invite { name: "ann".into(), role: Role::Owner, invite: Invite { hash: waf_api::crypto::sha256(&token), expires: now() + 86400 }, secret: waf_api::crypto::hex(&waf_api::crypto::random::<32>()), reset: false };
     node.submit(Command::Admin { op, at: now(), audit: None }).await.unwrap();
 
-    let api = Api::new(node, Arc::new(Dev { done: Mutex::default() }));
+    let analytics_dir = tempfile::tempdir().unwrap();
+    println!("Counting a week of made-up traffic…");
+    let (stats, events) = traffic::start(analytics_dir.path());
+    let api = Api::new(node, Arc::new(Dev { done: Mutex::default(), stats, events }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7702").await.unwrap();
     println!("The API is at http://127.0.0.1:7702. Invitation for ann (owner):\n\n  {token}\n");
     axum::serve(listener, waf_api::router(api).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();

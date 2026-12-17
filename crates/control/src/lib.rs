@@ -125,6 +125,10 @@ pub struct Status {
     pub version: u64,
 }
 
+/// How a server answers what the others ask it.
+pub type Answer = Arc<dyn Fn(String) -> futures_util::future::BoxFuture<'static, Result<serde_json::Value, String>> + Send + Sync>;
+pub type Answerer = Arc<std::sync::RwLock<Option<Answer>>>;
+
 pub struct Node {
     pub id: u64,
     raft: Raft,
@@ -135,6 +139,7 @@ pub struct Node {
     acceptor: TlsAcceptor,
     advertise: String,
     status: watch::Sender<PeerStatus>,
+    answer: Answerer,
 }
 
 fn raft_config() -> Result<Arc<openraft::Config>, String> {
@@ -173,6 +178,7 @@ impl Node {
             acceptor: TlsAcceptor::from(Arc::new(server)),
             advertise,
             status: watch::Sender::new(PeerStatus::default()),
+            answer: Answerer::default(),
         }))
     }
 
@@ -189,6 +195,7 @@ impl Node {
                 let node = node.clone();
                 Box::pin(async move { node.write(command).await })
             }),
+            answer: self.answer.clone(),
         });
         tokio::spawn(server.run(listener));
         Ok(())
@@ -337,6 +344,29 @@ impl Node {
             async move {
                 let answer = match client.call(Request::Hello, Duration::from_secs(3)).await {
                     Ok(Reply::Hello(status)) => Ok(status),
+                    Ok(_) => Err("an unexpected reply".to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                (id, answer)
+            }
+        });
+        futures_util::future::join_all(asks).await
+    }
+
+    /// How this server answers what the others ask it.
+    pub fn answer_with(&self, answer: Answer) {
+        *self.answer.write().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+    }
+
+    /// Asks each other server `question`, all at once, waiting `wait` at most.
+    pub async fn ask(&self, question: &str, wait: Duration) -> Vec<(u64, Result<serde_json::Value, String>)> {
+        let asks = self.members.all().into_iter().map(|(id, addr)| {
+            let mut client = Client::new(id, addr, self.connector.clone(), self.cluster.clone());
+            let question = question.to_string();
+            async move {
+                let answer = match client.call(Request::Ask(question), wait).await {
+                    Ok(Reply::Answered(answer)) => answer,
+                    Ok(Reply::Refused(e)) => Err(e),
                     Ok(_) => Err("an unexpected reply".to_string()),
                     Err(e) => Err(e.to_string()),
                 };

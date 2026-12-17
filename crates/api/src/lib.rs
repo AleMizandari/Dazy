@@ -3,6 +3,7 @@
 //! server answers the same.
 
 mod access;
+mod analytics;
 mod auth;
 mod config;
 pub mod crypto;
@@ -218,6 +219,8 @@ pub fn router(api: Api) -> Router {
         .route("/bans", get(ops::bans))
         .route("/bans/lift", post(ops::lift))
         .route("/origins", get(ops::origins))
+        .route("/analytics", get(analytics::report))
+        .route("/analytics/events", get(analytics::events))
         .route("/cache/purge", post(ops::purge))
         .route("/cache/development", get(ops::development).put(ops::set_development))
         .route("/audit", get(config::audit))

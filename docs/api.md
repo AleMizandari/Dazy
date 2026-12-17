@@ -124,6 +124,8 @@ key cannot make keys, or do what needs confirming.
 | `POST /cache/purge` `{ site, everything \| urls \| prefix \| tags }` | empties a site's cache on every server |
 | `GET`, `PUT /cache/development` `{ site, on }` | sites whose requests skip the cache, for three hours |
 | `PUT /config/files` `{ files: { name: base64 }, message }` | several shared files saved as one version: a certificate and its key together |
+| `GET /analytics?site=&range=live\|hour\|day\|week&server=` | the traffic of a site, or of all sites, added up over every server (or one): totals, a chart's points, the largest values of each breakdown, response times; `missing` names the servers that did not answer |
+| `GET /analytics/events?site=&range=&server=&f=field:value&f=field:!value&before=&limit=` | the events of the stretch that match the filters, newest first, with how many there were and step by step; `before` (milliseconds) is where the last page ended |
 
 A purge, a lifted ban and development mode reach every server through the
 shared state: a server that was away catches up when it is back. `GET /config`

@@ -34,6 +34,18 @@ impl Host for Fake {
                 { "ip": "198.51.100.0", "prefix": 24, "network": true, "why": "fleet", "reason": null, "from": "00000000000000ab", "left_secs": 30, "level": 1 },
             ] })),
             ("GET", "/origins") => Ok(json!({ "sites": { "a.test": [{ "address": "127.0.0.1:1", "weight": 1, "healthy": true }] } })),
+            ("GET", p) if p.starts_with("/stats?") => {
+                let stats = waf_stats::Stats::new(waf_stats::StatsConfig::default());
+                for path in ["/a", "/a", "/b"] {
+                    stats.record(&waf_stats::Request { site: "shop", path, method: "GET", status: 200, ip: Some("192.0.2.1".parse().unwrap()), ..Default::default() });
+                }
+                stats.tick(600);
+                Ok(serde_json::to_value(stats.report(Some("shop"), waf_stats::Range::Hour)).unwrap())
+            }
+            ("GET", p) if p.starts_with("/events?") => {
+                assert!(p.contains("f=action%3A%21passed"), "the filters reach the proxy: {p}");
+                Ok(json!({ "total": 2, "steps": [1, 1], "more": false, "partial": false, "events": [{ "time": 2, "path": "/a" }, { "time": 5, "path": "/b" }] }))
+            }
             _ => Err(format!("no {method} {path}")),
         }
     }
@@ -301,6 +313,26 @@ async fn running_the_sites_and_deploying_settings_and_rules_together() {
     assert_eq!(audit.body.as_array().unwrap().len(), 5);
     let users = fleet.call(&ann, "GET", "/users", None, None).await;
     assert!(users.body.as_array().unwrap().iter().all(|u| u["last_seen"].as_u64().is_some()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_add_up_the_servers() {
+    let fleet = fleet().await;
+    let secret = fleet.activate(&fleet.invite("vic", Role::Viewer).await).await;
+    let vic = fleet.login("vic", &secret, -1, "192.0.2.31").await;
+    let report = fleet.call(&vic, "GET", "/analytics?site=shop&range=hour", None, None).await;
+    assert_eq!(report.status, StatusCode::OK, "{}", report.body);
+    assert_eq!((report.body["requests"].as_u64(), report.body["unique_ips"].as_u64()), (Some(3), Some(1)));
+    assert_eq!(report.body["servers"]["dazy-test"], 3, "each server's requests, by its name");
+    assert_eq!(report.body["top"]["path"][0]["value"], "/a");
+    assert_eq!(fleet.call(&vic, "GET", "/analytics?range=year", None, None).await.status, StatusCode::BAD_REQUEST);
+
+    let events = fleet.call(&vic, "GET", "/analytics/events?site=shop&range=hour&f=action:!passed", None, None).await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+    assert_eq!(events.body["events"][0]["path"], "/b", "newest first");
+    assert_eq!(events.body["events"][0]["node"], "dazy-test", "named by the server that has them");
+    let wrong = fleet.call(&vic, "GET", "/analytics/events?f=password:x", None, None).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -118,6 +118,16 @@ the configuration on a server: the agent takes `dazy config` from root alone,
 and other servers only over the fleet's connections, where each shows its
 certificate.
 
+## Analytics
+
+Each server counts what goes through it (`stats` in its own settings): the
+last hour in memory, and, with `stats.dir`, every hour once it is over on its
+disk. Its event log stays on its disk too. Nothing of it goes into the shared
+configuration: when the dashboard asks a server for analytics, that server
+asks the others over the fleet's connections, adds their answers to its own
+and says which servers did not answer. A server answers only another member,
+and only with what its proxy counted or logged.
+
 ## Limits
 
 A server cannot use the fleet to harm the others:
