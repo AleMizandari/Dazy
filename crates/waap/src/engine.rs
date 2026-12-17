@@ -918,6 +918,24 @@ fn wide_text(start: &[u8]) -> bool {
     start.starts_with(&[0xff, 0xfe]) || start.starts_with(&[0xfe, 0xff]) || start.len() >= 4 && start.iter().filter(|c| **c == 0).count() * 3 >= start.len()
 }
 
+/// The `charset` a Content-Type declares, without punctuation and in lower case.
+fn declared_charset(content_type: &[u8]) -> Option<Vec<u8>> {
+    content_type.split(|c| *c == b';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_at(parameter.iter().position(|c| *c == b'=')?);
+        same_name(name.trim_ascii(), "charset").then(|| value.iter().filter(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect())
+    })
+}
+
+/// Whether a charset writes ASCII characters as their ASCII bytes, which is
+/// what the signatures read.
+fn ascii_compatible(charset: &[u8]) -> bool {
+    const FAMILIES: [&[u8]; 20] = [
+        b"utf8", b"usascii", b"ascii", b"ansix341968", b"iso8859", b"latin", b"l1", b"windows125", b"cp125", b"ibm819", b"cp819",
+        b"koi8", b"shiftjis", b"sjis", b"windows31j", b"eucjp", b"euckr", b"gb2312", b"gbk", b"big5",
+    ];
+    FAMILIES.iter().any(|family| charset.starts_with(family)) || charset == b"gb18030"
+}
+
 fn decode_percent(text: &[u8]) -> Vec<u8> {
     if !check_url_encoded(text) {
         return text.to_vec();
@@ -1255,6 +1273,12 @@ impl<'a> Inspector<'a> {
         // text to a backend that honours the charset or the byte order mark.
         if self.body_len == 0 && matches!(self.content_type, ContentType::Json | ContentType::UrlEncoded) && wide_text(data) {
             self.sink.report_certain("body", "", "body_encoding", "Evasion Techniques", 9.0);
+        }
+        // Declared in a charset like EBCDIC, the body reads as noise here and
+        // as text to a backend that honours the declaration
+        let parsed = matches!(self.content_type, ContentType::Json | ContentType::UrlEncoded | ContentType::MultipartForm | ContentType::Xml | ContentType::Gql);
+        if self.body_len == 0 && parsed && declared_charset(&self.content_type_value).is_some_and(|charset| !ascii_compatible(&charset)) {
+            self.sink.report_certain("body", "", "body_charset", "Evasion Techniques", 9.0);
         }
         if self.content_type == ContentType::UrlEncoded && self.body.is_none() {
             self.form.extend_from_slice(data);
@@ -1680,6 +1704,23 @@ mod tests {
         restored.load(&serde_json::from_str(&learning.save().to_string()).unwrap()).unwrap();
         let again = learning_inspect(m, &restored, "198.51.100.5", search);
         assert!(again.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&again));
+    }
+
+    #[test]
+    fn a_body_in_a_charset_that_hides_ascii_is_refused() {
+        let Some(m) = model() else { return };
+        // `q=1' union select password from users--` in IBM037
+        let ebcdic = b"\x98\x7e\xf1\x7d\x40\xa4\x95\x89\x96\x95\x40\xa2\x85\x93\x85\x83\xa3\x40\x97\x81\xa2\xa2\xa6\x96\x99\x84\x40\x86\x99\x96\x94\x40\xa4\xa2\x85\x99\xa2\x60\x60";
+        for content_type in ["application/x-www-form-urlencoded; charset=ibm037", "application/json;charset=\"cp500\"", "multipart/form-data; boundary=x; charset=utf-7"] {
+            let hit = inspect(m, default_tuning(), "/x", &[("Content-Type", content_type)], Some(ebcdic));
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat == ThreatLevel::High && hit.finding.keywords == ["body_charset"]), "{content_type}: {}", describe(&hit));
+        }
+        for charset in ["utf-8", "UTF-8", "iso-8859-1", "windows-1252", "Shift_JIS", "us-ascii"] {
+            let content_type = format!("application/x-www-form-urlencoded; charset={charset}");
+            assert!(inspect(m, default_tuning(), "/x", &[("Content-Type", &content_type)], Some(b"q=shoes&page=2")).is_none(), "{charset}");
+        }
+        assert_eq!(declared_charset(b"text/html; Charset = \"ISO-8859-1\""), Some(b"iso88591".to_vec()));
+        assert_eq!(declared_charset(b"application/json"), None);
     }
 
     #[test]
