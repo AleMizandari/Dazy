@@ -325,6 +325,13 @@ pub fn inspect_part<'h>(
     let excepted = inspector.skip;
     let complete = !inspector.out_of_time();
     let mut hit = inspector.into_worst();
+    // Learning counts senders, and an attacker can be several: what it sends
+    // would be learned as ordinary and then pass for everyone
+    if let Some(learned) = &learned {
+        if hit.as_ref().is_some_and(|hit| ThreatLevel::of(hit.finding.score) >= ThreatLevel::High) {
+            learned.discard();
+        }
+    }
 
     // The sender's record: clean requests build it up, attacks run it down, and
     // it weighs on how a finding is finally judged.
@@ -1666,6 +1673,25 @@ mod tests {
         restored.load(&serde_json::from_str(&learning.save().to_string()).unwrap()).unwrap();
         let again = learning_inspect(m, &restored, "198.51.100.5", search);
         assert!(again.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&again));
+    }
+
+    #[test]
+    fn attacks_are_not_learned_as_ordinary() {
+        let Some(m) = model() else { return };
+        let learning = Learning::new(m, LearningConfig::default()).unwrap();
+        let attack = "/api/items?id=1'%20union%20select%20password%20from%20users--";
+        let window = std::time::Duration::from_secs(120 * 60);
+        learning.tick(std::time::Duration::ZERO);
+        for round in 1..=6u32 {
+            for sender in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+                learning_inspect(m, &learning, sender, attack);
+            }
+            assert!(learning.tick(window * round));
+        }
+        for uri in [attack, "/api/items?id=2'%20union%20select%20password%20from%20users--"] {
+            let hit = learning_inspect(m, &learning, "203.0.113.9", uri);
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat == ThreatLevel::High), "{uri}: {}", describe(&hit));
+        }
     }
 
     #[test]
