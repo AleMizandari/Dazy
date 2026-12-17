@@ -3,7 +3,8 @@ use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
 use crate::hostmap::strip_port;
 use crate::inject::{self, Csp, Injector};
-use crate::tls::Connection;
+use crate::h2_capture::Admitted;
+use crate::tls::{Closer, Connection};
 use crate::uploads::{Refused, Upload, Uploads};
 use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
@@ -1268,19 +1269,28 @@ fn connection(session: &Session) -> Option<&Connection> {
     session.digest()?.ssl_digest.as_ref()?.extension.get()
 }
 
+/// The client's connection, with or without TLS.
+fn closer(session: &Session) -> Option<&Closer> {
+    let digest = session.digest()?;
+    match &digest.ssl_digest {
+        Some(ssl) => ssl.extension.get::<Connection>().map(Connection::closer),
+        None => digest.proxy_digest.as_ref()?.user_data.as_ref()?.downcast_ref::<Admitted>().map(|admitted| &admitted.0),
+    }
+}
+
 /// Ends the client's connection once this response is out, with every other
 /// request on it if it is HTTP/2.
 fn close_connection(session: &mut Session) {
     session.set_keepalive(None);
-    if let Some(c) = connection(session) {
-        c.close();
+    if let Some(closer) = closer(session) {
+        closer.close();
     }
 }
 
 /// Counts a refusal against the client's connection, and ends the connection
 /// once it has seen enough of them.
 fn count_refusal(session: &mut Session) {
-    if connection(session).is_some_and(Connection::refused) {
+    if closer(session).is_some_and(Closer::refused) {
         close_connection(session);
     }
 }
@@ -1307,8 +1317,8 @@ impl ProxyHttp for WafProxy {
             p if p >= 0.75 => Some(limits.keepalive_under_pressure_secs.min(limits.keepalive_timeout_secs)),
             _ => Some(limits.keepalive_timeout_secs),
         });
-        if let Some(connection) = connection(session) {
-            connection.request_began();
+        if let Some(closer) = closer(session) {
+            closer.request_began();
         }
 
         let req = session.req_header();
@@ -1885,8 +1895,8 @@ impl ProxyHttp for WafProxy {
         // its connection ended if the body stops arriving. (Later, the origin
         // sets the pace too, and its read timeout ends a body that stalls.)
         if session.is_http2() {
-            if let (Some(upload), Some(connection)) = (&mut ctx.upload, connection(session)) {
-                upload.watch(connection.closer());
+            if let (Some(upload), Some(closer)) = (&mut ctx.upload, closer(session)) {
+                upload.watch(closer.clone());
             }
         }
         if ctx.may_inject {
@@ -1965,8 +1975,8 @@ impl ProxyHttp for WafProxy {
             });
             behaviour.answered(observed, status, sets_cookie);
         }
-        if let Some(connection) = connection(session) {
-            connection.request_ended();
+        if let Some(closer) = closer(session) {
+            closer.request_ended();
         }
         // A request that ended with its body still on the way: was it the
         // client that stopped sending? Either the watch ended its connection, or

@@ -20,14 +20,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use waf_security::h2_fingerprint::{fingerprint, MAX_CAPTURE, PREFACE};
-use crate::tls::Connection;
+use crate::tls::{Closer, Connection};
 
 /// Passes all I/O through untouched while copying the first bytes read from the client.
 struct H2Capture {
     inner: Stream,
-    /// TLS digest carrying the [`Connection`]: its fingerprint to fill, and
-    /// whether it is to be closed.
-    digest: Arc<SslDigest>,
+    /// TLS digest carrying the [`Connection`], whose fingerprint is filled in.
+    digest: Option<Arc<SslDigest>>,
+    /// Whether the connection is to be closed, and its header clock.
+    closer: Option<Closer>,
     /// Still taking the fingerprint.
     capturing: bool,
     buf: Vec<u8>,
@@ -37,7 +38,7 @@ struct H2Capture {
 
 impl H2Capture {
     fn connection(&self) -> Option<&Connection> {
-        self.digest.extension.get::<Connection>()
+        self.digest.as_ref()?.extension.get::<Connection>()
     }
 
     fn observe(&mut self, data: &[u8]) {
@@ -69,20 +70,20 @@ impl AsyncRead for H2Capture {
     ) -> Poll<io::Result<()>> {
         // what the client sends next is not read: the end of the stream ends
         // the connection, and every request still open on it
-        if self.connection().is_some_and(Connection::closing) {
+        if self.closer.as_ref().is_some_and(Closer::closing) {
             return Poll::Ready(Ok(()));
         }
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         if res.is_pending() {
             // waiting for the client: to be woken if the connection is closed meanwhile
-            if let Some(connection) = self.connection() {
-                connection.reader_waiting(cx.waker());
+            if let Some(closer) = &self.closer {
+                closer.waiting(cx.waker());
             }
         }
         if let (Some(limit), Poll::Ready(Ok(())), true) = (self.header_limit, &res, buf.filled().len() > before) {
-            if let Some(connection) = self.connection() {
-                connection.bytes_arrived(limit);
+            if let Some(closer) = &self.closer {
+                closer.bytes_arrived(limit);
             }
         }
         if self.capturing && matches!(res, Poll::Ready(Ok(()))) {
@@ -193,8 +194,9 @@ impl Peek for H2Capture {
     }
 }
 
-/// Marks a connection without TLS that has been let in.
-struct Admitted;
+/// Marks a connection without TLS that has been let in, and keeps what a TLS
+/// connection keeps in its [`Connection`].
+pub struct Admitted(pub Closer);
 
 /// Wraps the HTTP app so HTTP/2 connections get fingerprinted on their way in.
 pub struct FingerprintApp<A> {
@@ -208,7 +210,7 @@ pub struct FingerprintApp<A> {
     pub admission: Arc<crate::filter::Admission>,
     /// The TLS handshakes under way, to be told of each one that is done.
     pub handshakes: Arc<crate::handshakes::Handshakes>,
-    /// How long a new TLS connection has to send its first request, and on
+    /// How long a new connection has to send its first request, and on
     /// HTTP/1 every request header to arrive from its first byte. Pingora
     /// waits a minute for every piece of a header, so one sent a byte at a
     /// time, or never, holds its connection for as long as it likes.
@@ -219,6 +221,8 @@ pub struct FingerprintApp<A> {
 impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
     async fn process_new(self: &Arc<Self>, mut stream: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
         let peer = stream.get_socket_digest().and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).map(|a| a.ip()));
+        // a connection without TLS let in on an earlier pass is wrapped already
+        let mut plain = None;
         let _open = match crate::handshakes::Handshakes::of(&*stream) {
             Some(handshake) => {
                 self.handshakes.finished(&handshake);
@@ -238,8 +242,10 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
                     return None;
                 };
                 if !known {
+                    let closer = Closer::default();
                     if let Ok(unused) = pingora::http::ResponseHeader::build(200, Some(0)) {
-                        stream.set_proxy_digest(ProxyDigest::new(Box::new(unused), Some(Box::new(Admitted))));
+                        stream.set_proxy_digest(ProxyDigest::new(Box::new(unused), Some(Box::new(Admitted(closer.clone())))));
+                        plain = Some(closer);
                     }
                 }
                 open
@@ -247,17 +253,22 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
         };
         let capturing = matches!(stream.selected_alpn_proto(), Some(ALPN::H2));
         let digest = stream.get_ssl_digest();
-        let closer = digest.as_ref().and_then(|d| d.extension.get::<Connection>()).map(Connection::closer);
-        let stream: Stream = match digest {
-            Some(digest) => Box::new(H2Capture {
+        let closer = match &digest {
+            Some(digest) => digest.extension.get::<Connection>().map(|c| c.closer().clone()),
+            None => plain,
+        };
+        let stream: Stream = if digest.is_some() || closer.is_some() {
+            Box::new(H2Capture {
                 inner: stream,
                 digest,
+                closer: closer.clone(),
                 capturing,
                 buf: Vec::new(),
                 // HTTP/2 has no header that could be told from the rest
                 header_limit: self.first_request.filter(|_| !capturing),
-            }),
-            None => stream,
+            })
+        } else {
+            stream
         };
         let app = self.app.process_new(stream, shutdown);
         let (Some(closer), Some(first_request)) = (closer, self.first_request) else {
