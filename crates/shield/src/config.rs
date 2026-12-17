@@ -386,6 +386,11 @@ impl Default for CapacityConfig {
 }
 
 impl ShieldConfig {
+    /// How addresses are grouped into networks.
+    pub fn prefixes(&self) -> crate::Prefixes {
+        crate::Prefixes { v4: self.ipv4_prefix, v6: self.ipv6_prefix }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.cache_misses.per_ip.validate("cache_misses.per_ip")?;
         if self.cache_misses.path_misses == 0 || self.cache_misses.window_secs == 0 {

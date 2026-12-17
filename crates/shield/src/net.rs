@@ -43,13 +43,18 @@ fn mask(addr: u128, prefix: u32) -> u128 {
 }
 
 /// The network an address belongs to, at the configured prefix lengths.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Prefixes {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prefixes {
     pub v4: u8,
     pub v6: u8,
 }
 
 impl Prefixes {
+    /// `ip`'s network as one integer, as the shield counts networks.
+    pub fn network_of(&self, ip: IpAddr) -> u128 {
+        self.network(canonical(ip))
+    }
+
     pub fn network(&self, addr: u128) -> u128 {
         if is_v4(addr) {
             mask(addr, 96 + self.v4 as u32)
