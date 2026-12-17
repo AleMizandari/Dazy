@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars = "1"
 async-trait = "0.1"
 brotli = "3"
 flate2 = "1"

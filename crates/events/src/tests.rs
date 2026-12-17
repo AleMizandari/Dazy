@@ -361,3 +361,37 @@ fn settings_are_checked() {
         assert!(cfg.validate().is_err(), "{cfg:?}");
     }
 }
+
+#[test]
+fn a_search_pages_through_what_matches_newest_first() {
+    let dir = Dir::new("search");
+    let events = Events::start(dir.config()).unwrap();
+    for i in 0..30 {
+        let action = if i % 3 == 0 { "blocked" } else { "passed" };
+        events.record(&Event { action, rules: if i % 3 == 0 { "block-admin" } else { "" }, ..passed(if i % 2 == 0 { "/a" } else { "/admin/x" }) });
+    }
+    events.record(&Event { site: "other", ..passed("/a") });
+    events.flush();
+    let all = dir.read();
+    let (from, to) = (all.iter().map(|r| r.time).min().unwrap(), all.iter().map(|r| r.time).max().unwrap() + 1);
+    let q = |filters: &[&str], before: Option<u64>| query::Query {
+        site: Some("shop".into()),
+        from,
+        to,
+        before,
+        filters: filters.iter().map(|f| query::Filter::parse(f).unwrap()).collect(),
+        limit: 4,
+        step: 60_000,
+    };
+    let blocked = query::search(&dir.0, &q(&["action:!passed"], None)).unwrap();
+    assert_eq!((blocked.total, blocked.events.len(), blocked.more), (10, 4, true));
+    assert!(blocked.events.windows(2).all(|w| w[0].time >= w[1].time), "newest first");
+    assert_eq!(blocked.steps.iter().sum::<u64>(), 10);
+    let under = query::search(&dir.0, &q(&["path:/admin/*", "rule:block-admin"], None)).unwrap();
+    assert_eq!(under.total, 5);
+    let site = query::search(&dir.0, &q(&[], None)).unwrap();
+    assert_eq!(site.total, 30, "the other site's event is not counted");
+    let older = query::search(&dir.0, &q(&["action:blocked"], Some(blocked.events[3].time))).unwrap();
+    assert!(older.events.iter().all(|r| r.time < blocked.events[3].time));
+    assert!(query::Filter::parse("password:x").is_err());
+}

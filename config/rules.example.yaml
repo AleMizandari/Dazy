@@ -66,6 +66,19 @@
 #       block answers 403), since the request is already on its way.
 #   device.type (desktop mobile tablet other)  device.os  device.browser
 
+#
+# Rules every site runs come under `rules`; a site's own come under `sites`,
+# by the site's name, in four lists that run in this order, after the rules
+# every site runs: custom (block, allow, challenge, log), rate_limits,
+# bots (block, allow, challenge, log) and cache. A site's rate limits count
+# apart from another site's.
+#
+#   sites:
+#     example.com:
+#       custom:
+#         - { id: admin-from-abroad, expression: 'starts_with(http.request.uri.path, "/admin") and ip.src.country ne "DE"', action: block }
+#       rate_limits:
+#         - { id: login, expression: 'http.request.uri.path eq "/login"', action: rate_limit, params: { requests: 5, period: 60, timeout: 600 } }
 rules:
   - id: health-checks
     description: Monitoring from our own network skips everything below

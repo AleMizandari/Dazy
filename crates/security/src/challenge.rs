@@ -32,7 +32,7 @@ const MAX_BITS: u8 = 23;
 const MIN_REACTION: Duration = Duration::from_millis(300);
 const PAGE: &str = include_str!("challenge.html");
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChallengeConfig {
     /// Seconds a passed check stays valid.

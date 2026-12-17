@@ -12,3 +12,4 @@ widget-sdk/
 # the response cache's default disk folder
 /cache
 .DS_Store
+node_modules/

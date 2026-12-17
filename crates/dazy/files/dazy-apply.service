@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply a new version of the fleet's configuration
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dazy reload

@@ -57,9 +57,11 @@ not start with `/` (`model/waap.data`) are read from the release.
 | `dazy status` | release, state, uptime, restarts |
 | `dazy doctor` | checks the machine without changing it |
 | `dazy tune` | applies the kernel settings again (also done at every boot) |
+| `dazy config …` | the fleet's shared settings ([Fleet](fleet.md#shared-configuration)) |
+| `dazy dashboard …` | users of the dashboard and the API ([API](api.md)) |
 | `dazy uninstall` | removes Dazy and puts the kernel settings back; `--purge` also removes configuration and data |
 
-Logs: `journalctl -u 'dazy@*'`.
+Logs: `journalctl -u 'dazy@*'`; the shared configuration's: `journalctl -u dazy-agent`.
 
 ## Upgrades without dropped connections
 

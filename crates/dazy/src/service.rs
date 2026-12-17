@@ -9,9 +9,14 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const TUNE_UNIT_NAME: &str = "dazy-tune.service";
-const FILES: [(&str, &str); 3] = [
+pub const AGENT_UNIT_NAME: &str = "dazy-agent.service";
+const APPLY_PATH_NAME: &str = "dazy-apply.path";
+const FILES: [(&str, &str); 6] = [
     (paths::PROXY_UNIT, include_str!("../files/dazy@.service")),
     (paths::TUNE_UNIT, include_str!("../files/dazy-tune.service")),
+    (paths::AGENT_UNIT, include_str!("../files/dazy-agent.service")),
+    (paths::APPLY_PATH_UNIT, include_str!("../files/dazy-apply.path")),
+    (paths::APPLY_UNIT, include_str!("../files/dazy-apply.service")),
     (paths::TMPFILES, include_str!("../files/tmpfiles.conf")),
 ];
 
@@ -43,11 +48,19 @@ pub fn install_units() -> Result<(), String> {
     systemctl(&["enable", "--quiet", TUNE_UNIT_NAME])
 }
 
+/// The agent runs the program just installed; the reloads it asks for start from here on.
+pub fn start_agent() -> Result<(), String> {
+    systemctl(&["enable", "--quiet", "--now", APPLY_PATH_NAME])?;
+    systemctl(&["enable", "--quiet", AGENT_UNIT_NAME])?;
+    systemctl(&["restart", AGENT_UNIT_NAME])
+}
+
 pub fn remove_units() -> Result<(), String> {
     for slot in Slot::ALL {
         let _ = systemctl(&["disable", "--quiet", "--now", &slot.unit()]);
     }
     let _ = systemctl(&["disable", "--quiet", TUNE_UNIT_NAME]);
+    let _ = systemctl(&["disable", "--quiet", "--now", AGENT_UNIT_NAME, APPLY_PATH_NAME]);
     for (path, _) in FILES {
         let _ = fs::remove_file(path);
     }

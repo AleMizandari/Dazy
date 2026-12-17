@@ -21,7 +21,16 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use wire::Message;
 
+pub use identity::{certifies, server_name};
+
 pub const DEFAULT_PORT: u16 = 7700;
+
+/// TLS for another service between the fleet's servers, on which both sides
+/// show their fleet certificate.
+pub fn members_tls(store: &Store) -> Result<(rustls::ServerConfig, rustls::ClientConfig), String> {
+    let (authority, identity) = (store.authority()?, store.identity()?);
+    Ok((identity::members_only_config(&identity, &authority)?, identity::client_config(&identity, &authority)?))
+}
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub fn new_id() -> Result<String, String> {

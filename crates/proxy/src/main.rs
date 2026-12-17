@@ -11,7 +11,9 @@ mod inject;
 mod hostmap;
 mod logger;
 mod proxy;
+mod routes;
 mod services;
+mod site;
 mod systemd;
 mod tls;
 mod uploads;
@@ -19,10 +21,8 @@ mod waap;
 
 use clap::Parser;
 use config::Config;
-use hostmap::HostMap;
 use log::{info, warn};
 use pingora::apps::HttpServerOptions;
-use pingora::lb::health_check::TcpHealthCheck;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::{ListenerConfig, TcpSocketOptions};
 use pingora::protocols::l4::stream::L4BufferSettings;
@@ -55,6 +55,20 @@ struct Cli {
     /// Look up these IPs through the ip_intel pipeline, print the results and exit
     #[arg(long, value_name = "IP", num_args = 1..)]
     check_ip: Vec<std::net::IpAddr>,
+    /// Check the configuration, rules and certificates without opening anything, and exit
+    #[arg(long)]
+    check: bool,
+    /// Print what every shared setting and every part of a rule can be, as JSON, and exit
+    #[arg(long)]
+    schema: bool,
+    /// With --check: these shared settings instead of the ones the config names
+    #[arg(long, requires = "check", requires = "shared_files")]
+    shared_config: Option<String>,
+    #[arg(long, requires = "check")]
+    shared_files: Option<String>,
+    /// With --check: these rules instead of the ones the config names
+    #[arg(long, requires = "check")]
+    rules: Option<String>,
 }
 
 /// Every connection costs a file descriptor (two when proxied), so lift the soft limit to the hard one.
@@ -175,22 +189,82 @@ fn h2_limits() -> pingora::protocols::http::v2::server::H2Options {
 }
 
 /// What a site is called in logs and in the learned state: its first host name.
-fn site_name(site: &config::SiteConfig) -> String {
-    site.hosts.first().cloned().unwrap_or_else(|| "default".into())
+fn check(cli: &Cli) -> Result<(), String> {
+    let shared = cli.shared_config.clone().map(|config| config::SharedConfig { config, files: cli.shared_files.clone().unwrap_or_default() });
+    let cfg = Config::load_with(&cli.config, shared.as_ref())?;
+    let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?;
+    let path = cli.rules.as_deref().or(cfg.rules.as_ref().map(|r| r.path.as_str()));
+    let routes = routes::Routes::build(&cfg, None)?;
+    let policy = actions::Policy::load(path, &routes.made)?;
+    if policy.uses_challenge() && sensor.is_none() {
+        return Err(format!("{}: the challenge action needs the `sensor` section in the config", path.unwrap_or("sites")));
+    }
+    if let Some(shield) = cfg.shield.clone() {
+        waf_shield::Shield::new(shield, std::time::Instant::now()).map_err(|e| format!("shield: {e}"))?;
+    }
+    println!("ok");
+    Ok(())
 }
 
-/// Any of a site's hosts names it.
-fn site_hosts(cfg: &Config) -> HostMap<String> {
-    let mut hosts = HostMap::default();
-    for sc in &cfg.sites {
-        for host in &sc.hosts {
-            hosts.insert(host, site_name(sc));
+/// For the dashboard: the shared settings as a JSON Schema, and the rule language.
+fn schema() -> serde_json::Value {
+    let mut settings = serde_json::to_value(schemars::schema_for!(Config)).expect("a schema is JSON");
+    if let Some(properties) = settings["properties"].as_object_mut() {
+        properties.retain(|name, _| !config::LOCAL.contains(&name.as_str()));
+    }
+    if let Some(required) = settings["required"].as_array_mut() {
+        required.retain(|name| !name.as_str().is_some_and(|n| config::LOCAL.contains(&n)));
+    }
+    let mut used = std::collections::BTreeSet::new();
+    let mut todo = vec![settings["properties"].clone()];
+    while let Some(part) = todo.pop() {
+        for name in refs(&part) {
+            if used.insert(name.clone()) {
+                todo.push(settings["$defs"][&name].clone());
+            }
         }
     }
-    hosts
+    if let Some(defs) = settings["$defs"].as_object_mut() {
+        defs.retain(|name, _| used.contains(name));
+    }
+    let fields: Vec<_> = waf_rules::fields().map(|(name, kind, doc)| serde_json::json!({ "name": name, "kind": kind, "doc": doc })).collect();
+    let functions: Vec<_> = waf_rules::FUNCTIONS.iter().map(|(name, call, doc)| serde_json::json!({ "name": name, "call": call, "doc": doc })).collect();
+    let operators: Vec<_> = waf_rules::OPERATORS.iter().map(|(words, kinds, doc)| serde_json::json!({ "words": words, "kinds": kinds, "doc": doc })).collect();
+    serde_json::json!({
+        "settings": settings,
+        "local": config::LOCAL,
+        "rules": {
+            "file": waf_rules::file_schema(),
+            "fields": fields,
+            "functions": functions,
+            "operators": operators,
+            "actions": actions::catalogue(),
+        },
+    })
+}
+
+fn refs(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, v)| match (key.as_str(), v.as_str().and_then(|r| r.strip_prefix("#/$defs/"))) {
+                ("$ref", Some(name)) => vec![name.to_string()],
+                _ => refs(v),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items.iter().flat_map(refs).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.schema {
+        println!("{}", serde_json::to_string_pretty(&schema()).expect("JSON"));
+        return Ok(());
+    }
+    if cli.check {
+        return check(&cli);
+    }
     let cfg = Config::load(&cli.config)?;
     // before the first ClientHello, every one of which is looked up in it
     if let Some(path) = &cfg.ja4_database {
@@ -201,13 +275,22 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     let ip_intel = cfg.ip_intel.as_ref().map(ipintel::IpIntel::new).transpose()?;
     let sensor = cfg.sensor.as_ref().map(waf_security::sensor::Sensor::new).transpose()?.map(Arc::new);
-    let site_names: Vec<String> = cfg.sites.iter().map(site_name).collect();
     // Lives as long as the process: requests keep inspections that borrow it
-    let waap: Option<&'static waap::Waap> = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &site_names)).transpose()?.map(|w| &*Box::leak(Box::new(w)));
+    let waap: Option<&'static waap::Waap> = cfg.waap.as_ref().map(|w| waap::Waap::load(w, &[])).transpose()?.map(|w| &*Box::leak(Box::new(w)));
+    // Loaded before the server starts so a bad site or certificate fails -t instead of going live
+    let routes = routes::Routes::build(&cfg, waap)?;
+    if let Some(waap) = waap {
+        waap.set_sites(routes.inspections.clone());
+    }
+    let routes: routes::Live = Arc::new(arc_swap::ArcSwap::from_pointee(routes));
     let shield = cfg
         .shield
         .clone()
-        .map(|c| waf_shield::Shield::new(c, std::time::Instant::now()))
+        .map(|mut c| {
+            // every site has its own attack detection, and room for sites added while running
+            c.capacity.sites = c.capacity.sites.max(2 * cfg.sites.len() + 64);
+            waf_shield::Shield::new(c, std::time::Instant::now())
+        })
         .transpose()
         .map_err(|e| format!("shield: {e}"))?
         .map(Arc::new);
@@ -224,9 +307,6 @@ fn run(cli: Cli) -> Result<(), String> {
     if let Some(waap) = &waap {
         let learning = if waap.learns() { "on" } else { "off" };
         info!("content inspection: {:?} mode, learning {learning}, model \"{}\"", waap.mode, waap.model_version());
-    }
-    if waap.is_none() && cfg.sites.iter().any(|s| s.waap.is_some()) {
-        return Err("a site sets `waap`, but there is no `waap` section with a model".into());
     }
     // Opened once and kept for the life of the process, as Pingora's cache wants
     let cache = match &cfg.cache {
@@ -250,40 +330,12 @@ fn run(cli: Cli) -> Result<(), String> {
         None => None,
     };
     // Loaded before the server starts so a bad rule fails -t instead of going live
-    let rules = match &cfg.rules {
-        Some(rc) => {
-            let loaded = services::modified(&rc.path);
-            let policy = actions::Policy::load(&rc.path)?;
-            if policy.uses_challenge() && sensor.is_none() {
-                return Err(format!("{}: the challenge action needs the `sensor` section in the config", rc.path));
-            }
-            info!("rules: {} active from {}", policy.rules.len(), rc.path);
-            Some((Arc::new(arc_swap::ArcSwap::from_pointee(policy)), loaded))
-        }
-        None => None,
-    };
-
-    // Certificates are loaded before the server is created so config errors surface with -t
-    let mut certs = HostMap::default();
-    let mut fallback_cert = None;
-    for site in &cfg.sites {
-        let Some(t) = &site.tls else { continue };
-        let ck = Arc::new(tls::CertKey::load(&t.cert, &t.key)?);
-        for host in &site.hosts {
-            if !certs.insert(host, ck.clone()) {
-                return Err(format!("host {host} is configured more than once"));
-            }
-        }
-        if site.default || fallback_cert.is_none() {
-            fallback_cert = Some(ck);
-        }
+    let policy = actions::Policy::load(cfg.rules.as_ref().map(|rc| rc.path.as_str()), &routes.load().made)?;
+    if policy.uses_challenge() && sensor.is_none() {
+        return Err(format!("{}: the challenge action needs the `sensor` section in the config", cfg.rules.as_ref().map_or("sites", |rc| rc.path.as_str())));
     }
-    let cert_store = fallback_cert.map(|fallback| {
-        Arc::new(tls::CertStore {
-            by_host: certs,
-            fallback,
-        })
-    });
+    info!("rules: {} active", policy.len());
+    let policy = Arc::new(arc_swap::ArcSwap::from_pointee(policy));
 
     let opt = Opt {
         upgrade: cli.upgrade,
@@ -295,48 +347,10 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut server = Server::new_with_opt_and_conf(opt, server_conf(&cfg));
     server.bootstrap();
 
-    let mut sites = HostMap::default();
-    let mut default_site = None;
-    for (i, sc) in cfg.sites.iter().enumerate() {
-        let sni = sc.upstream_sni.clone().unwrap_or_else(|| sc.hosts[0].clone());
-        let mut check = if sc.upstream_tls {
-            TcpHealthCheck::new_tls(&sni)
-        } else {
-            TcpHealthCheck::new()
-        };
-        check.peer_template.options.connection_timeout = Some(Duration::from_millis(cfg.upstream.connect_timeout_ms));
-        let health = balancer::HealthCheck {
-            check,
-            interval: Duration::from_secs(cfg.upstream.health_check_interval_secs.max(1)),
-        };
-        let name = format!("health-check-{i}");
-        let lb = balancer::Balancer::start(sc.load_balancing, &sc.upstreams, health, &name, &mut server)
-            .map_err(|e| format!("sites[{i}]: {e}"))?;
-
-        let site = Arc::new(proxy::Site {
-            name: site_name(sc),
-            lb,
-            upstream_tls: sc.upstream_tls,
-            upstream_sni: sni,
-            force_https: sc.force_https,
-            api: sc.api.clone(),
-            waap: sc.waap,
-            cache: sc.cache.clone(),
-            compression: sc.compression.clone(),
-        });
-        for host in &sc.hosts {
-            // duplicates among TLS sites were rejected above; this catches the plain-HTTP ones
-            if !sites.insert(host, site.clone()) {
-                return Err(format!("host {host} is configured more than once"));
-            }
-        }
-        if sc.default {
-            default_site = Some(site);
-        }
-    }
+    server.add_service(background_service("health-checks", routes::HealthChecks(routes.clone())));
 
     if let Some(shield) = &shield {
-        server.add_service(background_service("shield", services::ShieldTicker { shield: shield.clone(), sites: cfg.sites.iter().map(site_name).collect() }));
+        server.add_service(background_service("shield", services::ShieldTicker { shield: shield.clone(), routes: routes.clone() }));
     }
     match (&cfg.firewall, &shield) {
         (Some(fc), Some(shield)) => {
@@ -371,8 +385,7 @@ fn run(cli: Cli) -> Result<(), String> {
             sc.validate()?;
             let stats = Arc::new(waf_stats::Stats::new(sc.clone()));
             info!("stats: on{}", sc.file.as_ref().map(|f| format!(", written to {f}")).unwrap_or_default());
-            let sites = cfg.sites.iter().map(site_name).collect();
-            server.add_service(background_service("stats", services::StatsWriter { stats: stats.clone(), shield: shield.clone(), sites }));
+            server.add_service(background_service("stats", services::StatsWriter { stats: stats.clone(), shield: shield.clone(), routes: routes.clone() }));
             Some(stats)
         }
         None => None,
@@ -408,24 +421,28 @@ fn run(cli: Cli) -> Result<(), String> {
         None => None,
     };
 
-    let policy = rules.map(|(policy, loaded)| {
-        let rc = cfg.rules.as_ref().expect("rules imply their config");
-        if rc.reload_secs > 0 {
-            let reloader = services::RulesReloader {
-                path: rc.path.clone(),
-                interval: Duration::from_secs(rc.reload_secs),
-                policy: policy.clone(),
-                loaded,
-                sensor_enabled: sensor.is_some(),
-            };
-            server.add_service(background_service("rules-reload", reloader));
-        }
-        policy
-    });
+    // the rules, and the shared settings' sites and files, are taken while running
+    let fixed = match &cfg.shared {
+        Some(shared) => routes::without_sites(&std::fs::read_to_string(&shared.config).map_err(|e| format!("{}: {e}", shared.config))?)?,
+        None => Default::default(),
+    };
+    let reload_secs = cfg.rules.as_ref().map_or(2, |rc| rc.reload_secs);
+    if reload_secs > 0 && (cfg.rules.is_some() || cfg.shared.is_some()) {
+        let reloader = routes::Reloader {
+            config: cli.config.clone(),
+            rules: cfg.rules.as_ref().map(|rc| rc.path.clone()),
+            interval: Duration::from_secs(reload_secs),
+            routes: routes.clone(),
+            policy: policy.clone(),
+            waap,
+            sensor_enabled: sensor.is_some(),
+            fixed,
+        };
+        server.add_service(background_service("reload", reloader));
+    }
 
     let waf = proxy::WafProxy {
-        sites,
-        default_site,
+        routes: routes.clone(),
         limits: cfg.limits.clone(),
         upstream: cfg.upstream.clone(),
         access_log: cfg.server.access_log,
@@ -438,6 +455,7 @@ fn run(cli: Cli) -> Result<(), String> {
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
+        private_listen: cfg.dashboard_listen.as_ref().and_then(|l| l.parse().ok()),
         stats: stats.clone(),
         events,
         uploads,
@@ -470,15 +488,26 @@ fn run(cli: Cli) -> Result<(), String> {
     for addr in &cfg.listeners.http {
         service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).l4_buffer(read_buffer()));
     }
-    let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), sites: site_hosts(&cfg), stats: stats.clone() });
+    let guard = Arc::new(tls::HandshakeGuard { shield: shield.clone(), routes: routes.clone(), stats: stats.clone() });
     for addr in &cfg.listeners.https {
-        let store = cert_store.clone().expect("validated: https requires a certificate");
-        let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver(store)))
+        let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver { routes: routes.clone(), private: false }))
             .map_err(|e| format!("tls setup: {e}"))?;
         settings.enable_h2();
         let guard = guard.clone();
         settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
         service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
+    }
+
+    // the dashboard alone, privately: its own listener and certificate
+    let private_listen = cfg.dashboard_listen.as_ref().map(|l| l.parse::<std::net::SocketAddr>()).transpose().map_err(|e| format!("dashboard_listen: {e}"))?;
+    let private_sites: Vec<_> = cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_some_and(|d| d.private.is_some())).collect();
+    if let (Some(listen), Some(first)) = (private_listen, private_sites.first()) {
+        let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver { routes: routes.clone(), private: true })).map_err(|e| format!("tls setup: {e}"))?;
+        settings.enable_h2();
+        let guard = guard.clone();
+        settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
+        service.endpoints().add_listener(ListenerConfig::tcp(listen.to_string()).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
+        info!("the dashboard: privately at {listen}, as {}", first.hosts[0]);
     }
 
     info!(
@@ -494,7 +523,16 @@ fn run(cli: Cli) -> Result<(), String> {
         if token.len() < 16 {
             return Err(format!("admin: set a token of at least 16 characters in the environment variable {}", ac.token_env));
         }
-        let app = admin::Admin { token, started: std::time::Instant::now(), fleet, cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development, sites: site_hosts(&cfg) }) };
+        let app = admin::Admin {
+            token,
+            started: std::time::Instant::now(),
+            fleet,
+            cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development }),
+            shield: shield.clone(),
+            routes: routes.clone(),
+            stats: stats.clone(),
+            events: cfg.events.as_ref().map(|e| e.dir.clone().into()),
+        };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);
         info!("admin: listening on {}", ac.listen);
@@ -512,5 +550,32 @@ fn main() {
     if let Err(e) = run(cli) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shared_setting_and_rule_part_is_described() {
+        let schema = schema();
+        let settings = &schema["settings"];
+        let sections: Vec<&String> = settings["properties"].as_object().unwrap().keys().collect();
+        assert!(sections.iter().all(|s| !config::LOCAL.contains(&s.as_str())), "{sections:?}");
+        assert!(sections.iter().any(|s| *s == "sites") && sections.iter().any(|s| *s == "shield"));
+        let mut parts = vec![(String::new(), settings.clone())];
+        parts.extend(settings["$defs"].as_object().unwrap().iter().map(|(name, def)| (name.clone(), def.clone())));
+        let undescribed: Vec<String> = parts
+            .iter()
+            .flat_map(|(name, part)| {
+                part["properties"].as_object().into_iter().flatten().filter(|(_, p)| p["description"].as_str().is_none_or(str::is_empty)).map(move |(key, _)| format!("{name}.{key}"))
+            })
+            .collect();
+        assert!(undescribed.is_empty(), "settings without a doc comment: {undescribed:?}");
+        let rules = &schema["rules"];
+        assert_eq!(rules["fields"].as_array().unwrap().len(), waf_rules::field_names().count());
+        let actions: Vec<&str> = rules["actions"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["block", "allow", "log", "rate_limit", "challenge", "cache"]);
     }
 }

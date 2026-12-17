@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake clang
       - run: cargo build --release -p waf-proxy -p dazy
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: cd dashboard && npm ci && npm run build
       - run: |
           scripts/package.sh target/release dazy
           tar -czf "$ARCHIVE" dazy

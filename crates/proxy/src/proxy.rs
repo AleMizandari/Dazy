@@ -1,7 +1,7 @@
 use crate::actions::{Action, Policy};
 use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
-use crate::hostmap::{strip_port, HostMap};
+use crate::hostmap::strip_port;
 use crate::inject::{self, Csp, Injector};
 use crate::tls::Connection;
 use crate::uploads::{Refused, Upload, Uploads};
@@ -34,28 +34,43 @@ use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, S
 use waf_stats::Stats;
 
 pub struct Site {
-    /// Its first host name.
+    /// Its name: its first host unless it has one.
     pub name: String,
-    pub lb: Balancer,
+    pub lb: Arc<Balancer>,
     pub upstream_tls: bool,
     pub upstream_sni: String,
     pub force_https: bool,
     pub api: ApiScope,
     /// Content inspection mode for this site, if it differs from the global one.
     pub waap: Option<WaapMode>,
+    /// Protection paused: no rules, bot checks or content inspection.
+    pub paused: bool,
+    /// The browser sensor goes into its pages.
+    pub sensor: bool,
+    /// Its origins' timeouts and checks.
+    pub upstream: UpstreamDefaults,
     pub cache: waf_cache::SiteCache,
     pub compression: waf_cache::Compression,
+    /// The dashboard's own site, and who may reach it which way.
+    pub dashboard: Option<DashboardAccess>,
+}
+
+/// Who may reach the dashboard on the public listeners, and on
+/// `dashboard_listen`; `None`: not that way. An empty list lets anyone.
+pub struct DashboardAccess {
+    pub public: Option<waf_shield::AllowList>,
+    pub private: Option<waf_shield::AllowList>,
 }
 
 pub struct WafProxy {
-    pub sites: HostMap<Arc<Site>>,
-    pub default_site: Option<Arc<Site>>,
+    /// The sites, swapped as a whole when they change.
+    pub routes: crate::routes::Live,
     pub limits: Limits,
     pub upstream: UpstreamDefaults,
     pub access_log: bool,
     pub ip_intel: Option<Arc<IpIntel>>,
     /// Swapped as a whole when the rules file changes.
-    pub policy: Option<Arc<ArcSwap<Policy>>>,
+    pub policy: Arc<ArcSwap<Policy>>,
     pub sensor: Option<Arc<Sensor>>,
     /// The first line: floods are turned away here, before anything costly runs.
     pub shield: Option<Arc<Shield>>,
@@ -69,6 +84,8 @@ pub struct WafProxy {
     pub events: Option<Arc<waf_events::Events>>,
     /// Request bodies on their way in: how many, and how much is held.
     pub uploads: Arc<Uploads>,
+    /// This server's `dashboard_listen`, where the dashboard alone is served.
+    pub private_listen: Option<std::net::SocketAddr>,
 }
 
 /// The response cache, as the proxy uses it.
@@ -84,7 +101,16 @@ pub struct Cache {
 
 #[derive(Default)]
 pub struct Ctx {
+    /// Set once the request may go on to its site.
     site: Option<Arc<Site>>,
+    /// The site its host names, from the start: whose rules it meets.
+    routed: Option<Arc<Site>>,
+    /// The rules leave the request alone: it is for the dashboard, or for a
+    /// site whose protection is paused.
+    unruled: bool,
+    /// The dashboard's request came in on `dashboard_listen`, else on the
+    /// public listeners; `None` for every other request.
+    dashboard_way: Option<&'static str>,
     /// What a `cache` rule said about this request.
     cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
@@ -432,7 +458,8 @@ impl WafProxy {
                 }
                 held.extend_from_slice(&chunk);
             }
-            let full = held.len() >= waap.max_body_bytes;
+            let site = waap.of(&ctx.waf_site);
+            let full = held.len() >= site.max_body_bytes;
             if !end_of_stream && !full {
                 ctx.waf_body = Some(held);
                 // an empty piece means "nothing yet"; no piece at all would end the body
@@ -446,16 +473,16 @@ impl WafProxy {
             if held.is_empty() {
                 return Ok(());
             }
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Block {
+            if full && !end_of_stream && site.beyond_limit == BeyondLimit::Block {
                 ctx.action = Some("waf-too-large");
                 return Error::e_explain(ErrorType::HTTPStatus(413), "request body larger than content inspection allows");
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
+            if full && !end_of_stream && site.beyond_limit == BeyondLimit::Scan {
                 // Too large to hold back whole: read as a stream from here on,
                 // each piece forwarded once it has been read
-                let mut stream = waap.body_stream(req.uri.path(), content_type);
+                let mut stream = waap.body_stream(&ctx.waf_site, req.uri.path(), content_type);
                 let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
                     let complete = stream.push(&held, deadline);
                     (stream.worst(), complete)
@@ -539,7 +566,7 @@ impl WafProxy {
     fn count(&self, session: &Session, ctx: &Ctx, stats: &Stats) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let tls = is_tls(session);
         let behaviour = ctx
@@ -583,6 +610,9 @@ impl WafProxy {
             cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
             took: ctx.started.map(|at| at.elapsed()),
             origin: ctx.origin_took,
+            inspection: inspection(ctx),
+            found_in: ctx.waf.as_ref().map_or("", |w| w.location.as_str()),
+            bot_score: ctx.bot.map(|b| b.score),
         });
     }
 
@@ -590,7 +620,7 @@ impl WafProxy {
     fn record(&self, session: &Session, e: Option<&Error>, ctx: &Ctx, events: &waf_events::Events) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let header = |name: http::HeaderName| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
         // put together only for the few requests that have them
@@ -673,7 +703,7 @@ impl WafProxy {
         let Some(found) = found else {
             return Ok(());
         };
-        let refuse = ctx.waf_prevent && waap.refuses(found.threat);
+        let refuse = ctx.waf_prevent && waap.of(&ctx.waf_site).refuses(found.threat);
         if ctx.waf.as_ref().is_none_or(|known| found.score > known.score) {
             ctx.waf = Some(found);
         }
@@ -721,7 +751,11 @@ impl WafProxy {
     /// Runs the rules of one phase and returns what the first deciding rule
     /// decided. Rules that only count or log let the next rule run.
     fn run_rules(&self, session: &Session, ctx: &mut Ctx, phase: Phase) -> Option<Outcome> {
-        let policy = self.policy.as_ref()?.load();
+        if ctx.unruled {
+            return None;
+        }
+        let policy = self.policy.load();
+        let policy = policy.of(ctx.routed.as_ref().map(|s| s.name.as_str()));
         let wanted = |uses_waf: bool| if phase == Phase::Before { !uses_waf } else { uses_waf };
         if !policy.rules.rules().iter().any(|rule| wanted(rule.uses_waf)) {
             return None;
@@ -836,9 +870,13 @@ impl WafProxy {
                     Flow::Continue
                 }
                 Action::RateLimit(rl) => {
-                    let key = rl.key(&self.limiter, &rule.id, &facts);
+                    let key = rl.key(&self.limiter, &policy.counters[index], &facts);
                     match self.limiter.check(key, &rl.limit) {
                         Decision::Allow => Flow::Continue,
+                        Decision::Limited { .. } if rl.log_only => {
+                            info!("rule {} would refuse: {} \"{} {}{}\" (log only)", rule.id, facts.ip, facts.method, facts.host, facts.uri);
+                            Flow::Continue
+                        }
                         Decision::Limited { retry_after } => {
                             outcome = Some(Outcome::Refuse("rate-limited", rl.status, String::new(), Some(retry_after)));
                             Flow::Stop
@@ -1046,6 +1084,22 @@ fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
     }
 }
 
+/// What became of content inspection: "inspected", or why not, or not fully.
+fn inspection(ctx: &Ctx) -> &'static str {
+    match ctx.action {
+        Some("waf-over-time") => return "over-time",
+        Some("waf-too-large") => return "too-large",
+        Some("waf-partly-read") => return "partly-read",
+        _ => {}
+    }
+    match ctx.waf_selection {
+        Some(Selection::Skip("budget")) => "busy",
+        Some(Selection::Refuse) => "busy-refused",
+        Some(selection) => selection.name(),
+        None => "",
+    }
+}
+
 /// Person or program, as far as the request showed: the sensor's word for a
 /// person at the keyboard, otherwise the bot score.
 fn visitor(ctx: &Ctx) -> &'static str {
@@ -1064,7 +1118,8 @@ fn visitor(ctx: &Ctx) -> &'static str {
 }
 
 /// The headers the proxy itself sets for the origin, lowercase.
-const OWN_HEADERS: [&str; 14] = [
+const OWN_HEADERS: [&str; 15] = [
+    "x-dazy-way",
     "x-forwarded-for",
     "x-real-ip",
     "x-forwarded-proto",
@@ -1235,11 +1290,38 @@ impl ProxyHttp for WafProxy {
         let req = session.req_header();
         let host = request_host(req).map(str::to_string);
         // Unknown hosts are refused further down, after the rules have seen them
-        let site = host
-            .as_deref()
-            .and_then(|h| self.sites.get(h))
-            .or(self.default_site.as_ref())
-            .cloned();
+        let routes = self.routes.load();
+        let site = host.as_deref().and_then(|h| routes.sites.get(h)).or(routes.default_site.as_ref()).cloned();
+        drop(routes);
+        ctx.routed = site.clone();
+        // `dashboard_listen` serves the dashboard and nothing else, and the
+        // public listeners serve it only while it is public
+        let local = session.server_addr().and_then(|a| a.as_inet()).copied();
+        let private = self.private_listen.is_some_and(|listen| local.is_some_and(|l| l.port() == listen.port() && (listen.ip().is_unspecified() || l.ip() == listen.ip())));
+        let access = site.as_ref().and_then(|s| s.dashboard.as_ref()).map(|d| if private { &d.private } else { &d.public });
+        match access {
+            None if private => {
+                session.respond_error(421).await?;
+                return Ok(true);
+            }
+            None => {}
+            Some(None) => {
+                session.respond_error(421).await?;
+                return Ok(true);
+            }
+            Some(Some(allow)) => {
+                let ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+                if !allow.is_empty() && !ip.is_some_and(|ip| allow.has(ip)) {
+                    session.respond_error(403).await?;
+                    return Ok(true);
+                }
+                ctx.unruled = true;
+                ctx.dashboard_way = Some(if private { "private" } else { "public" });
+            }
+        }
+        let paused = site.as_ref().is_some_and(|s| s.paused);
+        ctx.unruled |= paused;
+        let req = session.req_header();
         let is_api = site.as_ref().is_some_and(|s| s.api.covers(&waf_rules::normal::path(req.uri.path())));
 
         ctx.is_api = is_api;
@@ -1319,7 +1401,7 @@ impl ProxyHttp for WafProxy {
         //    reported, how it behaved so far. Verified crawlers and API
         //    callers are programs by right: their behaviour is not recorded.
         let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT)) || ctx.named_bot.is_some_and(|(_, v)| v == Verification::Verified);
-        if let (Some(behaviour), Some(site), Some(ip), false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot) {
+        if let (Some(behaviour), Some(site), Some(ip), false, false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot, paused) {
             let header = |name| req.headers.get(name).and_then(|v: &http::HeaderValue| v.to_str().ok());
             let path = req.uri.path();
             let request = behaviour::Request {
@@ -1453,7 +1535,7 @@ impl ProxyHttp for WafProxy {
         }
 
         // 5. Content inspection, for what got this far and is worth it.
-        let mode = self.waap.as_ref().map(|w| site.waap.unwrap_or(w.mode)).unwrap_or(WaapMode::Off);
+        let mode = self.waap.as_ref().filter(|_| !site.paused).map(|w| site.waap.unwrap_or(w.mode)).unwrap_or(WaapMode::Off);
         if let (Some(waap), true, None) = (&self.waap, mode != WaapMode::Off, ctx.waf_selection) {
             let under_attack = self.shield.as_ref().is_some_and(|s| s.under_attack(Some(&site.name)));
             let selection = waap.select(req, verdict.score, ctx.sensor.as_ref().is_some_and(|a| a.human_input), under_attack);
@@ -1489,7 +1571,7 @@ impl ProxyHttp for WafProxy {
                     return Ok(true);
                 }
                 if let (Some(found), true) = (&ctx.waf, ctx.waf_prevent) {
-                    if waap.refuses(found.threat) {
+                    if waap.of(&ctx.waf_site).refuses(found.threat) {
                         ctx.action = Some("waf-blocked");
                         let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
                         respond(session, 403, &headers, Bytes::from_static(b"Request blocked\n")).await?;
@@ -1500,7 +1582,7 @@ impl ProxyHttp for WafProxy {
         }
         let req = session.req_header();
 
-        if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api) {
+        if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api && site.sensor && !site.paused) {
             let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
             if req.method == http::Method::GET && accept.contains("text/html") {
                 if ctx.sid.is_none() {
@@ -1743,7 +1825,7 @@ impl ProxyHttp for WafProxy {
         };
 
         let mut peer = HttpPeer::new(backend, site.upstream_tls, site.upstream_sni.clone());
-        let up = &self.upstream;
+        let up = &site.upstream;
         let opts = &mut peer.options;
         opts.connection_timeout = Some(Duration::from_millis(up.connect_timeout_ms));
         opts.total_connection_timeout = Some(Duration::from_millis(up.connect_timeout_ms * 2));
@@ -1763,7 +1845,7 @@ impl ProxyHttp for WafProxy {
         ctx: &mut Ctx,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        if ctx.connect_tries < self.upstream.connect_retries {
+        if ctx.connect_tries < ctx.site.as_ref().map_or(self.upstream.connect_retries, |s| s.upstream.connect_retries) {
             ctx.connect_tries += 1;
             e.set_retry(true);
         }
@@ -1821,9 +1903,14 @@ impl ProxyHttp for WafProxy {
         }
         let proto = if is_tls(session) { "https" } else { "http" };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
+        // which way in the dashboard was reached: confirming a new way needs it
+        upstream_request.remove_header("x-dazy-way");
+        if let Some(way) = ctx.dashboard_way {
+            upstream_request.insert_header("X-Dazy-Way", way)?;
+        }
 
         // Never let a client claim its own fingerprint or score
-        let forward = self.upstream.forward_fingerprints;
+        let forward = ctx.site.as_ref().map_or(self.upstream.forward_fingerprints, |s| s.upstream.forward_fingerprints);
         let info = client_info(session).filter(|_| forward);
         let bot = ctx.bot.filter(|_| forward);
         let score = bot.map(|b| b.score.to_string());

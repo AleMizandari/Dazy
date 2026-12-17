@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars = "1"
 aho-corasick = "1"
 # hashing only; the same BoringSSL build pingora links
 boring = "5"

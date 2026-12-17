@@ -22,7 +22,7 @@ impl Host for FakeHost {
     fn covers(&self, ban: Ban, addr: IpAddr) -> bool {
         ban.addr == addr
     }
-    fn impose(&self, ban: Ban) {
+    fn impose(&self, ban: Ban, _from: &str) {
         self.imposed.lock().unwrap().push(ban);
     }
     fn known(&self, ip: IpAddr) -> Option<String> {

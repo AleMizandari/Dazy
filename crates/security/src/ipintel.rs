@@ -22,7 +22,7 @@ const API_URL: &str = "https://api.ipgeolocation.io/v3/ipgeo-bulk";
 const API_FIELDS: &str = "location.country_code2,asn.as_number,asn.type,security,time_zone.offset,time_zone.dst_savings";
 const API_KEY_ENV: &str = "IPGEO_API_KEY";
 /// The provider API key is read from the `IPGEO_API_KEY` environment variable.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct IpIntelConfig {
     /// Shared cache across proxy nodes and restarts. Unset = memory only.
@@ -160,7 +160,7 @@ impl IpInfo {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 struct ApiItem {
     location: ApiLocation,
@@ -170,7 +170,7 @@ struct ApiItem {
     time_zone: Option<ApiTimeZone>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ApiTimeZone {
     /// Hours from UTC in standard time; fractional for half-hour zones.
     offset: f32,
@@ -178,13 +178,13 @@ struct ApiTimeZone {
     dst_savings: f32,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 struct ApiLocation {
     country_code2: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 struct ApiAsn {
     as_number: String,
@@ -192,7 +192,7 @@ struct ApiAsn {
     kind: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 struct ApiSecurity {
     threat_score: f32,

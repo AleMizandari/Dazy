@@ -1,7 +1,7 @@
 use super::*;
 
 fn stats() -> Stats {
-    Stats::new(StatsConfig { file: None, minutes: 10, top: 5 })
+    Stats::new(StatsConfig { minutes: 10, top: 5, ..StatsConfig::default() })
 }
 
 fn top<'a>(summary: &'a Summary, dim: &str) -> Vec<(&'a str, u64)> {
@@ -56,7 +56,7 @@ fn requests_are_counted_by_site_and_broken_down() {
     assert_eq!(top(minute, "bot_name"), [("GPTBot", 1)]);
     assert_eq!(top(minute, "bot_category"), [("ai-crawler", 1)]);
     assert!(!minute.top.contains_key("ja4"), "empty values are left out");
-    assert_eq!(minute.took_ms.p50, Some(5.0));
+    assert!(minute.took_ms.p50.is_some_and(|p| (2.5..=5.0).contains(&p)), "{:?}", minute.took_ms);
     assert_eq!(shop.seconds.last().unwrap().actions.get("waf-blocked"), Some(&1));
     assert_eq!(top(&snap.sites[0].windows[0], "refused"), [("banned", 1)]);
 }
@@ -152,7 +152,9 @@ fn quantiles_come_from_the_buckets() {
         t.add(Duration::from_secs(120));
     }
     let q = t.summary();
-    assert_eq!((q.p50, q.p95), (Some(1.0), Some(60_000.0)));
+    // the median is within the bucket from 0.5 to 1 ms; the slow tail past the last bound
+    assert!(q.p50.is_some_and(|p| (0.5..=1.0).contains(&p)), "{q:?}");
+    assert_eq!(q.p95, Some(60_000.0));
 }
 
 #[test]
@@ -162,4 +164,94 @@ fn the_snapshot_is_json() {
     s.tick(60);
     let json = serde_json::to_string(&s.snapshot(5)).unwrap();
     assert!(json.contains("\"site\":\"shop\"") && json.contains("\"unique_ips\":1"), "{json}");
+}
+
+#[test]
+fn user_agents_come_down_to_a_browser_or_a_program() {
+    let mut buf = [0u8; 64];
+    for (ua, seen) in [
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Chrome 131 · macOS"),
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", "Safari 18 · iOS"),
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0", "Firefox 133 · Windows"),
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "Edge 131 · Windows"),
+        ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "Googlebot"),
+        ("curl/8.5.0", "curl/8.5"),
+        ("python-requests/2.32.3", "python-requests/2.32"),
+        ("", ""),
+    ] {
+        assert_eq!(browser(ua, &mut buf), seen);
+    }
+}
+
+#[test]
+fn what_the_charts_count_and_the_breakdowns_of_what_was_stopped() {
+    let s = stats();
+    s.record(&Request { action: "waf-blocked", attacks: &["SQL Injection".to_string()], found_in: "query", ..request("shop", "198.51.100.7", "/search") });
+    s.record(&Request { action: "shield-throttled", shield: "ip-rate", ja4: "t13d", ..request("shop", "198.51.100.8", "/") });
+    s.record(&Request { rules: "log-old", visitor: "automated", client: "Python requests", bot_score: Some(4), ..request("shop", "203.0.113.1", "/") });
+    s.record(&Request { cache: "hit", bytes: 500, ..request("shop", "203.0.113.1", "/app.js") });
+    s.record(&Request { cache: "miss", origin: Some(Duration::from_millis(9)), ..request("shop", "203.0.113.1", "/product/7") });
+    s.tick(600);
+    let r = s.report(Some("shop"), Range::Hour);
+    let kind = |k: Kind| r.kinds[k as usize];
+    assert_eq!((kind(Kind::Mitigated), kind(Kind::Waf), kind(Kind::Shield), kind(Kind::Logged)), (2, 1, 1, 1));
+    assert_eq!((kind(Kind::Cached), kind(Kind::Uncached), kind(Kind::Automated), kind(Kind::Human)), (1, 1, 1, 4));
+    assert_eq!(r.cached_bytes, 500);
+    let top = |dim: &str| r.top.get(dim).map(|k| k.counts.clone()).unwrap_or_default();
+    assert_eq!(top("attack_ip"), [("198.51.100.7".to_string(), 1)]);
+    assert_eq!(top("attack_path"), [("/search".to_string(), 1)]);
+    assert_eq!(top("found_in"), [("query".to_string(), 1)]);
+    assert_eq!(top("shield_ja4"), [("t13d".to_string(), 1)]);
+    assert_eq!(top("auto_client"), [("Python requests".to_string(), 1)]);
+    assert_eq!(top("score"), [("1-9".to_string(), 1)]);
+    assert_eq!(top("hit_path"), [("/app.js".to_string(), 1)]);
+    assert_eq!(top("miss_path"), [("/product/{id}".to_string(), 1)]);
+    assert_eq!(r.points.last().unwrap().requests, 5);
+    let view = r.view(5);
+    assert_eq!(view.unique_ips, 3);
+    assert!(view.sent_ms.p50.is_some() && view.cached_ms.p50.is_some());
+}
+
+#[test]
+fn hours_go_to_disk_and_come_back_for_the_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StatsConfig { top: 5, dir: Some(dir.path().to_string_lossy().into()), ..StatsConfig::default() };
+    let s = Stats::new(cfg.clone());
+    let start = 1_000 * 3600;
+    // three hours, a request every 18 minutes: ten in all
+    for minute in 0..180u64 {
+        if minute % 18 == 0 {
+            s.record(&request("shop", "203.0.113.1", "/"));
+        }
+        s.tick(start + minute * 60);
+    }
+    s.tick(start + 180 * 60);
+    let done = s.take_hours();
+    assert_eq!(done.iter().map(|h| h.at).collect::<Vec<_>>(), [start, start + 3600, start + 7200]);
+    hours::write(&cfg, done, start + 180 * 60).unwrap();
+    s.record(&request("shop", "203.0.113.2", "/"));
+    s.tick(start + 181 * 60);
+    let day = s.report(Some("shop"), Range::Day);
+    assert_eq!(day.requests, 11, "three hours from disk and the hour under way");
+    assert_eq!(day.step, 600);
+    let all = s.report(None, Range::Day);
+    assert_eq!(all.sites.get("shop").map(|t| t.requests), Some(11));
+    assert_eq!(hours::totals(&cfg, start, start + 3 * 3600).get(hours::ALL).map(|t| t.requests), Some(10));
+}
+
+#[test]
+fn reports_of_two_servers_add_up() {
+    let a = stats();
+    let b = stats();
+    a.record(&request("shop", "203.0.113.1", "/a"));
+    b.record(&request("shop", "203.0.113.1", "/b"));
+    b.record(&request("shop", "203.0.113.2", "/b"));
+    a.tick(600);
+    b.tick(600);
+    let mut sum = a.report(Some("shop"), Range::Hour);
+    sum.merge(b.report(Some("shop"), Range::Hour), 5);
+    let view = sum.view(5);
+    assert_eq!((view.requests, view.unique_ips), (3, 2), "the same address on two servers counts once");
+    assert_eq!(view.top["path"][0].value, "/b");
+    assert_eq!(view.points.iter().map(|p| p.requests).sum::<u64>(), 3);
 }

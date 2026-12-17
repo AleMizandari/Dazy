@@ -1098,10 +1098,19 @@ fn bans_made_here_are_shared_and_bans_from_elsewhere_are_not() {
 
     s.take_ban_changes();
     let remote = SharedBan { addr: v4(3), network: false, secs: 120 };
-    assert!(s.impose_shared(remote, sim.at(banned_at)));
+    assert!(s.impose_shared(remote, sim.at(banned_at), 7));
     assert_eq!(reason(s.check(&get(v4(3)), sim.at(banned_at + 1000))), "banned");
     assert!(s.take_shared_bans().is_empty(), "a peer's ban is not sent back out");
     assert_eq!(s.take_ban_changes(), [BanChange::Imposed { addr: v4(3), prefix: 32, secs: 120 }], "but the firewall applies it");
+
+    let listed = s.bans(sim.at(banned_at));
+    let of = |addr| listed.iter().find(|b| b.addr == addr && !b.network).unwrap();
+    assert_eq!(of(v4(3)).why, Why::Fleet(7));
+    assert_eq!(of(v4(3)).left, Duration::from_secs(120));
+    assert!(matches!(of(v4(1)).why, Why::Strikes(_) | Why::Manual));
+    assert!(listed.windows(2).all(|w| w[0].left >= w[1].left), "longest left first");
+    s.unban(v4(3), false);
+    assert!(!s.bans(sim.at(banned_at)).iter().any(|b| b.addr == v4(3)));
 }
 
 #[test]
@@ -1111,11 +1120,28 @@ fn a_shared_ban_is_bounded() {
     cfg.allow = vec!["10.0.0.0/8".into()];
     let s = sim.shield(cfg);
     let ban = |addr: &str, secs| SharedBan { addr: ip(addr), network: false, secs };
-    assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0)), "never the allow list");
-    assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0)));
-    assert!(s.impose_shared(ban("192.0.2.9", u32::MAX), sim.at(0)));
+    assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0), 7), "never the allow list");
+    assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0), 7));
+    assert!(s.impose_shared(ban("192.0.2.9", u32::MAX), sim.at(0), 7));
     let held = s.active_bans(sim.at(0));
     assert_eq!(held, [ban("192.0.2.9", 6 * 3600)], "no longer than the longest ban here");
-    assert!(!s.impose_shared(ban("192.0.2.9", 60), sim.at(1000)), "a shorter ban does not shorten it");
+    assert!(!s.impose_shared(ban("192.0.2.9", 60), sim.at(1000), 7), "a shorter ban does not shorten it");
     assert!(s.active_bans(sim.at(6 * 3600 * 1000)).is_empty());
+}
+
+#[test]
+fn the_challenge_in_an_attack_and_the_cache_guard_can_be_turned_off() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.attack.challenge = false;
+    cfg.cache_misses.enabled = false;
+    let s = sim.shield(cfg);
+    let mut rng = Lcg(5);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    let during = steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    assert!(!during.iter().any(|d| matches!(d, Decision::Challenge { .. })));
+    for n in 0..1000 {
+        assert_eq!(s.check_miss(&miss(v4(100 + n % 3), true, false), sim.at(711_000)), Decision::Allow);
+    }
 }

@@ -3,14 +3,16 @@ use waf_security::ipintel::IpIntelConfig;
 use waf_security::sensor::SensorConfig;
 use std::net::IpAddr;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerSection,
     pub listeners: Listeners,
+    /// Timeouts and sizes for clients' connections and requests.
     #[serde(default)]
     pub limits: Limits,
+    /// Timeouts and health checks towards the origins.
     #[serde(default)]
     pub upstream: UpstreamDefaults,
     /// Source IPs dropped right after accept(), before TLS or HTTP parsing.
@@ -45,6 +47,7 @@ pub struct Config {
     /// `verified_bots: null` turns it off.
     #[serde(default = "default_verified_bots")]
     pub verified_bots: Option<waf_security::verified_bots::VerifiedBotsConfig>,
+    /// Memory for the rules' `rate_limit` counters.
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     /// Rule engine. Omit the section to run without rules.
@@ -75,11 +78,73 @@ pub struct Config {
     /// Needs the `nft` command and CAP_NET_ADMIN. Off unless set.
     #[serde(default)]
     pub firewall: Option<crate::firewall::FirewallConfig>,
+    /// The fleet's shared settings, kept by `dazy agent`: every key not in
+    /// [`LOCAL`] comes from there. Off unless set.
+    #[serde(default)]
+    pub shared: Option<SharedConfig>,
+    /// The dashboard and its API: where they are reached, and by whom.
+    #[serde(default)]
+    pub dashboard: Option<DashboardConfig>,
+    /// Where this server's agent serves the dashboard in private mode, e.g.
+    /// an address on a private network or VPN: `"10.0.0.5:8443"`.
+    #[serde(default)]
+    pub dashboard_listen: Option<String>,
+    /// The sites protected, each with its hosts and origins.
     pub sites: Vec<SiteConfig>,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardMode {
+    /// Every server's proxy serves it at `host`, behind the shield, as a site.
+    Public,
+    /// Only each server's agent serves it, at its own `dashboard_listen`.
+    Private,
+}
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardConfig {
+    /// Public, through the proxies, or private, on each server's own address.
+    pub mode: DashboardMode,
+    /// The name it is reached at; passkeys belong to it.
+    pub host: String,
+    /// Its certificate and key, usually `file:NAME` shared files.
+    pub tls: TlsConfig,
+    /// Only these addresses and networks may reach it; empty: anyone.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// While a change of how it is reached waits to be confirmed: the way
+    /// before, which works too until then.
+    #[serde(default)]
+    pub before: Option<Box<DashboardConfig>>,
+    /// When that change was made (seconds since 1970); unconfirmed for two
+    /// minutes, it is undone. The agent reads it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub since: Option<u64>,
+}
+
+impl DashboardConfig {
+    /// This way and, while a change waits, the one before.
+    pub fn ways(&self) -> Vec<&DashboardConfig> {
+        std::iter::once(self).chain(self.before.as_deref()).collect()
+    }
+}
+
+/// Settings that belong to one server: everything else may be shared by the fleet.
+pub const LOCAL: [&str; 12] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared", "dashboard_listen"];
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SharedConfig {
+    pub config: String,
+    /// Where `file:NAME` in the shared settings points.
+    pub files: String,
+}
+
 /// Sizes and the disk folder of the response cache.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     pub memory_mb: u64,
@@ -99,7 +164,7 @@ impl Default for CacheConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiskCacheConfig {
     pub path: String,
@@ -130,7 +195,7 @@ impl CacheConfig {
 /// The admin listener. Every request must carry the token, in
 /// `Authorization: Bearer <token>`; the token is read from the environment,
 /// never from this file.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Where it listens: keep it on a private address.
@@ -144,7 +209,7 @@ fn default_admin_token_env() -> String {
     "WAF_ADMIN_TOKEN".into()
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RulesConfig {
     /// YAML file with the rules.
@@ -154,7 +219,7 @@ pub struct RulesConfig {
     pub reload_secs: u64,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Counters held in memory, across all `rate_limit` rules. The least recently
@@ -172,7 +237,7 @@ fn default_rules_reload_secs() -> u64 {
     2
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSection {
     /// Worker threads. 0 = one per CPU core.
@@ -214,7 +279,7 @@ impl Default for ServerSection {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Listeners {
     #[serde(default)]
@@ -228,16 +293,18 @@ pub struct Listeners {
     pub tcp_fastopen: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Max wait for the next chunk of request data from a client.
     pub client_read_timeout_secs: u64,
+    /// Max wait for a client to take the next chunk of a response.
     pub client_write_timeout_secs: u64,
     /// Idle keep-alive connections are closed after this long.
     pub keepalive_timeout_secs: u64,
     /// Requests served per connection before it is closed. 0 = unlimited.
     pub keepalive_requests: u32,
+    /// Idle HTTP/2 connections are closed after this long.
     pub h2_idle_timeout_secs: u64,
     /// A new TLS connection must send its first request within this long, and
     /// on HTTP/1 every later request header must arrive within this long of
@@ -258,14 +325,17 @@ pub struct Limits {
     /// after `body_grace_secs` to get going: a body of N bytes may take the
     /// grace plus N / rate seconds. 0 = no minimum.
     pub body_min_rate: u64,
+    /// Seconds a body gets before `body_min_rate` applies.
     pub body_grace_secs: u64,
     /// Requests whose body is still arriving, per address (an IPv6 /64) and
     /// in all. Each holds a connection to the origin. 0 = unlimited.
     pub uploads_per_ip: usize,
+    /// The same, for all addresses together.
     pub uploads_total: usize,
     /// Bytes of request bodies held in memory until content inspection has
     /// read them, per address and in all. 0 = unlimited.
     pub body_hold_per_ip_bytes: usize,
+    /// The same, for all addresses together.
     pub body_hold_total_bytes: usize,
 }
 
@@ -292,15 +362,20 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpstreamDefaults {
+    /// How long connecting to an origin may take; also for the health check.
     pub connect_timeout_ms: u64,
+    /// Max wait for the origin's next chunk of a response.
     pub read_timeout_secs: u64,
+    /// Max wait for the origin to take the next chunk of a request.
     pub write_timeout_secs: u64,
+    /// Idle connections to origins are kept this long for reuse.
     pub idle_timeout_secs: u64,
     /// Extra connection attempts (on another backend) when connecting fails.
     pub connect_retries: u8,
+    /// Seconds between checks that each origin takes connections.
     pub health_check_interval_secs: u64,
     /// Send the client's bot score and JA3 / JA4 / HTTP/2 fingerprints to the backend as request headers.
     pub forward_fingerprints: bool,
@@ -320,15 +395,21 @@ impl Default for UpstreamDefaults {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
+    /// What the site is called in the rules file, the stats and the event
+    /// log. Its first host when left out.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Exact names or `*.example.com` wildcards.
     pub hosts: Vec<String>,
     /// Backends: `"host:port"`, or `{ addr: "host:port", weight: 3 }`.
     pub upstreams: Vec<UpstreamConfig>,
+    /// How requests are spread over the upstreams.
     #[serde(default)]
     pub load_balancing: LoadBalancing,
+    /// Connect to the upstreams over TLS.
     #[serde(default)]
     pub upstream_tls: bool,
     /// SNI / Host verification name for TLS upstreams. Defaults to the first host.
@@ -341,10 +422,23 @@ pub struct SiteConfig {
     /// `true` for the whole site, or a list of path prefixes like `["/api/", "/graphql"]`.
     #[serde(default)]
     pub api: ApiScope,
-    /// Content inspection for this site, when it should differ from the `waap`
-    /// section: `off`, `detect` or `prevent`.
+    /// Content inspection for this site, where it differs from the `waap`
+    /// section: `off`, `detect` or `prevent`, or the settings that differ.
     #[serde(default)]
-    pub waap: Option<crate::waap::Mode>,
+    pub waap: Option<crate::site::WaapOverride>,
+    /// Protection paused: requests go to the origin without rules, bot checks
+    /// or content inspection. The shield still turns floods away.
+    #[serde(default)]
+    pub paused: bool,
+    /// Addresses always let in past the rules, or always refused.
+    #[serde(default)]
+    pub access: crate::site::Access,
+    /// What is done to kinds of client: bots, addresses, countries.
+    #[serde(default)]
+    pub bots: crate::site::Bots,
+    /// Where the origins' timeouts and checks differ from the `upstream` section.
+    #[serde(default)]
+    pub upstream: crate::site::SiteUpstream,
     /// Serve requests whose Host matches no site.
     #[serde(default)]
     pub default: bool,
@@ -354,11 +448,37 @@ pub struct SiteConfig {
     /// How this site's responses are compressed for visitors.
     #[serde(default)]
     pub compression: waf_cache::Compression,
+    /// The site's certificate and key, for HTTPS.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// The dashboard's own site, and who may reach it which way: made from
+    /// the `dashboard` section, never written.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dashboard: Option<DashboardSite>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+/// Who may reach the dashboard on the public listeners, and on this server's
+/// `dashboard_listen`; `None`: not that way. An empty list lets anyone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DashboardSite {
+    pub public: Option<Vec<String>>,
+    pub private: Option<Vec<String>>,
+}
+
+/// Who may come when either list may: an empty list lets anyone.
+fn either(a: Option<Vec<String>>, b: &[String]) -> Option<Vec<String>> {
+    match a {
+        None => Some(b.to_vec()),
+        Some(a) if a.is_empty() || b.is_empty() => Some(Vec::new()),
+        Some(mut a) => {
+            a.extend(b.iter().filter(|n| !a.contains(n)).cloned().collect::<Vec<_>>());
+            Some(a)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ApiScope {
     Site(bool),
@@ -371,6 +491,13 @@ impl Default for ApiScope {
     }
 }
 
+impl SiteConfig {
+    /// Its name, or its first host.
+    pub fn name(&self) -> String {
+        self.name.clone().or_else(|| self.hosts.first().cloned()).unwrap_or_else(|| "default".into())
+    }
+}
+
 impl ApiScope {
     pub fn covers(&self, path: &str) -> bool {
         match self {
@@ -380,16 +507,17 @@ impl ApiScope {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum UpstreamConfig {
     Addr(String),
     Weighted(WeightedUpstream),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeightedUpstream {
+    /// `host:port`.
     pub addr: String,
     /// Share of traffic relative to the other upstreams. 0 = configured but idle.
     #[serde(default = "one")]
@@ -412,7 +540,7 @@ impl UpstreamConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadBalancing {
     /// Take turns.
@@ -427,11 +555,15 @@ fn one() -> usize {
     1
 }
 
-#[derive(Debug, Deserialize)]
+/// Where each server's agent serves the API.
+pub const DASHBOARD_API: &str = "127.0.0.1:7702";
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// PEM file: leaf certificate followed by any intermediates.
     pub cert: String,
+    /// PEM file: the certificate's private key.
     pub key: String,
 }
 
@@ -441,10 +573,108 @@ fn yes() -> bool {
 
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        let cfg: Config = serde_yaml::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+        Self::load_with(path, None)
+    }
+
+    /// Loads `path`, with the shared settings from `shared` instead of where it says.
+    pub fn load_with(path: &str, shared: Option<&SharedConfig>) -> Result<Self, String> {
+        let mut doc = read_mapping(path)?;
+        let named = match doc.get("shared") {
+            Some(value) => Some(serde_yaml::from_value::<SharedConfig>(value.clone()).map_err(|e| format!("{path}: shared: {e}"))?),
+            None => None,
+        };
+        let shared = shared.cloned().or(named);
+        if let Some(shared) = &shared {
+            for (key, value) in read_mapping(&shared.config)? {
+                let name = key.as_str().unwrap_or_default().to_string();
+                if LOCAL.contains(&name.as_str()) {
+                    return Err(format!("{}: `{name}` belongs to each server, not to the fleet", shared.config));
+                }
+                if doc.contains_key(&key) {
+                    return Err(format!("`{name}` is set in both {path} and {}", shared.config));
+                }
+                doc.insert(key, value);
+            }
+            if shared.files.is_empty() {
+                return Err(format!("{path}: shared.files is empty"));
+            }
+        }
+        let mut cfg: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(doc)).map_err(|e| format!("parse {path}: {e}"))?;
+        cfg.shared = shared;
+        cfg.resolve_files()?;
+        cfg.add_dashboard();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Its API is on this server, at the agent, which nothing reaches but
+    /// the proxy: the proxy serves it as one more site, without the rules or
+    /// content inspection so that no rule can keep the fleet's owners out of
+    /// it, on the public listeners or on `dashboard_listen` alone. While a
+    /// change of way waits, both ways work; two of one host make one site.
+    fn add_dashboard(&mut self) {
+        let Some(dashboard) = &self.dashboard else { return };
+        let mut hosts: Vec<(&DashboardConfig, DashboardSite)> = Vec::new();
+        for way in dashboard.ways() {
+            let at = match hosts.iter().position(|(w, _)| w.host == way.host) {
+                Some(at) => at,
+                None => {
+                    hosts.push((way, DashboardSite::default()));
+                    hosts.len() - 1
+                }
+            };
+            let reach = &mut hosts[at].1;
+            match way.mode {
+                DashboardMode::Public => reach.public = either(reach.public.take(), &way.allow),
+                DashboardMode::Private if self.dashboard_listen.is_some() => reach.private = either(reach.private.take(), &way.allow),
+                DashboardMode::Private => {}
+            }
+        }
+        let sites: Vec<_> = hosts.into_iter().filter(|(_, reach)| *reach != DashboardSite::default()).map(|(way, reach)| (way.host.clone(), way.tls.clone(), reach)).collect();
+        for (host, tls, reach) in sites {
+            self.sites.push(SiteConfig {
+                name: None,
+                hosts: vec![host],
+                upstreams: vec![UpstreamConfig::Addr(DASHBOARD_API.into())],
+                load_balancing: LoadBalancing::default(),
+                upstream_tls: false,
+                upstream_sni: None,
+                force_https: true,
+                api: ApiScope::Paths(vec!["/api/".into()]),
+                waap: Some(crate::site::WaapOverride::Mode(crate::waap::Mode::Off)),
+                paused: false,
+                access: Default::default(),
+                bots: Default::default(),
+                upstream: Default::default(),
+                default: false,
+                cache: waf_cache::SiteCache { enabled: false, ..Default::default() },
+                compression: Default::default(),
+                tls: Some(tls),
+                dashboard: Some(reach),
+            });
+        }
+    }
+
+    fn resolve_files(&mut self) -> Result<(), String> {
+        let files = self.shared.as_ref().map(|s| s.files.clone());
+        if let Some(dashboard) = &mut self.dashboard {
+            let mut ways = vec![&mut dashboard.tls];
+            if let Some(before) = &mut dashboard.before {
+                ways.push(&mut before.tls);
+            }
+            for tls in ways {
+                tls.cert = resolve_file(&tls.cert, files.as_deref())?;
+                tls.key = resolve_file(&tls.key, files.as_deref())?;
+            }
+        }
+        for site in &mut self.sites {
+            if let Some(tls) = &mut site.tls {
+                for path in [&mut tls.cert, &mut tls.key] {
+                    *path = resolve_file(path, files.as_deref())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -462,11 +692,33 @@ impl Config {
                 return Err(format!("sites[{i}]: no upstreams"));
             }
             site.compression.validate().map_err(|e| format!("sites[{i}]: {e}"))?;
+            crate::site::MadeRules::of(&site.access, &site.bots).map_err(|e| format!("sites[{i}]: {e}"))?;
+            if site.name.as_ref().is_some_and(|n| n.is_empty() || n.contains(char::is_whitespace)) {
+                return Err(format!("sites[{i}]: a name is one word"));
+            }
             if let ApiScope::Paths(prefixes) = &site.api {
                 if let Some(bad) = prefixes.iter().find(|p| !p.starts_with('/')) {
                     return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));
                 }
             }
+        }
+        if let Some(listen) = &self.dashboard_listen {
+            listen.parse::<std::net::SocketAddr>().map_err(|e| format!("dashboard_listen {listen}: {e}"))?;
+        }
+        if let Some(dashboard) = &self.dashboard {
+            if dashboard.ways().iter().any(|w| w.mode == DashboardMode::Private) && self.dashboard_listen.is_none() {
+                log::info!("the dashboard is private, and this server has no dashboard_listen: it is not served here");
+            }
+            for way in dashboard.ways() {
+                if way.host.is_empty() || way.host.contains(['/', ':', ' ']) {
+                    return Err(format!("dashboard.host \"{}\" is not a host name", way.host));
+                }
+                waf_shield::AllowList::parse(&way.allow).map_err(|e| format!("dashboard: {e}"))?;
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        if let Some(name) = self.sites.iter().map(SiteConfig::name).find(|n| !names.insert(n.clone())) {
+            return Err(format!("two sites are called {name}"));
         }
         if self.sites.iter().filter(|s| s.default).count() > 1 {
             return Err("more than one site marked `default`".into());
@@ -476,6 +728,25 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn read_mapping(path: &str) -> Result<serde_yaml::Mapping, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    match serde_yaml::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))? {
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        serde_yaml::Value::Null => Ok(Default::default()),
+        _ => Err(format!("{path}: not a mapping of settings")),
+    }
+}
+
+/// `file:NAME`, a file the fleet shares, as a path in `files`.
+fn resolve_file(path: &str, files: Option<&str>) -> Result<String, String> {
+    let Some(name) = path.strip_prefix("file:") else { return Ok(path.to_string()) };
+    let files = files.ok_or_else(|| format!("{path}: shared files need the `shared` section"))?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
+        return Err(format!("{path}: a shared file's name is letters, digits, '.', '_' and '-'"));
+    }
+    Ok(format!("{files}/{name}"))
 }
 
 fn default_shield() -> Option<waf_shield::ShieldConfig> {
@@ -508,6 +779,68 @@ mod tests {
         let minimal = "listeners: { http: [\"127.0.0.1:80\"] }\nsites: []\n";
         assert!(serde_yaml::from_str::<Config>(minimal).unwrap().cache.is_some());
         assert!(serde_yaml::from_str::<Config>(&format!("{minimal}cache: null\n")).unwrap().cache.is_none());
+    }
+
+    #[test]
+    fn shared_settings_are_merged_and_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let shared = write("shared.yaml", "limits: { keepalive_requests: 7 }\nsites:\n  - hosts: [a.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: { cert: \"file:a.pem\", key: \"file:a.key\" }\n");
+        let local = write("waf.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {shared}, files: /x }}\n"));
+        let cfg = Config::load(&local).unwrap();
+        assert_eq!(cfg.limits.keepalive_requests, 7);
+        assert_eq!(cfg.sites[0].tls.as_ref().unwrap().key, "/x/a.key");
+
+        let both = write("both.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\nlimits: {{}}\nshared: {{ config: {shared}, files: /x }}\n"));
+        assert!(Config::load(&both).unwrap_err().contains("set in both"));
+        let sneaky = write("sneaky.yaml", "listeners: { http: [\"0.0.0.0:1\"] }\nsites: []\n");
+        let over = SharedConfig { config: sneaky, files: "/x".into() };
+        assert!(Config::load_with(&local, Some(&over)).unwrap_err().contains("belongs to each server"));
+        assert!(resolve_file("file:../etc/shadow", Some("/x")).is_err());
+        assert!(resolve_file("file:a.key", None).is_err());
+    }
+
+    #[test]
+    fn the_dashboard_is_a_site_of_its_own_in_public_mode_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let site = "sites:\n  - hosts: [a.test]\n    upstreams: [\"127.0.0.1:1\"]\n";
+        let way = |mode: &str, host: &str| format!("mode: {mode}\n  host: {host}\n  tls: {{ cert: \"file:d.pem\", key: \"file:d.key\" }}\n  allow: [\"10.0.0.0/8\"]\n");
+        let local = |shared: &str| write("waf.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\ndashboard_listen: \"10.0.0.5:8443\"\nshared: {{ config: {shared}, files: /x }}\n"));
+
+        let public = write("public.yaml", &format!("{site}dashboard:\n  {}", way("public", "dash.test")));
+        let cfg = Config::load(&local(&public)).unwrap();
+        let dash = cfg.sites.iter().find(|s| s.hosts == ["dash.test"]).expect("the dashboard's site");
+        assert_eq!(dash.dashboard, Some(DashboardSite { public: Some(vec!["10.0.0.0/8".into()]), private: None }));
+        assert_eq!(dash.tls.as_ref().unwrap().cert, "/x/d.pem");
+        assert!(matches!(&dash.upstreams[0], UpstreamConfig::Addr(a) if a == DASHBOARD_API));
+        assert!(matches!(dash.waap, Some(crate::site::WaapOverride::Mode(crate::waap::Mode::Off))));
+
+        let private = write("private.yaml", &format!("{site}dashboard:\n  {}", way("private", "dash.test")));
+        let cfg = Config::load(&local(&private)).unwrap();
+        let dash = cfg.sites.iter().find(|s| s.hosts == ["dash.test"]).expect("served on dashboard_listen");
+        assert_eq!(dash.dashboard, Some(DashboardSite { public: None, private: Some(vec!["10.0.0.0/8".into()]) }));
+        let elsewhere = write("elsewhere.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\nshared: {{ config: {private}, files: /x }}\n"));
+        assert_eq!(Config::load(&elsewhere).unwrap().sites.len(), 1, "a server without dashboard_listen does not serve it privately");
+
+        let switching = write("switching.yaml", &format!("{site}dashboard:\n  {}  since: 5\n  before:\n    {}", way("private", "dash.test"), way("public", "old.test").replace("\n  ", "\n    ")));
+        let cfg = Config::load(&local(&switching)).unwrap();
+        assert!(cfg.sites.iter().any(|s| s.hosts == ["old.test"]), "the way before still works until the switch is confirmed");
+
+        let same_host = write("same.yaml", &format!("{site}dashboard:\n  {}  since: 5\n  before:\n    {}", way("private", "dash.test"), way("public", "dash.test").replace("\n  ", "\n    ").replace("10.0.0.0/8", "192.0.2.0/24")));
+        let cfg = Config::load(&local(&same_host)).unwrap();
+        let dash: Vec<_> = cfg.sites.iter().filter(|s| s.hosts == ["dash.test"]).collect();
+        assert_eq!(dash.len(), 1, "one host, one site");
+        assert_eq!(dash[0].dashboard, Some(DashboardSite { public: Some(vec!["192.0.2.0/24".into()]), private: Some(vec!["10.0.0.0/8".into()]) }));
+        assert_eq!(either(Some(vec!["a".into()]), &[]), Some(vec![]), "anyone, either way");
     }
 
     #[test]

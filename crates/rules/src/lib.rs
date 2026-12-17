@@ -12,32 +12,87 @@ mod fields;
 mod functions;
 pub mod normal;
 
-pub use fields::{field_names, Facts, IpFacts};
+pub use fields::{field_names, fields, Facts, IpFacts};
+pub use functions::{FUNCTIONS, OPERATORS};
 
 use fields::{FieldDef, FIELDS, SCHEME};
 use serde::Deserialize;
 use std::collections::HashSet;
 use wirefilter::{ExecutionContext, Field, Filter};
 
-#[derive(Deserialize)]
+/// A rules file: the rules every site runs, and each site's own.
+#[derive(Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
-struct RuleFile {
+pub struct RuleFile {
+    /// Checked in order, for every site, before a site's own; a rule whose
+    /// action stops (block, allow, challenge) ends it.
     #[serde(default)]
-    rules: Vec<RuleSource>,
+    pub rules: Vec<RuleSource>,
+    /// Each site's own rules, by the site's name.
+    #[serde(default)]
+    pub sites: std::collections::BTreeMap<String, SiteRules>,
 }
 
-#[derive(Deserialize)]
+/// A site's rules, in the order they run: custom rules, rate limits, bot
+/// rules, then cache rules.
+#[derive(Deserialize, schemars::JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SiteRules {
+    /// Blocks, allows, challenges and logs.
+    pub custom: Vec<RuleSource>,
+    /// `rate_limit` rules.
+    pub rate_limits: Vec<RuleSource>,
+    /// Blocks, allows, challenges and logs about bots.
+    pub bots: Vec<RuleSource>,
+    /// `cache` rules.
+    pub cache: Vec<RuleSource>,
+}
+
+const ANSWERS: [&str; 4] = ["block", "allow", "log", "challenge"];
+
+impl SiteRules {
+    /// The rules in the order they run, each checked to belong to its list.
+    pub fn ordered(self) -> Result<Vec<RuleSource>, String> {
+        let lists = [("custom", self.custom, &ANSWERS[..]), ("rate_limits", self.rate_limits, &["rate_limit"][..]), ("bots", self.bots, &ANSWERS[..]), ("cache", self.cache, &["cache"][..])];
+        let mut all = Vec::new();
+        for (name, list, actions) in lists {
+            if let Some(rule) = list.iter().find(|r| !actions.contains(&r.action.as_str())) {
+                return Err(format!("rule '{}': {name} take {}, not {}", rule.id, actions.join(", "), rule.action));
+            }
+            all.extend(list);
+        }
+        Ok(all)
+    }
+}
+
+impl RuleFile {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        serde_yaml::from_str::<Option<Self>>(text).map(Option::unwrap_or_default).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema, Clone, Debug)]
 #[serde(deny_unknown_fields)]
-struct RuleSource {
-    id: String,
+pub struct RuleSource {
+    /// Unique; recorded in the event log for each request it matched.
+    pub id: String,
     #[serde(default)]
-    description: String,
-    expression: String,
-    action: String,
+    pub description: String,
+    /// What a request must be, in the rule language: fields, operators, functions.
+    pub expression: String,
+    /// block, allow, log, rate_limit, challenge or cache.
+    pub action: String,
+    /// The action's settings.
     #[serde(default)]
-    params: serde_yaml::Value,
+    #[schemars(with = "serde_json::Value")]
+    pub params: serde_yaml::Value,
     #[serde(default = "yes")]
-    enabled: bool,
+    pub enabled: bool,
+}
+
+/// The rule file's form, as a JSON Schema.
+pub fn file_schema() -> schemars::Schema {
+    schemars::schema_for!(RuleFile)
 }
 
 fn yes() -> bool {
@@ -72,18 +127,17 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    pub fn load(path: &str) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        Self::from_yaml(&text).map_err(|e| format!("{path}: {e}"))
+    /// The rules every site runs, from a rules file's text.
+    pub fn from_yaml(text: &str) -> Result<Self, String> {
+        Self::compile(RuleFile::parse(text)?.rules)
     }
 
-    pub fn from_yaml(text: &str) -> Result<Self, String> {
-        let file: RuleFile = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+    pub fn compile(sources: impl IntoIterator<Item = RuleSource>) -> Result<Self, String> {
         let mut ids = HashSet::new();
         let mut rules = Vec::new();
         let mut used = vec![false; FIELDS.len()];
 
-        for src in file.rules {
+        for src in sources {
             if src.id.is_empty() {
                 return Err("a rule has an empty id".into());
             }
@@ -357,5 +411,14 @@ rules:
         let flags: Vec<bool> = set.rules().iter().map(|r| r.uses_waf).collect();
         assert_eq!(flags, [false, true]);
     }
-}
 
+    #[test]
+    fn the_catalogue_s_examples_work() {
+        assert!(matches(r#"any(sensor.findings[*] eq "webdriver")"#));
+        assert!(matches(r#"http.host wildcard "*.EXAMPLE.com" and not http.host strict wildcard "*.EXAMPLE.com""#));
+        assert!(matches(r#"waf.score in {90..100} and ip.src in {185.220.101.0/24}"#));
+        assert!(matches(r#"ip.src.asnum & 1"#));
+        assert_eq!(fields().count(), field_names().count());
+        assert!(fields().all(|(_, kind, doc)| !kind.is_empty() && doc.ends_with('.')));
+    }
+}

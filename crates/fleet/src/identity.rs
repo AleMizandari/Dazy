@@ -91,10 +91,17 @@ fn chain(identity: &Identity, authority: &Authority) -> Result<(Vec<CertificateD
 }
 
 pub fn server_config(identity: &Identity, authority: &Authority) -> Result<ServerConfig, String> {
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(authority.roots()?), provider())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| e.to_string())?;
+    with_clients(identity, authority, true)
+}
+
+/// For a service that only the fleet's servers may use.
+pub fn members_only_config(identity: &Identity, authority: &Authority) -> Result<ServerConfig, String> {
+    with_clients(identity, authority, false)
+}
+
+fn with_clients(identity: &Identity, authority: &Authority, strangers: bool) -> Result<ServerConfig, String> {
+    let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(authority.roots()?), provider());
+    let verifier = if strangers { builder.allow_unauthenticated() } else { builder }.build().map_err(|e| e.to_string())?;
     let (certs, key) = chain(identity, authority)?;
     ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])

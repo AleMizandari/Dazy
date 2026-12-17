@@ -58,7 +58,8 @@ pub trait Host: Send + Sync + 'static {
     fn take_bans(&self) -> Vec<Ban>;
     fn active_bans(&self) -> Vec<Ban>;
     fn covers(&self, ban: Ban, addr: IpAddr) -> bool;
-    fn impose(&self, ban: Ban);
+    /// A ban `from` the server of that id imposed.
+    fn impose(&self, ban: Ban, from: &str);
     fn known(&self, ip: IpAddr) -> Option<String>;
     fn learn(&self, ip: IpAddr, info: &str);
 }
@@ -512,7 +513,7 @@ impl Fleet {
             replaced.close.notify_one();
         }
         info!("fleet: connected to server {} at {}", peer.id, peer.addr);
-        self.listen(reader, &link).await;
+        self.listen(reader, &link, &peer.id).await;
         let mut links = self.inner.links.lock().expect("links");
         if links.get(&peer.id).is_some_and(|link| link.serial == serial) {
             links.remove(&peer.id);
@@ -522,7 +523,7 @@ impl Fleet {
         writing.abort();
     }
 
-    async fn listen(&self, mut reader: ReadHalf<TlsStream<TcpStream>>, reply: &Link) {
+    async fn listen(&self, mut reader: ReadHalf<TlsStream<TcpStream>>, reply: &Link, peer: &str) {
         let mut budget = Budget::new();
         let mut stopping = self.inner.stopping.subscribe();
         loop {
@@ -537,7 +538,7 @@ impl Fleet {
             match message {
                 Message::Ping => {}
                 Message::Members(list) => self.merge(&list),
-                Message::Bans(bans) => self.take_bans(bans, &mut budget),
+                Message::Bans(bans) => self.take_bans(bans, &mut budget, peer),
                 Message::Ask { query, mut ips } => {
                     ips.truncate(MAX_IPS);
                     let found = ips.into_iter().filter_map(|ip| Some((ip, self.inner.host.known(ip)?))).collect();
@@ -559,7 +560,7 @@ impl Fleet {
     }
 
     /// Imposes a peer's bans, but none of a fleet server and none past the budget.
-    fn take_bans(&self, bans: Vec<Ban>, budget: &mut Budget) {
+    fn take_bans(&self, bans: Vec<Ban>, budget: &mut Budget, from: &str) {
         let servers: Vec<IpAddr> = self.inner.members.lock().expect("members").iter().map(|m| m.addr).collect();
         let counters = &self.inner.counters;
         Counters::add(&counters.bans_received, bans.len());
@@ -568,7 +569,7 @@ impl Fleet {
                 continue;
             }
             if budget.take() {
-                self.inner.host.impose(ban);
+                self.inner.host.impose(ban, from);
             } else {
                 Counters::add(&counters.bans_over_limit, 1);
             }

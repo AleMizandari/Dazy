@@ -16,7 +16,7 @@ use serde::Deserialize;
 use std::net::IpAddr;
 
 /// One way to name the sender, as written in the configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdentifierConfig {
     /// `source_ip`, `header`, `cookie`, `jwt` or `x_forwarded_for`.
