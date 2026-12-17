@@ -41,6 +41,10 @@ past a floor), or past a fixed ceiling. Then:
   banned (`attack.patience`, 30 refusals): a botnet whose members each stay
   under every limit, or each send a short burst and move on, is then dropped
   in the kernel instead of being answered one request at a time;
+- a program that carries what the flood is throttled by (its TLS fingerprint,
+  User-Agent or path) and asks for something the check cannot be shown on is
+  banned sooner, at its fifth refusal (`attack.flagged_cost`); a page, which a
+  person may yet answer, keeps the full patience;
 - requests from banned clients don't count towards the attack, so it ends once
   what is left of the flood is banned.
 

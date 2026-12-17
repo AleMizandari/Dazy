@@ -217,6 +217,10 @@ shield:
     patience: { per_sec: 0.5, burst: 30 }   # refusals an address may be given during an
                                       # attack without passing the check; past that,
                                       # it is banned
+    flagged_cost: 6                   # what one refusal costs of it when the request
+                                      # carries what the flood is throttled by and is
+                                      # not a page the check could be shown on: such a
+                                      # program is banned at its fifth refusal
   heavy_hitters:                      # during an attack, a TLS fingerprint, User-Agent,
     enabled: true                     # path or network carrying most of the surge is
                                       # throttled by itself: botnets on many addresses

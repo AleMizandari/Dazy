@@ -269,6 +269,12 @@ pub struct AttackConfig {
     /// Refusals (challenges, throttles) an address may be given during an
     /// attack without proving itself. Past that, it is banned.
     pub patience: Rate,
+    /// What one refusal costs of that patience when the request carries what
+    /// the flood is throttled by (its JA4, User-Agent, path) and is not a page
+    /// the challenge could be shown on: a program that cannot answer it. With
+    /// the default patience, such a client is banned at its fifth refusal
+    /// instead of its thirtieth.
+    pub flagged_cost: f64,
     /// During an attack, visitors that have not proven themselves are given
     /// the challenge. Off: only the tightened limits and the throttling of
     /// what carries the surge.
@@ -292,6 +298,7 @@ impl Default for AttackConfig {
             warmup_secs: 60.0,
             tighten_factor: 4.0,
             patience: Rate::new(0.5, 30.0),
+            flagged_cost: 6.0,
             challenge: true,
         }
     }
@@ -418,6 +425,9 @@ impl ShieldConfig {
         }
         let a = &self.attack;
         a.patience.validate("attack.patience")?;
+        if !(a.flagged_cost >= 1.0 && a.flagged_cost <= a.patience.burst) {
+            return Err("attack.flagged_cost must be within 1..=attack.patience.burst".into());
+        }
         let positive = [
             ("baseline_secs", a.baseline_secs),
             ("fast_secs", a.fast_secs),

@@ -944,11 +944,13 @@ impl WafProxy {
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
         let ja4 = client_info(session).map(|info| info.ja4.as_str());
         let verified = ctx.verified;
+        // where the challenge could be shown: see `act_on_shield`
+        let page = self.sensor.is_some() && is_page(req) && !ctx.is_api;
         let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
             return Ok(false);
         };
         let decision = shield.check(
-            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified },
+            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified, page },
             std::time::Instant::now(),
         );
         let path = path.to_string();
