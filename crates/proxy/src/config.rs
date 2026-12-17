@@ -865,5 +865,9 @@ mod tests {
         let paths = scope(r#"["/api/", "/graphql"]"#);
         assert!(paths.covers("/api/v1/users") && paths.covers("/graphql"));
         assert!(!paths.covers("/") && !paths.covers("/apiary") && !paths.covers("/docs/api/"));
+        // read in the normal form, as the proxy reads them: path parameters as the origin does
+        let normal = |raw| paths.covers(&waf_rules::normal::path(raw));
+        assert!(normal("/api;jsessionid=1/v1") && normal("/public/..;/api/x") && normal("/graphql;x"));
+        assert!(!normal("/apiary;x/") && !normal("/api;/../docs"));
     }
 }
