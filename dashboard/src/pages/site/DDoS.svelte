@@ -95,7 +95,7 @@
         ? "Kept failing the challenge in an attack"
         : ban.why === "manual"
           ? "By hand"
-          : (({ rate: "Over the request limit", "net-rate": "Network over limit", "conn-rate": "Too many connections", "net-conn-rate": "Network: too many connections", "slow-body": "Slow request bodies", handshake: "Unfinished TLS handshakes", "cache-miss-rate": "Busting the cache", "too-many-conns": "Too many open connections" }) as Record<string, string>)[ban.reason] ?? `${ban.level + 1} strike${ban.level ? "s" : ""}`;
+          : (({ rate: "Over the request limit", "net-rate": "Network over limit", "conn-rate": "Too many connections", "net-conn-rate": "Network: too many connections", "slow-body": "Slow request bodies", uploads: "Too many uploads at once", handshake: "Unfinished TLS handshakes", "cache-miss-rate": "Busting the cache", "too-many-conns": "Too many open connections" }) as Record<string, string>)[ban.reason] ?? `${ban.level + 1} strike${ban.level ? "s" : ""}`;
 
   onMount(() => {
     if (tab === "access") loadBans();
