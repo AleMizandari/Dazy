@@ -336,11 +336,16 @@ pub struct Limits {
     /// Requests whose body is still arriving, per address (an IPv6 /64) and
     /// in all. Each holds a connection to the origin. 0 = unlimited.
     pub uploads_per_ip: usize,
+    /// The same, per network (`shield.ipv4_prefix` / `ipv6_prefix`, a /24
+    /// and a /48 by default): one IPv6 /48 holds thousands of /64s.
+    pub uploads_per_network: usize,
     /// The same, for all addresses together.
     pub uploads_total: usize,
     /// Bytes of request bodies held in memory until content inspection has
     /// read them, per address and in all. 0 = unlimited.
     pub body_hold_per_ip_bytes: usize,
+    /// The same, per network.
+    pub body_hold_per_network_bytes: usize,
     /// The same, for all addresses together.
     pub body_hold_total_bytes: usize,
 }
@@ -361,8 +366,10 @@ impl Default for Limits {
             body_min_rate: 500,
             body_grace_secs: 20,
             uploads_per_ip: 64,
+            uploads_per_network: 256,
             uploads_total: 4096,
             body_hold_per_ip_bytes: 16 << 20,
+            body_hold_per_network_bytes: 64 << 20,
             body_hold_total_bytes: 512 << 20,
         }
     }
