@@ -3,7 +3,8 @@
 //! it, and long before nftables sees it. A ban carries its own end, checked in
 //! the kernel, so one the proxy fails to lift still runs out.
 //!
-//! Linux only, and only when clang was there at build time (see `build.rs`).
+//! Linux 5.18 or later, and only when clang was there at build time (see
+//! `build.rs`). Loading it takes CAP_BPF and CAP_NET_ADMIN.
 
 use std::net::IpAddr;
 

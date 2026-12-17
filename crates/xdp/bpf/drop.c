@@ -12,6 +12,7 @@
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)BPF_FUNC_map_lookup_elem;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
+static long (*bpf_xdp_load_bytes)(struct xdp_md *ctx, __u32 offset, void *buf, __u32 len) = (void *)BPF_FUNC_xdp_load_bytes;
 
 // Banned until the value, in CLOCK_MONOTONIC nanoseconds. Room for the
 // shield's own 100,000 bans (`capacity.bans`); an LRU map is allocated whole,
@@ -67,22 +68,26 @@ int drop_banned(struct xdp_md *ctx)
 		return XDP_PASS;
 	__u16 proto = eth->h_proto;
 	void *l3 = eth + 1;
+	__u32 l3_at = sizeof(*eth);
 	if (proto == be16(ETH_P_8021Q) || proto == be16(ETH_P_8021AD)) {
 		struct vlan *vlan = l3;
 		if ((void *)(vlan + 1) > end)
 			return XDP_PASS;
 		proto = vlan->proto;
 		l3 = vlan + 1;
+		l3_at += sizeof(*vlan);
 	}
 
-	struct tcphdr *tcp;
 	int hit;
 	if (proto == be16(ETH_P_IP)) {
 		struct iphdr *ip = l3;
 		if ((void *)(ip + 1) > end || ip->protocol != IPPROTO_TCP || (ip->frag_off & be16(0x1fff)))
 			return XDP_PASS;
-		tcp = (void *)ip + ip->ihl * 4;
-		if ((void *)(tcp + 1) > end || !bpf_map_lookup_elem(&ports, &tcp->dest))
+		// The TCP header starts after the IP options. A packet pointer moved
+		// by a length read from the packet needs CAP_PERFMON; the helper
+		// reads at any offset without it.
+		__u16 dest;
+		if (bpf_xdp_load_bytes(ctx, l3_at + ip->ihl * 4 + 2, &dest, sizeof(dest)) || !bpf_map_lookup_elem(&ports, &dest))
 			return XDP_PASS;
 		__u32 key = ip->saddr;
 		hit = banned(&banned_v4, &key);
@@ -90,7 +95,7 @@ int drop_banned(struct xdp_md *ctx)
 		struct ipv6hdr *ip6 = l3;
 		if ((void *)(ip6 + 1) > end || ip6->nexthdr != IPPROTO_TCP)
 			return XDP_PASS;
-		tcp = (void *)(ip6 + 1);
+		struct tcphdr *tcp = (void *)(ip6 + 1);
 		if ((void *)(tcp + 1) > end || !bpf_map_lookup_elem(&ports, &tcp->dest))
 			return XDP_PASS;
 		__u64 key;
