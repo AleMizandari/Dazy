@@ -1,4 +1,6 @@
 <script lang="ts">
+  import RangeBar from "../../components/analytics/RangeBar.svelte";
+  import CacheAnalytics from "../../components/analytics/CacheAnalytics.svelte";
   import { onMount } from "svelte";
   import { message } from "../../lib/api";
   import { config } from "../../lib/config.svelte";
@@ -67,12 +69,14 @@
   <div class="content">
     <div class="header">
       <h1>Caching</h1>
-      <button class="btn" disabled={!writable} onclick={() => (purging = true)}>Purge cache</button>
+      <div class="actions">{#if tab === "analytics"}<RangeBar />{/if}<button class="btn" disabled={!writable} onclick={() => (purging = true)}>Purge cache</button></div>
     </div>
-    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[base, "Settings"], [`${base}/rules`, "Cache rules"]]} />
+    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[`${base}/analytics`, "Analytics"], [base, "Settings"], [`${base}/rules`, "Cache rules"]]} />
     {#if !on}<div class="banner"><p>The cache is off on every server (<code>cache: null</code> in each server's own settings).</p></div>{/if}
 
-    {#if tab === "settings"}
+    {#if tab === "analytics"}
+      <CacheAnalytics {site} />
+    {:else if tab === "settings"}
       <div class="card">
         <Row label="Cache this site"><Toggle disabled={!writable} on={get("enabled")} onchange={(v) => set("enabled", v ? undefined : false, "Cache this site")} /></Row>
         <Row label="Development mode" desc={development ? `Skipping the cache for ${left(development.until - now())} more` : "Skip the cache for 3 hours"}>

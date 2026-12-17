@@ -22,6 +22,7 @@
 
   const fleetNav: [string, string, string][] = [
     ["/sites", "globe", "Sites"],
+    ["/analytics", "activity", "Analytics"],
     ["/fleet", "network", "Fleet"],
     ["/versions", "history", "Versions"],
     ["/audit", "file", "Audit log"],
@@ -31,12 +32,14 @@
     ["/keys", "key", "API keys"],
     ["/access", "lock", "Dashboard access"],
   ];
-  const siteNav = $derived<[string, string, string][]>([
+  // a section's link opens its analytics; the section stays lit on all its tabs
+  const siteNav = $derived<[string, string, string, string?][]>([
     [base, "grid", "Overview"],
-    [`${base}/waf`, "shield", "WAF"],
-    [`${base}/ddos`, "zap", "DDoS"],
-    [`${base}/bots`, "bot", "Bot Protection"],
-    [`${base}/caching`, "database", "Caching"],
+    [`${base}/analytics`, "activity", "Analytics"],
+    [`${base}/waf`, "shield", "WAF", `${base}/waf/analytics`],
+    [`${base}/ddos`, "zap", "DDoS", `${base}/ddos/analytics`],
+    [`${base}/bots`, "bot", "Bot Protection", `${base}/bots/analytics`],
+    [`${base}/caching`, "database", "Caching", `${base}/caching/analytics`],
     [`${base}/origins`, "server", "Origins"],
     [`${base}/tls`, "lock", "SSL/TLS"],
     [`${base}/settings`, "sliders", "Settings"],
@@ -63,8 +66,8 @@
   }
 </script>
 
-{#snippet item([href, icon, label]: [string, string, string])}
-  <a {href} class="nav" class:active={active(href)}><Icon name={icon} />{label}</a>
+{#snippet item([href, icon, label, to]: [string, string, string, string?])}
+  <a href={to ?? href} class="nav" class:active={active(href)}><Icon name={icon} />{label}</a>
 {/snippet}
 
 <div class="shell">

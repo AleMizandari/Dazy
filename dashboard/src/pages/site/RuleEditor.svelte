@@ -35,7 +35,8 @@
 
   const p = structuredClone(existing?.params ?? {});
   let name = $state(existing?.description ?? existing?.id ?? "");
-  let expression = $state(existing?.expression ?? "");
+  // a new rule may come with its expression, from an event in the analytics
+  let expression = $state(existing?.expression ?? new URLSearchParams(location.search).get("expression") ?? "");
   // svelte-ignore state_referenced_locally
   let action = $state(existing?.action ?? (list === "rate_limits" ? "rate_limit" : list === "cache" ? "cache" : "block"));
   // svelte-ignore state_referenced_locally

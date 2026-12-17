@@ -7,7 +7,7 @@ documents, so their comments stay, and each deploy is one version.
 ## Working on it
 
 ```sh
-cargo run -p waf-api --example dev     # the API on 127.0.0.1:7702, with sample sites
+cargo run -p waf-api --example dev     # the API on 127.0.0.1:7702, with sample sites and a week of made-up traffic
 cd dashboard && npm install && npm run dev
 ```
 
@@ -16,6 +16,9 @@ set a password and an authenticator app, and sign in. Nothing is kept when it
 stops. `npm run check` type-checks, `npm test` tests the rule builder's
 expressions, and `npm run build` writes `dist/`; `npx vite preview` serves the
 build under the policy the API serves it with.
+
+The analytics pages read `/analytics` and `/analytics/events`; their charts
+are plain SVG (`src/components/analytics`).
 
 ## In a release
 

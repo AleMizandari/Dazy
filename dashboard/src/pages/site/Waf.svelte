@@ -17,6 +17,8 @@
   import SitePage from "../../components/SitePage.svelte";
   import Tabs from "../../components/Tabs.svelte";
   import Toggle from "../../components/Toggle.svelte";
+  import RangeBar from "../../components/analytics/RangeBar.svelte";
+  import WafAnalytics from "../../components/analytics/WafAnalytics.svelte";
 
   let { site, tab = "settings" }: { site: string; tab?: string } = $props();
   const s = $derived(new SiteSettings(site));
@@ -46,6 +48,14 @@
   const time = $derived(fleet(["waap", "time"], {}));
   const senders = $derived<any[]>(fleet(["waap", "learning", "source_identifiers"], []));
   const senderNames: Record<string, string> = { source_ip: "Client IP", header: "Header", cookie: "Cookie", jwt: "Token claim", x_forwarded_for: "X-Forwarded-For" };
+  // an exception may come from an event in the analytics, its request filled in
+  $effect(() => {
+    const asked = new URLSearchParams(location.search);
+    if (tab === "exceptions" && asked.has("exception") && writable) {
+      editing = { index: -1, path: asked.get("exception") ?? "", location: asked.get("part") ?? "", param: asked.get("name") ?? "", indicators: [] };
+      history.replaceState(null, "", location.pathname);
+    }
+  });
   const parts: [string, string][] = [["", "Anywhere"], ["url", "URL"], ["url_param", "Query parameter"], ["header", "Header"], ["cookie", "Cookie"], ["body", "Body"], ["referer", "Referer"], ["referer_param", "Referer parameter"]];
   let bodyText = $state("");
   $effect(() => {
@@ -73,13 +83,15 @@
 
 <SitePage {site} page="WAF">
   <div class="content">
-    <h1>WAF</h1>
-    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[base, "Settings"], [`${base}/rules`, "Custom rules"], [`${base}/exceptions`, "Exceptions"]]} />
+    <div class="header"><h1>WAF</h1>{#if tab === "analytics"}<RangeBar />{/if}</div>
+    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[`${base}/analytics`, "Analytics"], [base, "Settings"], [`${base}/rules`, "Custom rules"], [`${base}/exceptions`, "Exceptions"]]} />
     {#if !on && tab !== "rules"}
       <div class="banner"><p>Content inspection is off for the whole fleet: its settings have no <code>waap</code> section with a model.</p></div>
     {/if}
 
-    {#if tab === "settings"}
+    {#if tab === "analytics"}
+      <WafAnalytics {site} />
+    {:else if tab === "settings"}
       <div class="card">
         <Row label="Mode">
           <Segmented disabled={!on || !writable} options={[["off", "Off"], ["detect", "Detect"], ["prevent", "Prevent"]]} value={mode} onchange={(v) => setOwn("mode", v, "Mode", capitalize)} />

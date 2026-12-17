@@ -1,4 +1,6 @@
 <script lang="ts">
+  import RangeBar from "../../components/analytics/RangeBar.svelte";
+  import DdosAnalytics from "../../components/analytics/DdosAnalytics.svelte";
   import { onMount } from "svelte";
   import { get, message, post } from "../../lib/api";
   import { config } from "../../lib/config.svelte";
@@ -105,10 +107,12 @@
 
 <SitePage {site} page="DDoS">
   <div class="content">
-    <h1>DDoS</h1>
-    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[base, "Settings"], [`${base}/rate-limiting`, "Rate limiting"], [`${base}/access`, "IP access"]]} />
+    <div class="header"><h1>DDoS</h1>{#if tab === "analytics"}<RangeBar />{/if}</div>
+    <Tabs current={tab === "settings" ? base : `${base}/${tab}`} tabs={[[`${base}/analytics`, "Analytics"], [base, "Settings"], [`${base}/rate-limiting`, "Rate limiting"], [`${base}/access`, "IP access"]]} />
 
-    {#if tab === "settings"}
+    {#if tab === "analytics"}
+      <DdosAnalytics {site} />
+    {:else if tab === "settings"}
       {#if !on}<div class="banner"><p>The shield is off for the fleet (<code>shield: null</code>).</p></div>{/if}
       <p class="note">The shield works before a request's site is known, on connections and addresses: these settings are the same for every site.</p>
       <div class="card">

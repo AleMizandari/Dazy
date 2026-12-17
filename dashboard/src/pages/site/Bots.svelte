@@ -1,4 +1,6 @@
 <script lang="ts">
+  import RangeBar from "../../components/analytics/RangeBar.svelte";
+  import BotAnalytics from "../../components/analytics/BotAnalytics.svelte";
   import { config } from "../../lib/config.svelte";
   import { session } from "../../lib/session.svelte";
   import { fleet, setFleet, SiteSettings } from "../../lib/sites";
@@ -58,13 +60,15 @@
 
 <SitePage {site} page="Bot Protection">
   <div class="content">
-    <h1>Bot Protection</h1>
+    <div class="header"><h1>Bot Protection</h1>{#if tab === "analytics"}<RangeBar />{/if}</div>
     <Tabs
       current={tab === "challenge" ? base : `${base}/${tab}`}
-      tabs={[[base, "Challenge"], [`${base}/verified`, "Verified bots"], [`${base}/behaviour`, "Behaviour"], [`${base}/reputation`, "IP reputation"], [`${base}/rules`, "Bot rules"]]}
+      tabs={[[`${base}/analytics`, "Analytics"], [base, "Challenge"], [`${base}/verified`, "Verified bots"], [`${base}/behaviour`, "Behaviour"], [`${base}/reputation`, "IP reputation"], [`${base}/rules`, "Bot rules"]]}
     />
 
-    {#if tab === "challenge"}
+    {#if tab === "analytics"}
+      <BotAnalytics {site} />
+    {:else if tab === "challenge"}
       {#if !sensorOn}<div class="banner"><p>The browser sensor and the challenge need the fleet's <code>sensor</code> section, with the built script.</p></div>{/if}
       <div class="card">
         <Row label="Browser sensor" desc="Checks visitors from inside the browser">

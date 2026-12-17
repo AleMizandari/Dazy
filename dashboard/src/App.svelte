@@ -25,11 +25,15 @@
   import Keys from "./pages/Keys.svelte";
   import Access from "./pages/Access.svelte";
   import Account from "./pages/Account.svelte";
+  import Analytics from "./pages/Analytics.svelte";
+  import SiteAnalytics from "./pages/site/Analytics.svelte";
 
   const routes: [string, Component<any>][] = [
     ["/sites", Sites],
     ["/sites/new", AddSite],
     ["/sites/:site", Overview],
+    ["/sites/:site/analytics", SiteAnalytics],
+    ["/sites/:site/analytics/:tab", SiteAnalytics],
     ["/sites/:site/waf", Waf],
     ["/sites/:site/waf/:tab", Waf],
     ["/sites/:site/ddos", DDoS],
@@ -42,6 +46,7 @@
     ["/sites/:site/origins", Origins],
     ["/sites/:site/tls", Tls],
     ["/sites/:site/settings", SiteSettings],
+    ["/analytics", Analytics],
     ["/fleet", Fleet],
     ["/versions", Versions],
     ["/audit", Audit],
