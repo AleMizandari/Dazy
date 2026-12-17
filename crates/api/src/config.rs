@@ -312,15 +312,17 @@ pub async fn audit(State(api): State<Api>, caller: Caller, Query(page): Query<Pa
     caller.need(Scope::Read)?;
     let admin = api.admin();
     let limit = page.limit.unwrap_or(100).min(1000);
-    let entries: Vec<_> = admin
+    let mut entries: Vec<_> = admin
         .audit
         .iter()
         .rev()
+        .chain(admin.refused.iter().rev())
         .filter(|e| page.before.is_none_or(|b| e.time < b))
         .filter(|e| page.actor.as_ref().is_none_or(|a| &e.actor == a))
         .filter(|e| page.action.as_ref().is_none_or(|a| e.action.starts_with(a.as_str())))
-        .take(limit)
         .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.time));
+    entries.truncate(limit);
     ok(json!(entries))
 }
 

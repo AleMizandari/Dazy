@@ -38,9 +38,12 @@ limits:
   body_min_rate: 500               # bytes a second on average, after the grace: a body
   body_grace_secs: 20              # of N bytes may take 20 s + N/500 s. 0 = no minimum
   uploads_per_ip: 64               # under way at once, per address (an IPv6 /64)...
+  uploads_per_network: 256         # ...per network (shield prefixes: /24, /48)...
   uploads_total: 4096              # ...and in all; past that, 429 and 503
   body_hold_per_ip_bytes: 16777216     # held for inspection, per address...
+  body_hold_per_network_bytes: 67108864  # ...per network...
   body_hold_total_bytes: 536870912     # ...and in all
+  # Going over an address's own cap counts as a strike against it.
   # On HTTP/2, where Pingora has no timeout for reading a body, a body that has
   # not begun to arrive, or is held and stops arriving, for client_read_timeout_secs
   # ends its connection. Each of these counts as a strike against the address.
@@ -137,7 +140,8 @@ waap:
     window_minutes: 120
     # How senders are told apart, in order of preference; the first one a request
     # carries wins. Without this list every client address is one sender, which
-    # is right unless the site sits behind a CDN or a proxy.
+    # is right unless the site sits behind a CDN or a proxy. Headers and the
+    # forwarded address count only in requests from the x_forwarded_for proxies.
     # source_identifiers:
     #   - { source: header, values: [X-User-Id] }        # a header naming the user
     #   - { source: cookie, values: [session] }          # a cookie naming the user

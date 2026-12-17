@@ -379,9 +379,12 @@ fn run(cli: Cli) -> Result<(), String> {
     let l = &cfg.limits;
     let uploads = Arc::new(uploads::Uploads::new(uploads::Caps {
         per_ip: l.uploads_per_ip,
+        per_network: l.uploads_per_network,
         total: l.uploads_total,
         hold_per_ip: l.body_hold_per_ip_bytes,
+        hold_per_network: l.body_hold_per_network_bytes,
         hold_total: l.body_hold_total_bytes,
+        networks: cfg.shield.as_ref().map_or_else(|| waf_shield::ShieldConfig::default().prefixes(), |s| s.prefixes()),
     }));
     if l.client_read_timeout_secs > 0 {
         let watch = services::UploadWatch { uploads: uploads.clone(), shield: shield.clone(), idle: Duration::from_secs(l.client_read_timeout_secs) };

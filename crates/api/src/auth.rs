@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use waf_control::admin::{scopes_of, Audit, Op, Session, User};
+use waf_control::admin::{network, scopes_of, Audit, Op, Session, User};
 
 const TICKET: u64 = 5 * 60;
 const ENROL: u64 = 15 * 60;
@@ -140,14 +140,27 @@ fn factors(user: &User) -> Vec<&'static str> {
 }
 
 pub(crate) async fn failed(api: &Api, client: &Client, name: &str, why: &str) -> Fail {
-    let _ = api.submit(Op::LoginFailed { name: name.into() }, Audit { ok: false, ..audit(api, client, name, "login", why) }).await;
+    let op = Op::LoginFailed { name: name.into(), network: network(client.ip) };
+    let _ = api.submit(op, Audit { ok: false, ..audit(api, client, name, "login", why) }).await;
     Fail::unauthorized(why)
+}
+
+/// Refuses a locked out client before anything it sent is checked, so that
+/// the answer says nothing of whether it was right.
+pub(crate) fn unlocked(client: &Client, user: &User) -> Result<(), Fail> {
+    match user.locked(&network(client.ip), now()) {
+        Some(until) => Err(Fail::forbidden(format!("the account is locked for {} more minutes after failed sign-ins", (until - now()).div_ceil(60)))),
+        None => Ok(()),
+    }
 }
 
 pub async fn login(State(api): State<Api>, client: Client, Json(body): Json<Login>) -> Answer {
     guess(&api, &client)?;
     let admin = api.admin();
     let user = admin.users.get(&body.name).filter(|u| u.is_active()).cloned();
+    if let Some(user) = &user {
+        unlocked(&client, user)?;
+    }
     let hash = user.as_ref().map(|u| u.password.clone()).unwrap_or_default();
     let password = body.password.clone();
     let right = api.hashing(move || crypto::verify_password(&password, &hash)).await?;
@@ -157,9 +170,6 @@ pub async fn login(State(api): State<Api>, client: Client, Json(body): Json<Logi
         }
         return Err(Fail::unauthorized("wrong name or password"));
     };
-    if user.locked_until > now() {
-        return Err(Fail::forbidden(format!("the account is locked for {} more minutes after failed sign-ins", (user.locked_until - now()).div_ceil(60))));
-    }
     let ticket = crypto::seal(&api.key(), "login", now() + TICKET, &user.name);
     ok(json!({ "ticket": ticket, "factors": factors(&user) }))
 }
@@ -170,9 +180,12 @@ pub struct Second {
     code: String,
 }
 
-pub(crate) fn ticket(api: &Api, ticket: &str) -> Result<User, Fail> {
+/// The user a login ticket is for, unless the client is locked out of it.
+pub(crate) fn ticket(api: &Api, client: &Client, ticket: &str) -> Result<User, Fail> {
     let name: String = crypto::open(&api.key(), "login", now(), ticket).ok_or_else(|| Fail::unauthorized("the sign-in has expired: start again"))?;
-    api.admin().users.get(&name).cloned().ok_or_else(|| Fail::unauthorized("sign in again"))
+    let user = api.admin().users.get(&name).cloned().ok_or_else(|| Fail::unauthorized("sign in again"))?;
+    unlocked(client, &user)?;
+    Ok(user)
 }
 
 pub async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Option<u64>, recovery: Option<String>, nonce: Option<(String, u64)>, how: &str) -> Answer {
@@ -190,7 +203,7 @@ pub async fn open_session(api: &Api, client: &Client, user: &User, totp_step: Op
 
 pub async fn login_totp(State(api): State<Api>, client: Client, Json(body): Json<Second>) -> Answer {
     guess(&api, &client)?;
-    let user = ticket(&api, &body.ticket)?;
+    let user = ticket(&api, &client, &body.ticket)?;
     let secret = user.totp.clone().ok_or_else(|| Fail::bad("this user has no authenticator app"))?;
     let Some(step) = crypto::totp_step(&secret, &body.code, now()) else {
         return Err(failed(&api, &client, &user.name, "wrong code").await);
@@ -200,7 +213,7 @@ pub async fn login_totp(State(api): State<Api>, client: Client, Json(body): Json
 
 pub async fn login_recovery(State(api): State<Api>, client: Client, Json(body): Json<Second>) -> Answer {
     guess(&api, &client)?;
-    let user = ticket(&api, &body.ticket)?;
+    let user = ticket(&api, &client, &body.ticket)?;
     let hash = sha256(&normal_code(&body.code));
     if !user.recovery.iter().any(|c| crypto::same(c, &hash)) {
         return Err(failed(&api, &client, &user.name, "wrong recovery code").await);
@@ -277,6 +290,7 @@ pub async fn sudo(State(api): State<Api>, client: Client, caller: Caller, header
     guess(&api, &client)?;
     let hash = caller.session.clone().ok_or_else(|| Fail::bad("an API key has no session"))?;
     let user = api.admin().user(&caller.user).map_err(Fail::unauthorized)?.clone();
+    unlocked(&client, &user)?;
     let (password, stored) = (body.password.clone(), user.password.clone());
     if !api.hashing(move || crypto::verify_password(&password, &stored)).await? {
         return Err(failed(&api, &client, &user.name, "wrong password").await);

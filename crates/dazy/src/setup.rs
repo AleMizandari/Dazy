@@ -3,9 +3,8 @@
 
 use crate::{cmd, paths};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const STARTER_CONFIG: &str = include_str!("../files/waf.yaml");
 const SECRETS: [&str; 2] = ["WAF_ADMIN_TOKEN", "WAF_SENSOR_SECRET"];
@@ -34,12 +33,15 @@ fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(buffer.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Created with its mode, so that a secret is never readable by others.
 fn write_new(path: &str, content: &str, mode: u32) -> Result<bool, String> {
-    if Path::new(path).exists() {
-        return Ok(false);
-    }
-    fs::write(path, content)
-        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+    let mut file = match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    file.write_all(content.as_bytes())
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
         .map_err(|e| format!("{path}: {e}"))?;
     Ok(true)
 }
@@ -59,4 +61,20 @@ pub fn configuration() -> Result<bool, String> {
     }
     write_new(paths::ENV, &secrets, 0o600)?;
     write_new(paths::CONFIG, STARTER_CONFIG, 0o644)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_is_created_private_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env");
+        let path = path.to_str().unwrap();
+        assert!(write_new(path, "A=1\n", 0o600).unwrap());
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!write_new(path, "A=2\n", 0o600).unwrap());
+        assert_eq!(fs::read_to_string(path).unwrap(), "A=1\n");
+    }
 }

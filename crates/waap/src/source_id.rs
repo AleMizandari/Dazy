@@ -22,7 +22,9 @@ pub struct IdentifierConfig {
     /// `source_ip`, `header`, `cookie`, `jwt` or `x_forwarded_for`.
     pub source: String,
     /// For `header`: header names. For `cookie`: cookie names. For `jwt`: claim
-    /// names. For `x_forwarded_for`: the networks of trusted proxies.
+    /// names. For `x_forwarded_for`: the networks of trusted proxies. The
+    /// forwarded address and the headers count only in requests a trusted
+    /// proxy sent, since a client can write any header.
     #[serde(default)]
     pub values: Vec<String>,
 }
@@ -110,20 +112,38 @@ impl SourceIdentifiers {
         false
     }
 
+    fn is_proxy(&self, peer: &str) -> bool {
+        self.proxies.iter().any(|net| net.contains(peer))
+    }
+
+    /// The nearest address a request came from that is not a trusted proxy,
+    /// which a trusted source of the `X-Forwarded-For` kind is recognised by:
+    /// the peer's, or the hop its `X-Forwarded-For` names when the peer is a
+    /// trusted proxy.
+    pub fn proxy_address(&self, peer: &str, x_forwarded_for: Option<&str>) -> Option<String> {
+        match x_forwarded_for {
+            Some(header) if self.is_proxy(peer) => forwarded_client(header, &self.proxies),
+            _ => Some(peer.to_string()).filter(|peer| !peer.is_empty()),
+        }
+    }
+
     /// The sender of a request: the client address unless a header that ranks
     /// higher names it.
     pub fn identify<'h>(&self, client: &str, headers: impl Iterator<Item = (&'h str, &'h [u8])>) -> String {
         let (mut kind, mut id) = (SOURCE_IP.to_string(), client.to_string());
+        let from_proxy = self.is_proxy(client);
         for (name, value) in headers {
             if !self.outranks(&kind, name) {
                 continue;
             }
             let found = if same(name, JWT) {
                 self.token_claim(value)
-            } else if same(name, XFF) {
-                forwarded_client(&String::from_utf8_lossy(value), Some(&self.proxies))
             } else if same(name, COOKIE) {
                 self.cookie_user(&String::from_utf8_lossy(value))
+            } else if !from_proxy {
+                None
+            } else if same(name, XFF) {
+                forwarded_client(&String::from_utf8_lossy(value), &self.proxies)
             } else {
                 Some(String::from_utf8_lossy(value).into_owned())
             };
@@ -188,11 +208,9 @@ fn strip_port(text: &str) -> &str {
     }
 }
 
-/// The client named by an `X-Forwarded-For` list. With `proxies`, it is the
-/// nearest address that is not a trusted proxy (an empty list trusts every
-/// hop, so the first address wins). Without, it is the address of the proxy
-/// that added the list, which the original reads the same way.
-pub(crate) fn forwarded_client(header: &str, proxies: Option<&[Cidr]>) -> Option<String> {
+/// The client named by an `X-Forwarded-For` list: the nearest address that is
+/// not a trusted proxy.
+fn forwarded_client(header: &str, proxies: &[Cidr]) -> Option<String> {
     let entries: Vec<&str> = header.split(',').map(str::trim).filter(|e| !e.is_empty()).map(strip_port).collect();
     let valid = |address: &str| address.parse::<IpAddr>().is_ok();
     let first = *entries.first()?;
@@ -202,20 +220,11 @@ pub(crate) fn forwarded_client(header: &str, proxies: Option<&[Cidr]>) -> Option
             return last_valid.map(str::to_string);
         }
         last_valid = Some(entry);
-        if let Some(proxies) = proxies {
-            let trusted = proxies.is_empty() || proxies.iter().any(|net| net.contains(entry));
-            if !trusted {
-                return Some(entry.to_string());
-            }
+        if !proxies.iter().any(|net| net.contains(entry)) {
+            return Some(entry.to_string());
         }
     }
     if valid(first) { Some(first.to_string()) } else { last_valid.map(str::to_string) }
-}
-
-/// The address of the proxy that added an `X-Forwarded-For` list, which is
-/// what a trusted source of the `X-Forwarded-For` kind is recognised by.
-pub fn proxy_address(header: &str) -> Option<String> {
-    forwarded_client(header, None)
 }
 
 #[cfg(test)]
@@ -240,20 +249,32 @@ mod tests {
 
     #[test]
     fn headers_rank_by_the_configuration() {
-        let ids = config(&[("header", &["X-User"]), ("source_ip", &[])]);
+        let ids = config(&[("header", &["X-User"]), ("source_ip", &[]), ("x_forwarded_for", &["203.0.113.0/24"])]);
         assert_eq!(identify(&ids, &[("X-User", "alice")]), "alice");
-        // the defaults come after the client address here, so they never win
+        // the client address ranks above the forwarded address here, so it never wins
         assert_eq!(identify(&ids, &[("Cookie", "JSESSIONID=abc"), ("X-Forwarded-For", "198.51.100.1")]), "203.0.113.7");
 
-        let ids = config(&[("x_forwarded_for", &[])]);
+        let ids = config(&[("x_forwarded_for", &["203.0.113.0/24", "10.0.0.0/8"])]);
         // the defaults named before it are left out; none follow it
         assert_eq!(identify(&ids, &[("Cookie", "JSESSIONID=abc"), ("X-Forwarded-For", "198.51.100.1, 10.0.0.1")]), "198.51.100.1");
 
-        let ids = config(&[("cookie", &["session"])]);
+        let ids = config(&[("cookie", &["session"]), ("x_forwarded_for", &["203.0.113.7"])]);
         // cookie outranks the forwarded address added after it
         assert_eq!(identify(&ids, &[("X-Forwarded-For", "198.51.100.1"), ("Cookie", "a=1; session = u-42 ")]), "u-42");
         assert_eq!(identify(&ids, &[("Cookie", "JSESSIONID=j1")]), "j1");
         assert_eq!(identify(&ids, &[("Cookie", "other=1"), ("X-Forwarded-For", "198.51.100.1")]), "198.51.100.1");
+    }
+
+    #[test]
+    fn only_a_trusted_proxy_names_the_sender_by_header() {
+        for ids in [config(&[("header", &["X-User"]), ("x_forwarded_for", &["10.0.0.0/8"])]), config(&[("x_forwarded_for", &[])])] {
+            assert_eq!(identify(&ids, &[("X-User", "alice"), ("X-Forwarded-For", "198.51.100.1")]), "203.0.113.7");
+        }
+        let ids = config(&[("x_forwarded_for", &["10.0.0.0/8"])]);
+        assert_eq!(ids.proxy_address("203.0.113.7", Some("10.1.2.3")).as_deref(), Some("203.0.113.7"));
+        assert_eq!(ids.proxy_address("10.0.0.1", Some("198.51.100.1, 10.1.2.3")).as_deref(), Some("198.51.100.1"));
+        assert_eq!(ids.proxy_address("10.0.0.1", None).as_deref(), Some("10.0.0.1"));
+        assert_eq!(SourceIdentifiers::default().proxy_address("203.0.113.7", Some("10.1.2.3")).as_deref(), Some("203.0.113.7"));
     }
 
     #[test]
@@ -271,12 +292,12 @@ mod tests {
     fn forwarded_addresses() {
         let proxies = [Cidr::parse("10.0.0.0/8").unwrap()];
         // nearest untrusted hop
-        assert_eq!(forwarded_client("198.51.100.1, 192.0.2.9, 10.0.0.1", Some(&proxies)).as_deref(), Some("192.0.2.9"));
-        assert_eq!(forwarded_client("198.51.100.1, 10.0.0.2:8080, 10.0.0.1", Some(&proxies)).as_deref(), Some("198.51.100.1"));
-        assert_eq!(forwarded_client("[2001:db8::1]:443", Some(&[])).as_deref(), Some("2001:db8::1"));
-        assert_eq!(forwarded_client("junk, 192.0.2.9", Some(&proxies)).as_deref(), Some("192.0.2.9"));
-        assert_eq!(forwarded_client("junk", Some(&proxies)), None);
-        assert_eq!(forwarded_client("", Some(&proxies)), None);
+        assert_eq!(forwarded_client("198.51.100.1, 192.0.2.9, 10.0.0.1", &proxies).as_deref(), Some("192.0.2.9"));
+        assert_eq!(forwarded_client("198.51.100.1, 10.0.0.2:8080, 10.0.0.1", &proxies).as_deref(), Some("198.51.100.1"));
+        assert_eq!(forwarded_client("[2001:db8::1]:443", &proxies).as_deref(), Some("2001:db8::1"));
+        assert_eq!(forwarded_client("junk, 192.0.2.9", &proxies).as_deref(), Some("192.0.2.9"));
+        assert_eq!(forwarded_client("junk", &proxies), None);
+        assert_eq!(forwarded_client("", &proxies), None);
         assert!(SourceIdentifiers::new(&[IdentifierConfig { source: "x_forwarded_for".into(), values: vec!["nope".into()] }]).is_err());
         assert!(SourceIdentifiers::new(&[IdentifierConfig { source: "ip".into(), values: vec![] }]).is_err());
     }

@@ -25,7 +25,7 @@ mod config;
 mod detect;
 mod heavy;
 mod net;
-pub use net::AllowList;
+pub use net::{AllowList, Prefixes};
 
 pub use config::{
     AttackConfig, BanConfig, CapacityConfig, ConnectionConfig, HandshakeConfig, HeavyHitterConfig, Rate, RequestConfig,
@@ -37,7 +37,6 @@ use arc_swap::ArcSwap;
 use bucket::{Bucket, Strikes};
 use detect::{Change, Detector, Thresholds};
 use heavy::{Analysis, Flag, Label, Sample, Tracker};
-use net::Prefixes;
 use quick_cache::sync::Cache;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -86,6 +85,9 @@ pub enum Reason {
     SlowBody,
     /// The address opened a connection and did not finish its TLS handshake.
     Handshake,
+    /// The address tried to send more request bodies at once, or have more of
+    /// them held, than one address may.
+    Uploads,
 }
 
 impl Reason {
@@ -111,6 +113,7 @@ impl Reason {
             Self::CacheBusting => "cache-busting",
             Self::SlowBody => "slow-body",
             Self::Handshake => "handshake",
+            Self::Uploads => "uploads",
         }
     }
 
@@ -559,10 +562,7 @@ impl Shield {
         let cap = &cfg.capacity;
         Ok(Self {
             allow: AllowList::parse(&cfg.allow)?,
-            prefixes: Prefixes {
-                v4: cfg.ipv4_prefix,
-                v6: cfg.ipv6_prefix,
-            },
+            prefixes: cfg.prefixes(),
             site_thresholds: Thresholds::site(&cfg.attack),
             global_thresholds: Thresholds::global(&cfg.attack),
             epoch: now,

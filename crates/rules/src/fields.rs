@@ -153,7 +153,7 @@ pub(crate) static FIELDS: &[FieldDef] = &[
     FieldDef { name: "http.host", doc: "The host, without port, in lower case.", ty: bytes, get: |f| text(f.host) },
     FieldDef { name: "http.request.method", doc: "GET, POST, ...", ty: bytes, get: |f| text(f.method) },
     FieldDef { name: "http.request.uri", doc: "Path and query string, the path in its normal form.", ty: bytes, get: |f| text(f.uri) },
-    FieldDef { name: "http.request.uri.path", doc: "The path in its normal form: //a, /./a, /%61 and /b/../a are all /a.", ty: bytes, get: |f| text(f.path) },
+    FieldDef { name: "http.request.uri.path", doc: "The path in its normal form: //a, /./a, /%61, /a;x and /b/..;/a are all /a.", ty: bytes, get: |f| text(f.path) },
     FieldDef { name: "http.request.uri.query", doc: "The query string, without the '?'.", ty: bytes, get: |f| text(f.query) },
     FieldDef { name: "raw.http.request.uri", doc: "Path and query string as the client wrote them.", ty: bytes, get: |f| text(f.raw_uri) },
     FieldDef { name: "raw.http.request.uri.path", doc: "The path as the client wrote it.", ty: bytes, get: |f| text(f.raw_path) },

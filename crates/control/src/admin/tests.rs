@@ -49,17 +49,65 @@ fn a_code_or_recovery_code_opens_one_session() {
     assert!(admin.sessions.is_empty(), "expired sessions are dropped");
 }
 
+fn fail(admin: &mut Admin, ip: &str, at: u64) {
+    let op = Op::LoginFailed { name: "ann".into(), network: network(ip.parse().unwrap()) };
+    admin.apply(&op, at, Some(&Audit { actor: "ann".into(), action: "login".into(), from: ip.into(), ..Audit::default() })).unwrap();
+}
+
+fn open_from(admin: &mut Admin, hash: &str, ip: &str, at: u64, step: u64) -> Result<(), String> {
+    let op = Op::OpenSession { hash: hash.into(), session: Session { from: ip.into(), ..session("ann", at + 1000) }, totp_step: Some(step), recovery: None, nonce: None };
+    admin.apply(&op, at, None)
+}
+
 #[test]
-fn failures_lock_the_account() {
+fn failures_lock_out_their_network_and_not_the_owner() {
     let mut admin = Admin::default();
     invite(&mut admin, "ann", Role::Owner, false).unwrap();
     activate(&mut admin, "ann").unwrap();
     for at in 0..LOCK_AFTER as u64 {
-        admin.apply(&Op::LoginFailed { name: "ann".into() }, 100 + at, None).unwrap();
+        fail(&mut admin, &format!("198.51.100.{at}"), 100 + at);
     }
-    assert!(open(&mut admin, "a", 200, Some(1), None).unwrap_err().contains("locked"));
-    admin.apply(&Op::Unlock { name: "ann".into() }, 201, None).unwrap();
-    open(&mut admin, "a", 202, Some(1), None).unwrap();
+    assert!(open_from(&mut admin, "a", "198.51.100.200", 200, 1).unwrap_err().contains("locked"), "the guessers' /24 is locked out");
+    assert!(admin.user("ann").unwrap().locked(&network("2001:db8::1".parse().unwrap()), 200).is_none());
+    open_from(&mut admin, "a", "192.0.2.1", 200, 1).unwrap();
+    assert!(open_from(&mut admin, "b", "198.51.100.200", 100 + LOCK_SECS + 10, 2).is_ok(), "until the lock runs out");
+    fail(&mut admin, "198.51.100.1", 2000);
+    admin.apply(&Op::Unlock { name: "ann".into() }, 2001, None).unwrap();
+    assert!(admin.user("ann").unwrap().networks.is_empty());
+}
+
+#[test]
+fn failures_from_many_networks_lock_everyone_out_and_are_bounded() {
+    let mut admin = Admin::default();
+    invite(&mut admin, "ann", Role::Owner, false).unwrap();
+    activate(&mut admin, "ann").unwrap();
+    for i in 0..LOCK_ALL_AFTER as u64 {
+        fail(&mut admin, &format!("10.{}.{}.1", i / 256, i % 256), 100);
+    }
+    assert!(open_from(&mut admin, "a", "192.0.2.1", 101, 1).unwrap_err().contains("locked"));
+    assert!(admin.user("ann").unwrap().networks.len() <= MAX_LOCK_NETWORKS);
+}
+
+#[test]
+fn failed_logins_do_not_push_out_the_audit_log() {
+    let mut admin = Admin::default();
+    invite(&mut admin, "ann", Role::Owner, false).unwrap();
+    activate(&mut admin, "ann").unwrap();
+    let entry = Audit { actor: "ann".into(), action: "user.remove".into(), ..Audit::default() };
+    admin.apply(&Op::Note, 1, Some(&entry)).unwrap();
+    for at in 0..MAX_AUDIT as u64 + 5 {
+        fail(&mut admin, "203.0.113.1", at);
+    }
+    assert_eq!(admin.audit.len(), 1);
+    assert_eq!(admin.audit[0].action, "user.remove");
+    assert_eq!(admin.refused.len(), MAX_REFUSED);
+}
+
+#[test]
+fn a_network_is_a_v4_slash_24_or_a_v6_slash_48() {
+    assert_eq!(network("192.0.2.77".parse().unwrap()), "192.0.2.0/24");
+    assert_eq!(network("::ffff:192.0.2.77".parse().unwrap()), "192.0.2.0/24");
+    assert_eq!(network("2001:db8:1:2:3::4".parse().unwrap()), "2001:db8:1::/48");
 }
 
 #[test]

@@ -321,8 +321,7 @@ impl Challenge {
         let (fields, tag) = link.rsplit_once('.')?;
         let tag = B64.decode(tag).ok()?;
         let expected = self.link_tag(fields);
-        // compared without stopping at the first difference
-        if tag.len() != 16 || tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        if !crate::same(&tag, &expected[..16]) {
             return None;
         }
         let mut parts = fields.splitn(5, '.');
@@ -525,8 +524,7 @@ impl Challenge {
             return None;
         };
         let expected = self.pass_tag(expires, &host.to_ascii_lowercase(), network, ja4, user_agent);
-        // compared without stopping at the first difference
-        let same = tag.len() == 16 && tag.iter().zip(&expected[..16]).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        let same = crate::same(&tag, &expected[..16]);
         (same && expires > now_secs()).then(|| self.hasher.hash_one(&expected[..16]))
     }
 

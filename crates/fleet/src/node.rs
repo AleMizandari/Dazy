@@ -274,7 +274,9 @@ impl Fleet {
     }
 
     /// Takes a server out of the fleet, this one or another, and tells the
-    /// others. Its certificate is refused from then on.
+    /// others. Its certificate is refused from then on. The others take a
+    /// server's word only for itself: another's removal reaches each of them
+    /// through the control plane.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let members = {
             let mut members = self.inner.members.lock().expect("members");
@@ -439,9 +441,11 @@ impl Fleet {
         }
     }
 
+    /// Only a server on the member list: one that joined with an invitation
+    /// and was not removed, not just any certificate the authority signed.
     fn admits(&self, id: &str) -> bool {
         let members = self.inner.members.lock().expect("members");
-        id != self.inner.id && !members.iter().any(|m| m.id == id && m.left)
+        id != self.inner.id && members.iter().any(|m| m.id == id && !m.left)
     }
 
     async fn welcome<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: &mut S, ip: IpAddr, secret: [u8; 32], id: String, port: u16) {
@@ -537,7 +541,7 @@ impl Fleet {
             };
             match message {
                 Message::Ping => {}
-                Message::Members(list) => self.merge(&list),
+                Message::Members(list) => self.merge(&members::told_by(peer, list)),
                 Message::Bans(bans) => self.take_bans(bans, &mut budget, peer),
                 Message::Ask { query, mut ips } => {
                     ips.truncate(MAX_IPS);

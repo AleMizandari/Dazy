@@ -471,7 +471,7 @@ impl WafProxy {
                 // what is kept in memory for one address, and for all, has a limit
                 if let Some(Err(refused)) = ctx.upload.as_mut().map(|upload| upload.hold(chunk.len())) {
                     ctx.action = Some("upload-limit");
-                    let status = if refused == Refused::Address { 429 } else { 503 };
+                    let status = self.upload_refused(session, ctx, refused);
                     return Error::e_explain(ErrorType::HTTPStatus(status), "too much request body held for inspection");
                 }
                 held.extend_from_slice(&chunk);
@@ -549,9 +549,27 @@ impl WafProxy {
 
     /// A strike for the client whose request body came too slowly or stopped.
     fn slow_body(&self, session: &Session, ctx: &mut Ctx) {
-        ctx.shield = Some(Reason::SlowBody.as_str());
+        self.strike(session, ctx, Reason::SlowBody);
+    }
+
+    fn strike(&self, session: &Session, ctx: &mut Ctx, reason: Reason) {
+        ctx.shield = Some(reason.as_str());
         if let (Some(shield), Some(ip)) = (&self.shield, session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip())) {
-            shield.strike(ip, Reason::SlowBody, Instant::now());
+            shield.strike(ip, reason, Instant::now());
+        }
+    }
+
+    /// The status for an upload, or more of its body, not taken on. An address
+    /// over its own cap gets a strike; one whose network or everyone is over
+    /// theirs may be a bystander, and does not.
+    fn upload_refused(&self, session: &Session, ctx: &mut Ctx, refused: Refused) -> u16 {
+        match refused {
+            Refused::Address => {
+                self.strike(session, ctx, Reason::Uploads);
+                429
+            }
+            Refused::Network => 429,
+            Refused::Everyone => 503,
         }
     }
 
@@ -573,7 +591,7 @@ impl WafProxy {
             Err(refused) => {
                 ctx.action = Some("upload-limit");
                 count_refusal(session);
-                let status = if refused == Refused::Address { 429 } else { 503 };
+                let status = self.upload_refused(session, ctx, refused);
                 respond(session, status, &[(http::header::RETRY_AFTER, "5".to_string())], Bytes::from_static(b"Too many uploads under way\n")).await?;
                 Ok(false)
             }
@@ -1609,11 +1627,7 @@ impl ProxyHttp for WafProxy {
                     ctx.waf_site = site.name.clone();
                     ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
                     ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
-                    ctx.waf_proxy_ip = req
-                        .headers
-                        .get("x-forwarded-for")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(waf_waap::source_id::proxy_address);
+                    ctx.waf_proxy_ip = waap.source_identifiers.proxy_address(&ctx.waf_source, req.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()));
                     let (found, complete) = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
                     ctx.waf = found;
                     ctx.waf_prevent = mode == WaapMode::Prevent;

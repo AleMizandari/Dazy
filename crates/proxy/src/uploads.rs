@@ -3,14 +3,17 @@
 //! what has arrived in memory; a client that sends slowly, or stops, keeps
 //! both for as long as it is allowed to. So:
 //! - each address (an IPv6 /64) may have only so many uploads under way, and
-//!   only so many bytes held for it, and all addresses together likewise;
+//!   only so many bytes held for it, and each network (as the shield groups
+//!   addresses) and all addresses together likewise: one IPv6 /48 holds
+//!   thousands of /64s, so a cap per address alone does not stop one owner;
 //! - on HTTP/2, where Pingora has no timeout for reading a body, a body that
 //!   is being held and stops arriving ends its connection.
 //!
 //! Memory is bounded by the caps themselves: there is one entry per address
-//! with an upload under way, and one per upload being watched.
+//! and per network with an upload under way, and one per upload being watched.
 
 use crate::tls::Closer;
+use waf_shield::Prefixes;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -22,22 +25,28 @@ use std::time::{Duration, Instant};
 pub enum Refused {
     /// The address has too many uploads under way, or too much held.
     Address,
+    /// Its network does.
+    Network,
     /// All addresses together do.
     Everyone,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Caps {
-    /// Uploads under way, per address and in all. 0: no limit.
+    /// Uploads under way, per address, per network and in all. 0: no limit.
     pub per_ip: usize,
+    pub per_network: usize,
     pub total: usize,
-    /// Bytes held for inspection, per address and in all. 0: no limit.
+    /// Bytes held for inspection, per address, per network and in all. 0: no limit.
     pub hold_per_ip: usize,
+    pub hold_per_network: usize,
     pub hold_total: usize,
+    pub networks: Prefixes,
 }
 
+/// What one address, or one network, has taken.
 #[derive(Default)]
-struct Client {
+struct Taken {
     uploads: usize,
     held: usize,
 }
@@ -51,9 +60,12 @@ struct Watch {
     ip: IpAddr,
 }
 
+/// Kept in the shard of the network, so an address and its network are
+/// counted under one lock.
 #[derive(Default)]
 struct Shard {
-    clients: HashMap<u128, Client>,
+    clients: HashMap<u128, Taken>,
+    networks: HashMap<u128, Taken>,
     watched: HashMap<u64, Arc<Watch>>,
 }
 
@@ -99,9 +111,8 @@ impl Uploads {
         }
     }
 
-    fn shard(&self, key: u128) -> &Mutex<Shard> {
-        // the low bits of an IPv4 address, or of an IPv6 /64, vary the most
-        let mixed = (key ^ (key >> 64)) as u64;
+    fn shard(&self, net: u128) -> &Mutex<Shard> {
+        let mixed = (net ^ (net >> 64)) as u64;
         &self.shards[(mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize]
     }
 
@@ -111,20 +122,28 @@ impl Uploads {
 
     /// A request with a body is about to go to the origin.
     pub fn begin(self: &Arc<Self>, ip: IpAddr) -> Result<Upload, Refused> {
-        let key = key(ip);
+        let (key, net) = (key(ip), self.caps.networks.network_of(ip));
         if !take(&self.uploads, 1, self.caps.total) {
             return Err(Refused::Everyone);
         }
-        let mut shard = lock(self.shard(key));
-        let client = shard.clients.entry(key).or_default();
-        if self.caps.per_ip > 0 && client.uploads >= self.caps.per_ip {
+        let mut shard = lock(self.shard(net));
+        let over = |taken: Option<&Taken>, cap: usize| cap > 0 && taken.is_some_and(|t| t.uploads >= cap);
+        let refused = if over(shard.clients.get(&key), self.caps.per_ip) {
+            Some(Refused::Address)
+        } else if over(shard.networks.get(&net), self.caps.per_network) {
+            Some(Refused::Network)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
             drop(shard);
             self.uploads.fetch_sub(1, Relaxed);
-            return Err(Refused::Address);
+            return Err(refused);
         }
-        client.uploads += 1;
+        shard.clients.entry(key).or_default().uploads += 1;
+        shard.networks.entry(net).or_default().uploads += 1;
         drop(shard);
-        Ok(Upload { uploads: self.clone(), ip, key, held: 0, id: self.next_id.fetch_add(1, Relaxed), watch: None })
+        Ok(Upload { uploads: self.clone(), ip, key, net, held: 0, id: self.next_id.fetch_add(1, Relaxed), watch: None })
     }
 
     /// Uploads under way and bytes held, for all addresses.
@@ -154,7 +173,7 @@ impl Uploads {
 
     #[cfg(test)]
     fn entries(&self) -> (usize, usize) {
-        self.shards.iter().map(|s| lock(s)).fold((0, 0), |(c, w), s| (c + s.clients.len(), w + s.watched.len()))
+        self.shards.iter().map(|s| lock(s)).fold((0, 0), |(c, w), s| (c + s.clients.len() + s.networks.len(), w + s.watched.len()))
     }
 }
 
@@ -163,6 +182,7 @@ pub struct Upload {
     uploads: Arc<Uploads>,
     ip: IpAddr,
     key: u128,
+    net: u128,
     held: usize,
     id: u64,
     watch: Option<Arc<Watch>>,
@@ -175,14 +195,25 @@ impl Upload {
         if !take(&self.uploads.held, bytes, caps.hold_total) {
             return Err(Refused::Everyone);
         }
-        let mut shard = lock(self.uploads.shard(self.key));
-        let client = shard.clients.get_mut(&self.key).expect("an upload under way has its address's entry");
-        if caps.hold_per_ip > 0 && client.held + bytes > caps.hold_per_ip {
+        let mut shard = lock(self.uploads.shard(self.net));
+        let Shard { clients, networks, .. } = &mut *shard;
+        let client = clients.get_mut(&self.key).expect("an upload under way has its address's entry");
+        let network = networks.get_mut(&self.net).expect("an upload under way has its network's entry");
+        let over = |taken: &Taken, cap: usize| cap > 0 && taken.held + bytes > cap;
+        let refused = if over(client, caps.hold_per_ip) {
+            Some(Refused::Address)
+        } else if over(network, caps.hold_per_network) {
+            Some(Refused::Network)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
             drop(shard);
             self.uploads.held.fetch_sub(bytes, Relaxed);
-            return Err(Refused::Address);
+            return Err(refused);
         }
         client.held += bytes;
+        network.held += bytes;
         self.held += bytes;
         Ok(())
     }
@@ -192,12 +223,13 @@ impl Upload {
         if self.held == 0 && self.watch.is_none() {
             return;
         }
-        let mut shard = lock(self.uploads.shard(self.key));
-        if let Some(client) = shard.clients.get_mut(&self.key) {
-            client.held -= self.held;
+        let mut shard = lock(self.uploads.shard(self.net));
+        let Shard { clients, networks, watched } = &mut *shard;
+        for taken in [clients.get_mut(&self.key), networks.get_mut(&self.net)].into_iter().flatten() {
+            taken.held -= self.held;
         }
         if self.watch.take().is_some() {
-            shard.watched.remove(&self.id);
+            watched.remove(&self.id);
         }
         drop(shard);
         self.uploads.held.fetch_sub(self.held, Relaxed);
@@ -207,7 +239,7 @@ impl Upload {
     /// The body is no longer watched.
     pub fn unwatch(&mut self) {
         if self.watch.take().is_some() {
-            lock(self.uploads.shard(self.key)).watched.remove(&self.id);
+            lock(self.uploads.shard(self.net)).watched.remove(&self.id);
         }
     }
 
@@ -218,7 +250,7 @@ impl Upload {
             return self.arrived();
         }
         let watch = Arc::new(Watch { last_ms: AtomicU64::new(self.uploads.now_ms()), fired: AtomicBool::new(false), closer, ip: self.ip });
-        lock(self.uploads.shard(self.key)).watched.insert(self.id, watch.clone());
+        lock(self.uploads.shard(self.net)).watched.insert(self.id, watch.clone());
         self.watch = Some(watch);
     }
 
@@ -237,16 +269,19 @@ impl Upload {
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let mut shard = lock(self.uploads.shard(self.key));
-        if let Some(client) = shard.clients.get_mut(&self.key) {
-            client.held -= self.held;
-            client.uploads -= 1;
-            if client.uploads == 0 {
-                shard.clients.remove(&self.key);
+        let mut shard = lock(self.uploads.shard(self.net));
+        let Shard { clients, networks, watched } = &mut *shard;
+        for (map, key) in [(clients, self.key), (networks, self.net)] {
+            if let Some(taken) = map.get_mut(&key) {
+                taken.held -= self.held;
+                taken.uploads -= 1;
+                if taken.uploads == 0 {
+                    map.remove(&key);
+                }
             }
         }
         if self.watch.is_some() {
-            shard.watched.remove(&self.id);
+            watched.remove(&self.id);
         }
         drop(shard);
         self.uploads.held.fetch_sub(self.held, Relaxed);
@@ -258,7 +293,8 @@ impl Drop for Upload {
 mod tests {
     use super::*;
 
-    const CAPS: Caps = Caps { per_ip: 4, total: 100, hold_per_ip: 1000, hold_total: 5000 };
+    const NETWORKS: Prefixes = Prefixes { v4: 24, v6: 48 };
+    const CAPS: Caps = Caps { per_ip: 4, per_network: 0, total: 100, hold_per_ip: 1000, hold_per_network: 0, hold_total: 5000, networks: NETWORKS };
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -308,7 +344,8 @@ mod tests {
             }
         }
         assert_eq!((taken.len(), refused), (100, 9_900));
-        assert_eq!(uploads.entries().0, 100);
+        // a hundred addresses, all in one /24
+        assert_eq!(uploads.entries().0, 101);
         // each holds a little: together they may hold only so much
         let held = taken.iter_mut().filter_map(|u| u.hold(100).ok()).count();
         assert_eq!(held, 50);
@@ -321,9 +358,51 @@ mod tests {
 
     #[test]
     fn no_caps_means_no_limits() {
-        let uploads = Arc::new(Uploads::new(Caps { per_ip: 0, total: 0, hold_per_ip: 0, hold_total: 0 }));
+        let uploads = Arc::new(Uploads::new(Caps { per_ip: 0, per_network: 0, total: 0, hold_per_ip: 0, hold_per_network: 0, hold_total: 0, networks: NETWORKS }));
         let mut all: Vec<Upload> = (0..500).map(|_| uploads.begin(ip("203.0.113.1")).unwrap()).collect();
         assert!(all.iter_mut().all(|u| u.hold(1 << 20).is_ok()));
+    }
+
+    #[test]
+    fn one_network_of_many_addresses_cannot_take_every_upload_or_all_the_room() {
+        let caps = Caps { per_ip: 4, per_network: 10, total: 100, hold_per_ip: 1000, hold_per_network: 2000, hold_total: 50_000, networks: NETWORKS };
+        let uploads = Arc::new(Uploads::new(caps));
+        // a /48 is 65536 /64s, each one address with its own allowance
+        let mut flood = Vec::new();
+        let mut refused = 0;
+        for subnet in 0..1000u32 {
+            for n in 0..4 {
+                match uploads.begin(ip(&format!("2001:db8:7:{subnet:x}::{n}"))) {
+                    Ok(upload) => flood.push(upload),
+                    Err(why) => {
+                        assert_eq!(why, Refused::Network);
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((flood.len(), refused), (10, 3990));
+        // nor may it hold more than its network's share, however it spreads it
+        // (four uploads to each /64)
+        assert!(flood[0].hold(1000).is_ok() && flood[4].hold(1000).is_ok());
+        assert_eq!(flood[8].hold(1).err(), Some(Refused::Network));
+        // everyone else still gets theirs, in the next /48 and in IPv4
+        let others: Vec<Upload> = (0..10).map(|n| uploads.begin(ip(&format!("2001:db8:8:{n}::1"))).unwrap()).collect();
+        let mut v4: Vec<Upload> = (0..4).flat_map(|net| (1..=2).map(move |h| format!("198.51.{net}.{h}"))).map(|a| uploads.begin(ip(&a)).unwrap()).collect();
+        assert!(v4.iter_mut().all(|u| u.hold(1000).is_ok()));
+        // an IPv4 /24 is one network too
+        let mut v4_net: Vec<Upload> = (1..=10).map(|h| uploads.begin(ip(&format!("203.0.113.{h}"))).unwrap()).collect();
+        assert_eq!(uploads.begin(ip("203.0.113.200")).err(), Some(Refused::Network));
+        // an address over its own cap is told so first, whatever its network
+        let a = ip("192.0.2.1");
+        let _four: Vec<Upload> = (0..4).map(|_| uploads.begin(a).unwrap()).collect();
+        assert_eq!(uploads.begin(a).err(), Some(Refused::Address));
+        // and the room is given back when they end
+        v4_net.truncate(9);
+        assert!(uploads.begin(ip("203.0.113.200")).is_ok());
+        drop((flood, others, v4, v4_net, _four));
+        assert_eq!(uploads.in_flight(), (0, 0));
+        assert_eq!(uploads.entries(), (0, 0));
     }
 
     #[test]
@@ -348,6 +427,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         assert!(uploads.stalled(Duration::from_millis(40)).is_empty());
         drop((a, b));
-        assert_eq!(uploads.entries(), (1, 0));
+        // the third upload's address and its network
+        assert_eq!(uploads.entries(), (2, 0));
     }
 }

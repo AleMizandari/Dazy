@@ -3,6 +3,7 @@
 //! server already in it.
 
 use crate::host::Host;
+use crate::agent::Ask;
 use crate::{admin, cmd, install, paths, service, settings};
 use std::net::{SocketAddr, ToSocketAddrs};
 use waf_fleet::{Invite, Store};
@@ -132,9 +133,19 @@ pub fn status() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this server's fleet still has `id`: itself, or a member not removed.
+pub fn has_member(id: &str) -> bool {
+    let store = store();
+    store.node().is_ok_and(|n| n.id == id) || store.members().is_ok_and(|m| m.iter().any(|m| m.id == id && !m.left))
+}
+
+/// Through the control plane: no server takes another's word that a third left.
 pub fn remove(id: &str) -> Result<(), String> {
     require_member(&store())?;
-    admin::send("POST", "/fleet/remove", &serde_json::json!({ "id": id }).to_string())?;
+    if !has_member(id) {
+        return Err(format!("no server {id} in this fleet"));
+    }
+    crate::agent::ask(&Ask::RemoveServer { id: id.into() })?;
     println!("Server {id} is out of the fleet; the others refuse it from now on.");
     Ok(())
 }
@@ -142,6 +153,9 @@ pub fn remove(id: &str) -> Result<(), String> {
 pub fn leave() -> Result<(), String> {
     let store = store();
     require_member(&store)?;
+    if let Err(e) = crate::agent::ask(&Ask::RemoveServer { id: store.node()?.id }) {
+        println!("The shared configuration could not be told ({e}); servers not connected to this one will keep trying to reach it.");
+    }
     if let Err(e) = admin::request("POST", "/fleet/leave") {
         println!("The other servers could not be told ({e}); they will keep trying to reach this one.");
     }

@@ -392,8 +392,7 @@ impl Sensor {
     pub fn visitor<'a>(&self, cookie: &'a str) -> Option<&'a str> {
         let (sid, tag) = cookie.split_once('.')?;
         let expected = B64.encode(&self.mac("cookie", &[sid.as_bytes()])[..12]);
-        // not secret-dependent timing: both sides are public to the holder
-        (tag == expected).then_some(sid)
+        crate::same(tag.as_bytes(), expected.as_bytes()).then_some(sid)
     }
 
     /// An HTML page went out with the script tag in it, to this visitor at

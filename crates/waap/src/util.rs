@@ -117,7 +117,7 @@ pub fn test_url_bad_utf8_evasion(line: &[u8]) -> bool {
 
 /// The body of a known harmless sender, which is skipped.
 pub fn detect_known_source(input: &[u8]) -> KnownSourceType {
-    if KNOWN_SOURCE_SENSOR_DATA.has_match(input) {
+    if KNOWN_SOURCE_SENSOR_DATA.has_sure_match(input) {
         KnownSourceType::SensorData
     } else {
         KnownSourceType::Unknown
@@ -126,7 +126,7 @@ pub fn detect_known_source(input: &[u8]) -> KnownSourceType {
 
 /// JSON inside a JSON string: `"{\"name\":\"...`.
 pub fn is_screened_json(input: &[u8]) -> bool {
-    SCREENED_JSON.has_match(input)
+    SCREENED_JSON.has_sure_match(input)
 }
 
 /// Where the JSON starts in a value like `prefix-{...}`, if the prefix is short.
@@ -152,7 +152,7 @@ pub fn is_pdf_detected(value: &[u8]) -> bool {
 /// whether it looks like that and, if a `{` was found, the name and the JSON.
 /// The name loses its last byte, the `=`.
 pub fn detect_json_as_parameter(buffer: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
-    if !JSON_KEY_VALUE_DETECTOR.has_match(buffer) {
+    if !JSON_KEY_VALUE_DETECTOR.has_sure_match(buffer) {
         return (false, Vec::new(), Vec::new());
     }
     if let Some(brace) = buffer.iter().position(|&c| c == b'{') {
@@ -622,7 +622,7 @@ pub fn decode_base64_chunk(chunk: &[u8], clear_on_error: bool, called_with_prefi
 /// prefix. Returns whether that worked, the decoded text, and the kind of file
 /// the text starts like.
 fn base64_prefix_processing(s: &[u8]) -> (bool, Vec<u8>, BinaryFileType) {
-    if !BASE64_PREFIX_DETECTOR.has_match(s) {
+    if !BASE64_PREFIX_DETECTOR.has_sure_match(s) {
         return (false, Vec::new(), BinaryFileType::None);
     }
     // the last seven bytes are not looked at; the pattern made sure the prefix is before them
@@ -654,7 +654,7 @@ pub fn b64_test(s: &[u8], offset: usize) -> B64Test {
 
     let begin = offset;
     let mut it = begin;
-    if BASE64_KEY_VALUE_DETECTOR.has_match(s) {
+    if BASE64_KEY_VALUE_DETECTOR.has_sure_match(s) {
         #[derive(PartialEq)]
         enum Stage {
             BeforeEqual,
@@ -710,7 +710,7 @@ pub fn b64_test(s: &[u8], offset: usize) -> B64Test {
         return B64Test { variant: ContinueAsIs, key, value: Vec::new(), file_type };
     }
     if !key.is_empty() {
-        if !BASE64_KEY_DETECTOR.has_match(&key) {
+        if !BASE64_KEY_DETECTOR.has_sure_match(&key) {
             return B64Test { variant: ContinueAsIs, key, value: Vec::new(), file_type };
         }
         // the '=' at its end
@@ -774,7 +774,7 @@ pub fn decode_utf16_value(stats: &ValueStats, value: &mut Vec<u8>) {
 
 /// Binary content: two NUL bytes, or the first bytes of a known binary format.
 pub fn is_binary_sample_type(signatures: &Signatures, sample: &[u8]) -> bool {
-    sample.iter().filter(|&&c| c == 0).nth(1).is_some() || signatures.format_magic_binary.has_match(sample)
+    sample.iter().filter(|&&c| c == 0).nth(1).is_some() || signatures.format_magic_binary.has_sure_match(sample)
 }
 
 fn wbxml_uint8(sample: &[u8], offset: &mut usize) -> Option<u8> {
@@ -818,7 +818,7 @@ pub fn is_wbxml_sample_type(sample: &[u8]) -> bool {
 /// `html_input`, `pipes`, `binary_input`, ... or `unknown` alone.
 pub fn get_sample_type(signatures: &Signatures, sample: &[u8]) -> BTreeSet<String> {
     let mut types: BTreeSet<String> =
-        signatures.params_type.iter().filter(|(_, re)| re.has_match(sample)).map(|(name, _)| name.clone()).collect();
+        signatures.params_type.iter().filter(|(_, re)| re.has_sure_match(sample)).map(|(name, _)| name.clone()).collect();
     if is_binary_sample_type(signatures, sample) {
         types.insert("binary_input".into());
     }

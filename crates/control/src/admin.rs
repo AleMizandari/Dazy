@@ -3,19 +3,28 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const MAX_USERS: usize = 100;
 pub const MAX_SESSIONS: usize = 1000;
 pub const MAX_KEYS: usize = 1000;
 pub const MAX_AUDIT: usize = 10_000;
+/// Failed logins, kept apart so that they cannot push the audit log out.
+pub const MAX_REFUSED: usize = 1000;
 pub const MAX_PASSKEYS: usize = 10;
 pub const MAX_NONCES: usize = 10_000;
 /// Tasks kept for servers that were away to catch up on.
 pub const MAX_TASKS: usize = 100;
 pub const MAX_DEVELOPMENT: usize = 1000;
-/// Failed logins to one account within `LOCK_SECS` that lock it for as long.
+/// Failed logins to one account from one network within `LOCK_SECS` that
+/// lock that network out of it for as long.
 pub const LOCK_AFTER: usize = 10;
+/// Failed logins to one account from anywhere that lock it for everyone:
+/// it takes many networks.
+pub const LOCK_ALL_AFTER: usize = 100;
 pub const LOCK_SECS: u64 = 900;
+/// Networks with failed logins kept for each account.
+pub const MAX_LOCK_NETWORKS: usize = 100;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -65,14 +74,59 @@ pub struct User {
     /// SHA-256 of each unused recovery code.
     pub recovery: Vec<String>,
     pub invite: Option<Invite>,
+    /// Failed logins from anywhere, and until when they lock everyone out.
     pub failures: Vec<u64>,
     pub locked_until: u64,
+    /// Failed logins by the network they came from, as `network` names it.
+    #[serde(default)]
+    pub networks: BTreeMap<String, Lockout>,
     pub created: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lockout {
+    pub failures: Vec<u64>,
+    pub locked_until: u64,
 }
 
 impl User {
     pub fn is_active(&self) -> bool {
         !self.password.is_empty() && (self.totp.is_some() || !self.passkeys.is_empty())
+    }
+
+    /// Until when sign-ins from `network` are refused, if they are.
+    pub fn locked(&self, network: &str, at: u64) -> Option<u64> {
+        let until = self.networks.get(network).map_or(0, |n| n.locked_until).max(self.locked_until);
+        (until > at).then_some(until)
+    }
+
+    fn failed(&mut self, network: &str, at: u64) {
+        fail(&mut self.failures, &mut self.locked_until, at, LOCK_ALL_AFTER);
+        self.networks.retain(|_, n| n.locked_until > at || n.failures.iter().any(|t| t + LOCK_SECS > at));
+        if !self.networks.contains_key(network) && self.networks.len() >= MAX_LOCK_NETWORKS {
+            let stalest = self.networks.iter().min_by_key(|(_, n)| n.failures.last().copied().unwrap_or(0).max(n.locked_until)).map(|(k, _)| k.clone());
+            self.networks.remove(&stalest.unwrap_or_default());
+        }
+        let lockout = self.networks.entry(network.into()).or_default();
+        fail(&mut lockout.failures, &mut lockout.locked_until, at, LOCK_AFTER);
+    }
+}
+
+fn fail(failures: &mut Vec<u64>, locked_until: &mut u64, at: u64, after: usize) {
+    failures.retain(|t| *t + LOCK_SECS > at);
+    failures.push(at);
+    if failures.len() >= after {
+        *locked_until = at + LOCK_SECS;
+        failures.clear();
+    }
+}
+
+/// The network a client counts as for lockouts: wide enough that changing
+/// address does not leave it.
+pub fn network(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => format!("{}/24", Ipv4Addr::from(v4.to_bits() & !0xff)),
+        IpAddr::V6(v6) => format!("{}/48", Ipv6Addr::from(v6.to_bits() & !(u128::MAX >> 48))),
     }
 }
 
@@ -127,6 +181,9 @@ pub struct Admin {
     pub sessions: BTreeMap<String, Session>,
     pub keys: BTreeMap<String, ApiKey>,
     pub audit: VecDeque<Audit>,
+    /// Failed logins' audit entries.
+    #[serde(default)]
+    pub refused: VecDeque<Audit>,
     /// Challenges answered, until they expire: each answer is good once.
     #[serde(default)]
     pub nonces: BTreeMap<String, u64>,
@@ -154,6 +211,8 @@ pub enum Work {
     Purge { purge: serde_json::Value },
     /// Lifts a ban.
     Lift { ip: String, network: bool },
+    /// Takes a server out of the fleet: the only way the others take it out.
+    Remove { id: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -176,7 +235,11 @@ pub enum Op {
     AddPasskey { name: String, passkey: Passkey },
     RemovePasskey { name: String, id: String },
     SetRecovery { name: String, recovery: Vec<String> },
-    LoginFailed { name: String },
+    LoginFailed {
+        name: String,
+        #[serde(default)]
+        network: String,
+    },
     Unlock { name: String },
     /// Opens a session for a login whose second factor was a code: it is
     /// taken here, so it cannot be used twice, on any server.
@@ -234,14 +297,19 @@ impl Admin {
     pub fn apply(&mut self, op: &Op, at: u64, audit: Option<&Audit>) -> Result<(), String> {
         let done = self.run(op, at);
         if let Some(entry) = audit {
+            let refused = matches!(op, Op::LoginFailed { .. });
             let mut entry = entry.clone();
-            entry.ok = done.is_ok();
+            entry.ok = done.is_ok() && !refused;
             if let Err(e) = &done {
                 entry.detail = if entry.detail.is_empty() { e.clone() } else { format!("{}: {e}", entry.detail) };
             }
-            self.audit.push_back(entry);
-            while self.audit.len() > MAX_AUDIT {
-                self.audit.pop_front();
+            let (log, max) = match refused {
+                true => (&mut self.refused, MAX_REFUSED),
+                false => (&mut self.audit, MAX_AUDIT),
+            };
+            log.push_back(entry);
+            while log.len() > max {
+                log.pop_front();
             }
         }
         self.sessions.retain(|_, s| s.expires > at);
@@ -278,6 +346,7 @@ impl Admin {
                     invite: Some(invite.clone()),
                     failures: Vec::new(),
                     locked_until: 0,
+                    networks: BTreeMap::new(),
                     created,
                 };
                 self.users.insert(name.clone(), user);
@@ -353,30 +422,27 @@ impl Admin {
                 self.user_mut(name)?.recovery = recovery.clone();
                 Ok(())
             }
-            Op::LoginFailed { name } => {
-                let user = self.user_mut(name)?;
-                user.failures.retain(|t| *t + LOCK_SECS > at);
-                user.failures.push(at);
-                if user.failures.len() >= LOCK_AFTER {
-                    user.locked_until = at + LOCK_SECS;
-                    user.failures.clear();
-                }
+            Op::LoginFailed { name, network } => {
+                self.user_mut(name)?.failed(network, at);
                 Ok(())
             }
             Op::Unlock { name } => {
                 let user = self.user_mut(name)?;
                 user.locked_until = 0;
                 user.failures.clear();
+                user.networks.clear();
                 Ok(())
             }
             Op::OpenSession { hash, session, totp_step, recovery, nonce } => {
-                if self.user(&session.user)?.locked_until > at {
+                let network = session.from.parse().map_or_else(|_| session.from.clone(), network);
+                if self.user(&session.user)?.locked(&network, at).is_some() {
                     return Err("the account is locked".into());
                 }
                 self.take_nonce(nonce.as_ref(), at)?;
                 let user = self.user_mut(&session.user)?;
                 take_factor(user, *totp_step, recovery.as_deref())?;
                 user.failures.clear();
+                user.networks.remove(&network);
                 if self.sessions.len() >= MAX_SESSIONS {
                     if let Some(oldest) = self.sessions.iter().min_by_key(|(_, s)| s.seen).map(|(h, _)| h.clone()) {
                         self.sessions.remove(&oldest);

@@ -10,6 +10,8 @@
 //!   what stays encoded is written in upper case;
 //! - `\` is a `/`, as browsers and several servers read it;
 //! - repeated slashes are one;
+//! - `;` and what follows it in a segment is dropped: Tomcat, Jetty and Spring
+//!   read `/admin;jsessionid=1` as `/admin` and `/public/..;/admin` as `/admin`;
 //! - `.` and `..` segments are resolved, never above the root.
 //!
 //! Letters keep their case: paths are case-sensitive on most origins, and a
@@ -25,7 +27,7 @@ fn hex(c: u8) -> Option<u8> {
 pub fn path(path: &str) -> Cow<'_, str> {
     let bytes = path.as_bytes();
     let plain = bytes.first() == Some(&b'/')
-        && !bytes.iter().any(|c| matches!(c, b'%' | b'\\'))
+        && !bytes.iter().any(|c| matches!(c, b'%' | b'\\' | b';'))
         && !bytes.windows(2).any(|w| w == b"//" || w == b"/.");
     if plain {
         return Cow::Borrowed(path);
@@ -59,6 +61,7 @@ pub fn path(path: &str) -> Cow<'_, str> {
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut ends_in_folder = false;
     for segment in decoded.split(|c| *c == b'/') {
+        let segment = segment.split(|c| *c == b';').next().unwrap_or_default();
         ends_in_folder = matches!(segment, b"" | b"." | b"..");
         match segment {
             b"" | b"." => {}
@@ -106,6 +109,17 @@ mod tests {
         assert_eq!(path(""), "/");
         assert_eq!(path("/.env"), "/.env");
         assert_eq!(path("/.well-known/security.txt"), "/.well-known/security.txt");
+    }
+
+    #[test]
+    fn path_parameters_are_dropped_as_servlet_containers_drop_them() {
+        for same in ["/admin;jsessionid=1", "/admin;", "/public/..;/admin", "/public/..;x=1/admin", "/a/b/..;/..;/admin", "/;x/admin", "/.;/admin", "/admin%3bx", "/ad;x/../admin"] {
+            assert_eq!(path(same), "/admin", "{same}");
+        }
+        assert_eq!(path("/api;v=2/users;id=7/"), "/api/users/");
+        assert_eq!(path("/admin/;x"), "/admin/");
+        assert_eq!(path("/..;"), "/");
+        assert_eq!(path(";x"), "/");
     }
 
     #[test]
