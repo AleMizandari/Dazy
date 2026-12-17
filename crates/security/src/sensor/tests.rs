@@ -93,6 +93,7 @@ fn cookies_are_signed() {
     assert_eq!(s.visitor(&cookie), Some(sid.as_str()));
     assert_eq!(s.visitor(&format!("{sid}.AAAAAAAAAAAAAAAA")), None);
     assert_eq!(s.visitor("made-up-id"), None);
+    assert_eq!(s.visitor(&cookie[..cookie.len() - 1]), None, "a cut tag is not the tag");
     // another deployment's cookie means nothing here
     let other = Sensor::with(&SensorConfig::default(), &scripts(), [8; 32]).unwrap();
     assert_eq!(other.visitor(&cookie), None);
