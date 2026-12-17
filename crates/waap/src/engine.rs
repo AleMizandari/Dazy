@@ -228,7 +228,8 @@ pub struct Origin<'a> {
     /// Who the sender is for learning: the client's address, or a user named by
     /// the request (see `source_id`). Empty means the client's address.
     pub sender: &'a str,
-    /// The address of the proxy the request came through, if any.
+    /// The nearest address the request came from that is not a trusted proxy
+    /// (see `SourceIdentifiers::proxy_address`).
     pub proxy_ip: Option<&'a str>,
     /// The `sm_user` header, empty if absent.
     pub sm_user: &'a str,
@@ -1736,8 +1737,12 @@ mod tests {
         let after = learning_inspect(m, &learning, "198.51.100.2", search);
         assert!(after.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&after));
 
-        // a sender named by a header counts as one sender, whatever its address
-        let ids = crate::source_id::SourceIdentifiers::new(&[crate::source_id::IdentifierConfig { source: "header".into(), values: vec!["x-user".into()] }]).unwrap();
+        // a sender named by a header its proxy sets counts as one sender, whatever its address
+        let ids = crate::source_id::SourceIdentifiers::new(&[
+            crate::source_id::IdentifierConfig { source: "header".into(), values: vec!["x-user".into()] },
+            crate::source_id::IdentifierConfig { source: "x_forwarded_for".into(), values: vec!["198.51.100.0/24".into()] },
+        ])
+        .unwrap();
         let headers = [("x-user", &b"alice"[..])];
         assert_eq!(ids.identify("198.51.100.3", headers.iter().copied()), "alice");
     }

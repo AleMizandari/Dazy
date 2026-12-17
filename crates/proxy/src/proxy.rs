@@ -1627,11 +1627,7 @@ impl ProxyHttp for WafProxy {
                     ctx.waf_site = site.name.clone();
                     ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
                     ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
-                    ctx.waf_proxy_ip = req
-                        .headers
-                        .get("x-forwarded-for")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(waf_waap::source_id::proxy_address);
+                    ctx.waf_proxy_ip = waap.source_identifiers.proxy_address(&ctx.waf_source, req.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()));
                     let (found, complete) = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
                     ctx.waf = found;
                     ctx.waf_prevent = mode == WaapMode::Prevent;

@@ -140,7 +140,8 @@ waap:
     window_minutes: 120
     # How senders are told apart, in order of preference; the first one a request
     # carries wins. Without this list every client address is one sender, which
-    # is right unless the site sits behind a CDN or a proxy.
+    # is right unless the site sits behind a CDN or a proxy. Headers and the
+    # forwarded address count only in requests from the x_forwarded_for proxies.
     # source_identifiers:
     #   - { source: header, values: [X-User-Id] }        # a header naming the user
     #   - { source: cookie, values: [session] }          # a cookie naming the user
