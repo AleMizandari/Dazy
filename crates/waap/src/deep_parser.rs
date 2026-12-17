@@ -67,6 +67,8 @@ const CONTINUE_PARSING: i32 = 1;
 /// How deep a value inside a value inside a value may go. Deeper ones are
 /// handed on as they are.
 const MAX_DEPTH: usize = 7;
+/// Items a `;` or `|` list is taken apart into, at most; a longer one is scanned whole.
+const MAX_SPLIT_ITEMS: usize = 100;
 
 const JSON_PARSER_NAME: &str = "jsonParser";
 const XML_PARSER_NAME: &str = "ParserXML";
@@ -1130,7 +1132,11 @@ impl<'a> DeepParser<'a> {
     /// name `key_prefix`. Returns whether there was anything to cut.
     fn split_by_regex(&mut self, val: &[u8], re: &Single, key_prefix: &'static str, parser_depth: usize, out: &mut dyn ValueReceiver) -> bool {
         let mut matches = Vec::new();
-        re.find_all(val, &mut matches, usize::MAX);
+        // A list longer than any a client sends is scanned whole: piece by
+        // piece, a value of `a;a;a;...` would cost one scan per byte pair.
+        if re.find_all(val, &mut matches, MAX_SPLIT_ITEMS + 1) > MAX_SPLIT_ITEMS {
+            return false;
+        }
 
         let mut split_done = false;
         let mut split_index = 0;
@@ -1553,6 +1559,11 @@ mod tests {
         );
         // an empty item counts: what follows it is not the first
         assert_eq!(query(&signatures, b"q=|ls"), [item("pipe", "ls", Some("pipe"))]);
+        // a list longer than any client sends is one value, scanned whole
+        let long = format!("q={}", "a|".repeat(MAX_SPLIT_ITEMS + 1));
+        let seen = query(&signatures, long.as_bytes());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].value, "a|".repeat(MAX_SPLIT_ITEMS + 1));
 
         // the items of a list are not in the report of the request, the list is
         let mut deep_parser = new_parser(&signatures, ContentType::Unknown);

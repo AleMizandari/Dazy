@@ -305,7 +305,7 @@ pub fn inspect_part<'h>(
     }
 
     let mut inspector = Inspector::new(model, tuning, path);
-    inspector.deadline = origin.deadline;
+    inspector.set_deadline(origin.deadline);
     inspector.cache_context = Some(context);
     inspector.sink.learned = learned.as_ref();
     inspector.sink.scores = learning.map(|l| l.scores.snapshot());
@@ -323,7 +323,7 @@ pub fn inspect_part<'h>(
         }
     }
     let excepted = inspector.skip;
-    let complete = !inspector.out_of_time;
+    let complete = !inspector.out_of_time();
     let mut hit = inspector.into_worst();
 
     // The sender's record: clean requests build it up, attacks run it down, and
@@ -426,6 +426,9 @@ struct Sink<'a> {
     scored: Option<Vec<Scored>>,
     /// The monitoring product the request's path is an address of, if any.
     reporter: Option<Reporter>,
+    /// When scanning has to stop: no value is scanned after it.
+    deadline: Option<Instant>,
+    out_of_time: bool,
 }
 
 /// Products whose browser scripts report to the site they run on, in formats
@@ -655,8 +658,20 @@ impl Sink<'_> {
     }
 }
 
+impl Sink<'_> {
+    /// Checked before each value, so that a part made of many values cannot
+    /// run on: a header of a thousand list items is a thousand scans.
+    fn past_deadline(&mut self) -> bool {
+        self.out_of_time |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        self.out_of_time
+    }
+}
+
 impl ValueReceiver for Sink<'_> {
     fn on_markup(&mut self, markup: &[u8], context: &ValueContext) {
+        if self.past_deadline() {
+            return;
+        }
         let location = String::from_utf8_lossy(context.location);
         let param = String::from_utf8_lossy(context.param_name);
         if extra::xml_declarations(markup) {
@@ -671,6 +686,9 @@ impl ValueReceiver for Sink<'_> {
     }
 
     fn on_value(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize, context: &ValueContext) -> i32 {
+        if self.past_deadline() {
+            return 0;
+        }
         let location = String::from_utf8_lossy(context.location);
         let param = String::from_utf8_lossy(context.param_name);
         let is = |part: &str| location == part;
@@ -926,10 +944,10 @@ pub struct Inspector<'a> {
     cache_context: Option<Vec<u8>>,
     /// The Content-Type header's value: it decides how some values are read.
     content_type_value: Vec<u8>,
-    /// When reading the body has to stop.
-    pub deadline: Option<Instant>,
+    /// When reading has to stop.
+    deadline: Option<Instant>,
     /// The deadline passed before the body was read through.
-    pub out_of_time: bool,
+    out_of_time: bool,
 }
 
 impl<'a> Inspector<'a> {
@@ -941,7 +959,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(path).filter(|reporter| tuning.monitoring.contains(reporter.name())) },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(path).filter(|reporter| tuning.monitoring.contains(reporter.name())), deadline: None, out_of_time: false },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -952,6 +970,17 @@ impl<'a> Inspector<'a> {
             deadline: None,
             out_of_time: false,
         }
+    }
+
+    /// When reading and scanning have to stop.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+        self.sink.deadline = deadline;
+    }
+
+    /// The deadline passed before everything was read and scanned.
+    pub fn out_of_time(&self) -> bool {
+        self.out_of_time || self.sink.out_of_time
     }
 
     fn feed(&mut self, parser: &mut dyn Parser, data: &[u8]) {
@@ -1173,7 +1202,7 @@ impl<'a> Inspector<'a> {
         let before = self.sink.found;
         inspect(self);
         // a part not read to the end is not known to be clean
-        if self.sink.found == before && !self.out_of_time {
+        if self.sink.found == before && !self.out_of_time() {
             self.model.clean.mark_clean(key);
         }
     }
@@ -1197,11 +1226,11 @@ impl<'a> Inspector<'a> {
     /// Whether the deadline has passed; notes it when it has.
     fn past_deadline(&mut self) -> bool {
         self.out_of_time |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        self.out_of_time
+        self.out_of_time()
     }
 
     fn body_piece(&mut self, data: &[u8]) {
-        if self.skip || self.out_of_time || data.is_empty() {
+        if self.skip || self.out_of_time() || data.is_empty() {
             return;
         }
         if self.body_len == 0 && matches!(self.content_type, ContentType::Xml | ContentType::Html | ContentType::Unknown) && hides_as_xml(data) {
@@ -1743,9 +1772,9 @@ mod tests {
         // and a part not read through is not remembered as clean
         let mut inspector = Inspector::new(m, default_tuning(), "/");
         inspector.cache_context = Some(b"deadline".to_vec());
-        inspector.deadline = Some(Instant::now());
+        inspector.set_deadline(Some(Instant::now()));
         inspector.cached(&[b"body", &body], |inspector| inspector.body(&body));
-        assert!(inspector.out_of_time && !m.clean.is_clean(m.clean.key(b"deadline", &[b"body", &body])));
+        assert!(inspector.out_of_time() && !m.clean.is_clean(m.clean.key(b"deadline", &[b"body", &body])));
         // `inspect` itself reads everything, whatever the origin says
         let origin = Origin { uri: "/api", deadline: Some(Instant::now()), ..Default::default() };
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type: Some(b"application/json"), data: &body };

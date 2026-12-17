@@ -1585,8 +1585,18 @@ impl ProxyHttp for WafProxy {
                         .get("x-forwarded-for")
                         .and_then(|v| v.to_str().ok())
                         .and_then(waf_waap::source_id::proxy_address);
-                    ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
+                    let (found, complete) = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
+                    ctx.waf = found;
                     ctx.waf_prevent = mode == WaapMode::Prevent;
+                    if !complete {
+                        if ctx.waf_prevent && waap.time.when_exceeded == Exceeded::Refuse {
+                            ctx.action = Some("waf-over-time");
+                            count_refusal(session);
+                            respond(session, 431, &[], Bytes::from_static(b"Request headers take too long to inspect\n")).await?;
+                            return Ok(true);
+                        }
+                        ctx.action = Some("waf-partly-read");
+                    }
                     ctx.waf_body = Some(Vec::new());
                 }
                 Selection::Refuse => {

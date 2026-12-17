@@ -163,7 +163,10 @@ waap:
   # time:
   #   per_request_ms: 250
   #   per_megabyte_ms: 100
-  #   when_exceeded: refuse          # refuse (413), or pass the rest unread
+  #   per_head_ms: 50                # the URL, headers and cookies, which take
+  #                                  # microseconds unless built to be slow
+  #   when_exceeded: refuse          # refuse (413 for a body, 431 for a head),
+  #                                  # or pass the rest unread
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:
