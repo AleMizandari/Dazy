@@ -278,6 +278,8 @@ async fn running_the_sites_and_deploying_settings_and_rules_together() {
     let config = fleet.call(&ann, "GET", "/config", None, None).await;
     assert_eq!((config.body["settings"].as_str(), config.body["rules"].as_str()), (Some(settings), Some(rules)), "one version holds both");
     assert_eq!(fleet.call(&ann, "PUT", "/config", Some(json!({ "message": "nothing" })), Some("\"v2\"")).await.status, StatusCode::BAD_REQUEST);
+    let weak = fleet.call(&ann, "PUT", "/config", Some(json!({ "rules": "rules: []\nsites:\n  shop: {}\n# again\n", "message": "through a compressing proxy" })), Some("W/\"v2\"")).await;
+    assert_eq!((weak.status, weak.body["version"].as_u64()), (StatusCode::OK, Some(3)), "a weak ETag names the same version: {}", weak.body);
 
     let bans = fleet.call(&ann, "GET", "/bans", None, None).await;
     assert_eq!(bans.body["bans"][0]["by"], "dazy-test", "a ban of this server's");

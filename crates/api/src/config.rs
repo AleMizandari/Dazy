@@ -65,7 +65,9 @@ fn etag(version: u64) -> String {
 /// The version the change was made from, as `If-Match` names it.
 fn base(headers: &HeaderMap) -> Result<u64, Fail> {
     let value = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).ok_or_else(|| Fail(StatusCode::PRECONDITION_REQUIRED, "send If-Match with the version the change starts from".into()))?;
-    value.trim().trim_matches('"').trim_start_matches('v').parse().map_err(|_| Fail::bad(format!("If-Match: {value} is not a version")))
+    // a proxy that compresses the answer makes its ETag weak (W/"v4"): the version is the same
+    let tag = value.trim();
+    tag.strip_prefix("W/").unwrap_or(tag).trim_matches('"').trim_start_matches('v').parse().map_err(|_| Fail::bad(format!("If-Match: {value} is not a version")))
 }
 
 pub async fn current(State(api): State<Api>, caller: Caller) -> Answer {

@@ -98,7 +98,6 @@ class Config {
   rev = $state(0);
   /// Settings changes; rule changes are worked out from the two files.
   private recorded = $state<Change[]>([]);
-  private etag = "";
   private text = { settings: "", rules: "" };
   /// The deployed files as the draft prints them, before any change: what
   /// the draft is compared with, so that printing alone is no change.
@@ -108,8 +107,7 @@ class Config {
 
   async load() {
     try {
-      const { body, etag } = await call("GET", "/config");
-      this.etag = etag ?? `"v${body.version}"`;
+      const { body } = await call("GET", "/config");
       this.version = body.version;
       this.author = body.author;
       this.files = body.files;
@@ -267,7 +265,8 @@ class Config {
     if (rules !== this.printed.rules) body.rules = rules;
     if (!body.settings && !body.rules) return;
     try {
-      await call("PUT", "/config", { body, ifMatch: this.etag });
+      // the version by its number: a proxy on the way may have made the ETag a weak one
+      await call("PUT", "/config", { body, ifMatch: `"v${this.version}"` });
     } catch (e) {
       if (e instanceof ApiError && e.status === 412) throw new Error("Someone deployed another version meanwhile. Discard your changes to start from it.");
       throw e;
@@ -279,9 +278,8 @@ class Config {
   /// version as the base, keeping the draft when its settings and rules are
   /// the ones the draft started from.
   async rebase() {
-    const { body, etag } = await call("GET", "/config");
+    const { body } = await call("GET", "/config");
     if (body.settings !== this.text.settings || body.rules !== this.text.rules) return this.load();
-    this.etag = etag ?? `"v${body.version}"`;
     this.version = body.version;
     this.files = body.files;
   }
