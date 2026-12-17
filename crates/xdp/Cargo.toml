@@ -1,0 +1,9 @@
+[package]
+name = "waf-xdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.16"
+libc = "0.2"

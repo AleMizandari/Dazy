@@ -312,10 +312,17 @@ cache:
 # (nftables 1.0.8 or later) and CAP_NET_ADMIN, e.g. in the systemd unit:
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 # If the table cannot be made, the shield refuses banned clients by itself.
+# With `xdp`, bans are dropped at the network card instead, by an XDP program,
+# before the kernel spends anything on the packets; no table is made. It needs
+# CAP_BPF as well, and a build made where clang was installed. If it cannot be
+# attached (an older instance still holds the card while it is upgraded), the
+# table is used until it can. A driver without XDP gets the kernel's own,
+# slower generic mode.
 # Off unless set.
 # firewall:
 #   nft: nft
 #   table: waf
+#   xdp: [eth0]                     # the interfaces clients come in on
 
 # Working with the other Dazy servers of a fleet: bans and IP lookups are
 # shared. Written by `dazy fleet init` and `dazy fleet join` (docs/fleet.md);
@@ -343,6 +350,12 @@ cache:
 #   allow: []                          # addresses and networks; empty: anyone
 # This server's own address for the private mode (not shared):
 # dashboard_listen: "10.0.0.5:8443"
+
+# Certificates from Let's Encrypt with certbot's webroot method: the proxy
+# answers /.well-known/acme-challenge/ from this folder itself, for every host
+# and ahead of the redirect to HTTPS, so the dashboard's host renews as the
+# sites do:  certbot certonly --webroot -w /var/www/acme -d dash.example.com
+# acme_webroot: /var/www/acme
 
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),

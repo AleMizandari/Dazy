@@ -12,7 +12,7 @@ use std::process::Command;
 use waf_control::{write_file, Doc, PeerStatus, State};
 
 /// Settings that belong to each server, as the proxy has them.
-pub const LOCAL: [&str; 11] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared"];
+pub const LOCAL: [&str; 13] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared", "dashboard_listen", "acme_webroot"];
 
 fn live(name: &str) -> PathBuf {
     Path::new(paths::SHARED).join(name)

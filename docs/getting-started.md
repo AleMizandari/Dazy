@@ -4,7 +4,8 @@
 
 - Rust (stable) and a C toolchain, to build the proxy.
 - Node.js 20 or newer, to build the browser sensor.
-- Linux for production. The DDoS shield's firewall uses nftables.
+- Linux for production. The DDoS shield's firewall uses nftables, or XDP at
+  the network card, for which clang has to be installed when the proxy is built.
 - Optional: Redis, as a shared cache for IP reputation.
 
 ## Build

@@ -89,6 +89,12 @@ pub struct Config {
     /// an address on a private network or VPN: `"10.0.0.5:8443"`.
     #[serde(default)]
     pub dashboard_listen: Option<String>,
+    /// A folder whose `.well-known/acme-challenge/` files the proxy answers
+    /// with itself, for every host, ahead of the HTTPS redirect: where
+    /// `certbot certonly --webroot -w FOLDER` writes them, so that
+    /// certificates renew for the dashboard's host as for the sites'.
+    #[serde(default)]
+    pub acme_webroot: Option<String>,
     /// The sites protected, each with its hosts and origins.
     pub sites: Vec<SiteConfig>,
 }
@@ -133,7 +139,7 @@ impl DashboardConfig {
 }
 
 /// Settings that belong to one server: everything else may be shared by the fleet.
-pub const LOCAL: [&str; 12] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared", "dashboard_listen"];
+pub const LOCAL: [&str; 13] = ["server", "listeners", "rules", "cache", "admin", "fleet", "stats", "events", "firewall", "ja4_database", "shared", "dashboard_listen", "acme_webroot"];
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
