@@ -51,7 +51,11 @@ past a floor), or past a fixed ceiling. Then:
 ## Keeping a flood cheap
 
 - `firewall` in the config puts bans in nftables, so a banned client's packets
-  are dropped in the kernel before any connection is made.
+  are dropped in the kernel before any connection is made. With
+  `firewall.xdp: [eth0]`, an XDP program drops them at the network card
+  instead, before the kernel allocates anything for them; each ban carries its
+  own end, checked there, so one never outlasts its time. It needs a build made
+  where clang was installed, and CAP_BPF.
 - An HTTP/2 connection is closed when the shield drops a request on it, so a
   banned client can't go on using a connection it already has.
 - The challenge page is about 2.5 KB compressed. Its script, the large part,

@@ -15,6 +15,7 @@ waf-ratelimit = { path = "../ratelimit" }
 waf-rules = { path = "../rules" }
 waf-security = { path = "../security" }
 waf-shield = { path = "../shield" }
+waf-xdp = { path = "../xdp" }
 waf-stats = { path = "../stats" }
 waf-waap = { path = "../waap" }
 arc-swap = "1"
