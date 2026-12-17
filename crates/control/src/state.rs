@@ -176,7 +176,7 @@ struct Whole {
 #[serde(untagged)]
 enum Written {
     Stored(Stored),
-    Whole(Whole),
+    Whole(Box<Whole>),
 }
 
 impl Serialize for State {

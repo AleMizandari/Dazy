@@ -203,10 +203,11 @@ async fn requests_from_elsewhere_and_used_codes_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wrong_passwords_lock_the_account_and_unknown_names_say_the_same() {
+async fn wrong_passwords_lock_out_their_network_and_unknown_names_say_the_same() {
     let fleet = fleet().await;
     let token = fleet.invite("ann", Role::Owner).await;
     let secret = fleet.activate(&token).await;
+    let ann = fleet.login("ann", &secret, -1, "192.0.2.20").await;
     const IPS: [&str; 10] = ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4", "198.51.100.5", "198.51.100.6", "198.51.100.7", "198.51.100.8", "198.51.100.9", "198.51.100.10"];
     let unknown = fleet.call(&Who { ip: IPS[0], ..Who::default() }, "POST", "/login", Some(json!({ "name": "nobody", "password": "x" })), None).await;
     let wrong = fleet.call(&Who { ip: IPS[0], ..Who::default() }, "POST", "/login", Some(json!({ "name": "ann", "password": "x" })), None).await;
@@ -214,10 +215,18 @@ async fn wrong_passwords_lock_the_account_and_unknown_names_say_the_same() {
     for ip in &IPS[1..] {
         fleet.call(&Who { ip, ..Who::default() }, "POST", "/login", Some(json!({ "name": "ann", "password": "x" })), None).await;
     }
-    let locked = fleet.call(&Who { ip: "198.51.100.99", ..Who::default() }, "POST", "/login", Some(json!({ "name": "ann", "password": "a long passphrase" })), None).await;
+    let guesser = Who { ip: "198.51.100.99", ..Who::default() };
+    let locked = fleet.call(&guesser, "POST", "/login", Some(json!({ "name": "ann", "password": "a long passphrase" })), None).await;
     assert_eq!(locked.status, StatusCode::FORBIDDEN, "{}", locked.body);
     assert!(locked.body["error"].as_str().unwrap().contains("locked"));
-    let _ = secret;
+    let wrong_while_locked = fleet.call(&guesser, "POST", "/login", Some(json!({ "name": "ann", "password": "another guess" })), None).await;
+    assert_eq!((wrong_while_locked.status, &wrong_while_locked.body), (locked.status, &locked.body), "a locked out guesser learns nothing of the password");
+    assert_eq!(fleet.call(&ann, "GET", "/me", None, None).await.status, StatusCode::OK, "the owner's session lives on");
+    fleet.login("ann", &secret, 0, "192.0.2.21").await;
+
+    let audit = fleet.call(&ann, "GET", "/audit?action=login", None, None).await;
+    let refused = audit.body.as_array().unwrap().iter().filter(|e| e["ok"] == false).count();
+    assert_eq!(refused, IPS.len(), "failed logins are still in the audit log");
 
     let one_address = Who { ip: "203.0.113.1", ..Who::default() };
     let mut statuses = Vec::new();

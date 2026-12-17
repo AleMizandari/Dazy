@@ -101,7 +101,7 @@ pub struct Ticket {
 
 pub async fn login_start(State(api): State<Api>, client: Client, headers: HeaderMap, Json(body): Json<Ticket>) -> Answer {
     crate::auth::guess(&api, &client)?;
-    let user = crate::auth::ticket(&api, &body.ticket)?;
+    let user = crate::auth::ticket(&api, &client, &body.ticket)?;
     challenge(&api, &headers, &user, "passkey-login")
 }
 
@@ -114,7 +114,7 @@ pub struct Login {
 
 pub async fn login(State(api): State<Api>, client: Client, headers: HeaderMap, Json(body): Json<Login>) -> Answer {
     crate::auth::guess(&api, &client)?;
-    let user = crate::auth::ticket(&api, &body.ticket)?;
+    let user = crate::auth::ticket(&api, &client, &body.ticket)?;
     let (nonce, moved) = match verify(&api, &headers, &user, "passkey-login", &body.answer) {
         Ok(checked) => checked,
         Err(e) => return Err(crate::auth::failed(&api, &client, &user.name, &e.1).await),
