@@ -351,6 +351,12 @@ cache:
 # This server's own address for the private mode (not shared):
 # dashboard_listen: "10.0.0.5:8443"
 
+# Certificates from Let's Encrypt with certbot's webroot method: the proxy
+# answers /.well-known/acme-challenge/ from this folder itself, for every host
+# and ahead of the redirect to HTTPS, so the dashboard's host renews as the
+# sites do:  certbot certonly --webroot -w /var/www/acme -d dash.example.com
+# acme_webroot: /var/www/acme
+
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
 # no-resources (pages without the styles, scripts and images that come with
