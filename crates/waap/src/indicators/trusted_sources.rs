@@ -130,7 +130,7 @@ impl TrustedSources {
                 self.cidrs.get(&kind).is_some_and(|cidrs| cidrs.iter().any(|cidr| cidr.contains(source)))
             }
             TrustedSourceType::CookieOauth2Proxy | TrustedSourceType::SmUser => {
-                self.patterns.get(&kind).is_some_and(|patterns| patterns.iter().any(|pattern| pattern.has_match(source)))
+                self.patterns.get(&kind).is_some_and(|patterns| patterns.iter().any(|pattern| pattern.has_sure_match(source)))
             }
         }
     }

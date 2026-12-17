@@ -56,6 +56,8 @@ const TOKEN_FLOOR: f64 = 6.0;
 /// How a SQL construct ordinary text does not hold is scored: high, but below
 /// what a scan that finds a whole statement gives.
 const SQL_CONSTRUCT_SCORE: f64 = 7.0;
+/// How a value a signature could not be run to the end on is scored.
+const UNFINISHED_SCAN_SCORE: f64 = 8.0;
 
 /// What the XML parser hands over where a document declares an external entity.
 const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
@@ -513,6 +515,10 @@ impl Sink<'_> {
         let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
             return;
         };
+        if scan.unfinished {
+            // made too costly to scan, which nothing but an evasion is
+            self.report_certain(location, named, "unfinished_scan", "Evasion Techniques", UNFINISHED_SCAN_SCORE);
+        }
         self.found += 1;
         let mut ignored: BTreeSet<&str> = self.tuning.disabled_indicators.iter().map(String::as_str).collect();
         for exception in &self.exceptions {
@@ -763,7 +769,7 @@ impl ValueReceiver for Sink<'_> {
         let split_url = context.key_depth == 2 && is("url") && !param.is_empty() && key != b"url.id";
         let odd_name = context.depth == 0
             && (is("cookie") || is("referer_param") || is("url_param") || is("body"))
-            && !self.model.signatures.good_header_name.has_match(key);
+            && !self.model.signatures.good_header_name.has_sure_match(key);
         if bad_encoding || split_url || odd_name {
             self.judge(key, &location, &param, false, None);
         }
@@ -1121,7 +1127,7 @@ impl<'a> Inspector<'a> {
 
     /// A value of the shape its header normally has is not worth scanning.
     fn is_clean(&self, name: &[u8], value: &[u8]) -> bool {
-        self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_match(value))
+        self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_sure_match(value))
     }
 
     fn header(&mut self, name: &[u8], value: &[u8]) {
@@ -1151,7 +1157,7 @@ impl<'a> Inspector<'a> {
         } else if same_name(name, "content-type") {
             self.header_value(name, value);
         } else {
-            if !name.is_empty() && !self.model.signatures.good_header_name.has_match(name) {
+            if !name.is_empty() && !self.model.signatures.good_header_name.has_sure_match(name) {
                 self.deep.key.push(b"header", true);
                 self.feed(&mut ParserRaw::new(0, name), name);
                 self.deep.key.pop(true);
@@ -1272,7 +1278,7 @@ impl<'a> Inspector<'a> {
         // `name=value` alone is scanned whole, as in the original; only its
         // name is noted for exceptions and the report
         let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
-        let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
+        let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_sure_match(name));
         if one_field {
             self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
         }
@@ -1674,6 +1680,17 @@ mod tests {
         restored.load(&serde_json::from_str(&learning.save().to_string()).unwrap()).unwrap();
         let again = learning_inspect(m, &restored, "198.51.100.5", search);
         assert!(again.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&again));
+    }
+
+    #[test]
+    fn padding_that_exhausts_the_signatures_does_not_hide_a_value() {
+        let Some(m) = model() else { return };
+        let form = [("Content-Type", "application/x-www-form-urlencoded")];
+        for attack in ["1%3Bdrop%20table%20users", "admin'--"] {
+            let body = format!("q={}{attack}", "'".repeat(20_000));
+            let hit = inspect(m, default_tuning(), "/x", &form, Some(body.as_bytes()));
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat >= ThreatLevel::Medium), "{attack}: {}", describe(&hit));
+        }
     }
 
     #[test]

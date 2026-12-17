@@ -402,7 +402,7 @@ pub fn csp_report_field(param: &str, value: &[u8]) -> bool {
         LazyLock::new(|| Single::new(r"(?i)default-src\s+[^\w]+.*report-(?:uri|to)\s+[^\w]+").expect("built-in expression compiles"));
     match param {
         "csp-report.blocked-uri" | "csp-report.script-sample" | "body.blockedURL" | "body.sample" => true,
-        "csp-report.original-policy" | "body.originalPolicy" => POLICY.has_match(value),
+        "csp-report.original-policy" | "body.originalPolicy" => POLICY.has_sure_match(value),
         _ => false,
     }
 }
@@ -431,7 +431,7 @@ pub fn csp_policy(value: &[u8]) -> bool {
     let mut directives = 0;
     for directive in text.split(';').map(str::trim).filter(|d| !d.is_empty()) {
         let (name, sources) = directive.split_once(char::is_whitespace).unwrap_or((directive, ""));
-        if !DIRECTIVES.iter().any(|known| known.eq_ignore_ascii_case(name)) || !SOURCES.has_match(sources.as_bytes()) {
+        if !DIRECTIVES.iter().any(|known| known.eq_ignore_ascii_case(name)) || !SOURCES.has_sure_match(sources.as_bytes()) {
             return false;
         }
         directives += 1;
@@ -472,7 +472,7 @@ fn dynatrace_beacon(value: &[u8]) -> Option<Vec<Vec<u8>>> {
     let rest = value.strip_prefix(b"$")?;
     let mut parts = Vec::new();
     for pair in rest.split(|c| *c == b'$') {
-        if !PAIR.has_match(pair) {
+        if !PAIR.has_sure_match(pair) {
             return None;
         }
         let at = pair.iter().position(|c| *c == b'=')?;
@@ -488,7 +488,7 @@ fn element_path(value: &[u8]) -> Option<Vec<Vec<u8>>> {
         let step = format!(r#"/{{1,2}}(?:\*|(?:{ELEMENTS}))(?:\[(?:\d+|@[\w-]+=(?:'[^'"\[\]]*'|"[^'"\[\]]*"))\])?"#);
         Single::new(&format!(r"(?i)^(?:{step})+$")).expect("built-in expression compiles")
     });
-    if !value.starts_with(b"//") || !PATH.has_match(value) {
+    if !value.starts_with(b"//") || !PATH.has_sure_match(value) {
         return None;
     }
     let quoted: Vec<Vec<u8>> = value.split(|c| *c == b'\'' || *c == b'"').skip(1).step_by(2).map(<[u8]>::to_vec).collect();

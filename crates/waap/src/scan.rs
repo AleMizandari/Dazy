@@ -58,6 +58,8 @@ pub struct ScanResult {
     pub found_patterns: BTreeMap<String, Vec<String>>,
     /// The value as it was scanned first: decoded and lowercased.
     pub unescaped_line: Vec<u8>,
+    /// A signature could not be run to the end on it, so what it holds is not known.
+    pub unfinished: bool,
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -230,7 +232,7 @@ impl Pass<'_> {
         if (self.long_text || self.binary) && encoding_hint {
             // not a keyword in long or binary values, but still a pattern
         } else if self.binary
-            && (word.len() <= 2 || is_short_html_tag(word) || self.signatures.binary_data_filter.has_match(group.as_bytes()))
+            && (word.len() <= 2 || is_short_html_tag(word) || self.signatures.binary_data_filter.has_sure_match(group.as_bytes()))
         {
             return;
         } else if !keywords.contains(word) {
@@ -245,8 +247,9 @@ impl Pass<'_> {
     }
 
     fn check(&mut self, sample: &[u8], words: &crate::preconditions::WordSet, set: &Set, into_patterns: bool, long_text: bool) {
-        let matches = set.find_all(sample, words, MAX_MATCHES_PER_SIGNATURE);
+        let (matches, unfinished) = set.find_all(sample, words, MAX_MATCHES_PER_SIGNATURE);
         let mut res = std::mem::take(&mut self.res);
+        res.unfinished |= unfinished;
         let saved_long_text = std::mem::replace(&mut self.long_text, long_text);
         for found in &matches {
             let mut word = lossy(&found.groups[0].value);
@@ -305,7 +308,7 @@ impl Pass<'_> {
     }
 
     fn drop_keywords_of_long_values(&mut self) {
-        if self.signatures.no_spaces_long_value.has_match(&self.res.unescaped_line) {
+        if self.signatures.no_spaces_long_value.has_sure_match(&self.res.unescaped_line) {
             let ignored = &self.signatures.ignored_for_no_spaces_long_value;
             self.res.keyword_matches.retain(|word| !ignored.contains(word));
         }
@@ -324,13 +327,13 @@ impl Signatures {
         let mut ignored = &self.ignored_globally;
         let (mut url_stage, mut header_stage) = (false, false);
         if stage == "url" || stage == "referer" {
-            if self.url_ignored.has_match(line) {
+            if self.url_ignored.has_sure_match(line) {
                 return None;
             }
             ignored = &self.ignored_in_url;
             url_stage = true;
         } else if stage == "header" || stage == "cookie" {
-            if self.header_ignored.has_match(line) {
+            if self.header_ignored.has_sure_match(line) {
                 return None;
             }
             ignored = &self.ignored_in_headers;
@@ -342,7 +345,7 @@ impl Signatures {
         let binary = looks_binary(&unquoted, is_binary) || looks_binary(line, is_binary);
 
         let unescaped_line = unescape(line);
-        let long_text = self.long_text.has_match(&unescaped_line);
+        let long_text = self.long_text.has_sure_match(&unescaped_line);
         // While this stays false, the value gets one more round of decoding at the end
         let mut evasion_detected = false;
 
@@ -589,7 +592,7 @@ impl Signatures {
                 return Some(res);
             }
         }
-        None
+        res.unfinished.then_some(res)
     }
 }
 

@@ -549,7 +549,7 @@ impl<'a> DeepParser<'a> {
             self.emit_full_key(crate::extra::SERIALIZED_OBJECT_MARKER, flags, parser_depth, out);
         }
 
-        if at.body && v.len() < 32 && k.eq_ignore_ascii_case(b"temperature") && TEMPERATURE_VALUE.has_match(v) {
+        if at.body && v.len() < 32 && k.eq_ignore_ascii_case(b"temperature") && TEMPERATURE_VALUE.has_sure_match(v) {
             self.temperature_detected = true;
         }
 
@@ -1002,14 +1002,14 @@ impl<'a> DeepParser<'a> {
         } else if at.body && is_gzipped(cur_val) {
             self.add_parser(Box::new(ParserGzip::new(child)));
             offset = Some(0);
-        } else if !cur_val.is_empty() && signatures.php_serialize_identifier.has_match(cur_val) {
+        } else if !cur_val.is_empty() && signatures.php_serialize_identifier.has_sure_match(cur_val) {
             self.add_parser(Box::new(ParserPhpSerialized::new(child)));
             offset = Some(0);
         } else if is_potential_gql_query && !cur_val.is_empty() && !validate_json(cur_val) {
             self.add_parser(Box::new(ParserGql::new(child)));
             offset = Some(0);
         } else if cur_val.first().is_some_and(|&c| c == b'[' || c == b'{') {
-            if signatures.confluence_macro.has_match(cur_val) {
+            if signatures.confluence_macro.has_sure_match(cur_val) {
                 self.add_parser(Box::new(ParserConfluence::new(child)));
                 offset = Some(0);
             } else if is_valid_json(cur_val) {
@@ -1134,7 +1134,7 @@ impl<'a> DeepParser<'a> {
         let mut matches = Vec::new();
         // A list longer than any a client sends is scanned whole: piece by
         // piece, a value of `a;a;a;...` would cost one scan per byte pair.
-        if re.find_all(val, &mut matches, MAX_SPLIT_ITEMS + 1) > MAX_SPLIT_ITEMS {
+        if !re.find_all(val, &mut matches, MAX_SPLIT_ITEMS + 1).is_ok_and(|count| count <= MAX_SPLIT_ITEMS) {
             return false;
         }
 
@@ -1675,7 +1675,7 @@ mod tests {
     #[test]
     fn learned_types_choose_the_parser() {
         let Some(signatures) = signatures() else { return };
-        if !signatures.params_type.get("comma_delimiter").is_some_and(|re| re.has_match(b"1,2,3")) {
+        if !signatures.params_type.get("comma_delimiter").is_some_and(|re| re.has_sure_match(b"1,2,3")) {
             return;
         }
         let learned = Learned("comma_delimiter");
