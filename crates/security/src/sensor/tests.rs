@@ -49,8 +49,9 @@ fn names(report: &Value, view: &ServerView) -> Vec<&'static str> {
 }
 
 /// What the script does: read the config out of the script body.
-fn config_of(script: &str) -> Value {
-    let encoded = script.split('\'').nth(1).unwrap();
+fn config_of(script: &Script) -> Value {
+    let text = script.text();
+    let encoded = text.split('\'').nth(1).unwrap();
     serde_json::from_slice(&B64.decode(encoded).unwrap()).unwrap()
 }
 

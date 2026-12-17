@@ -12,6 +12,7 @@ pub(crate) mod probes;
 pub use analysis::{Finding, Kind, ServerView, Severity};
 
 use crate::challenge::{Challenge, ChallengeConfig, Gate, GateRequest, Step, PUZZLES};
+use crate::packed::Packed;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -260,7 +261,26 @@ struct Variant {
     /// The script, split around the config marker.
     before: String,
     after: String,
+    /// The same, compressed once.
+    packed: Packed,
     key: [u8; 32],
+}
+
+/// A script handed out: one of the builds, with its visitor's config.
+pub struct Script<'a> {
+    variant: &'a Variant,
+    config: String,
+}
+
+impl Script<'_> {
+    pub fn text(&self) -> String {
+        let Variant { before, after, .. } = self.variant;
+        format!("{before}{}{after}", self.config)
+    }
+
+    pub fn gzip(&self) -> Vec<u8> {
+        self.variant.packed.gzip(&[&self.config])
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -319,7 +339,7 @@ impl Sensor {
             if script.to_ascii_lowercase().contains("</script") {
                 return Err("sensor script must not contain a closing script tag".into());
             }
-            variants.push(Variant { before: before.to_string(), after: after.to_string(), key: *key });
+            variants.push(Variant { before: before.to_string(), after: after.to_string(), packed: Packed::new(&[before, after]), key: *key });
         }
         // its own key, so a pass can never be mistaken for anything else we sign
         let mut challenge_key = <Hmac<Sha256> as Mac>::new_from_slice(&secret).expect("any key length");
@@ -473,19 +493,19 @@ impl Sensor {
     }
 
     /// The script for one page load, with its own key, nonce and challenge inside.
-    pub fn script_for(&self, sid: &str, view: &ServerView) -> String {
+    pub fn script_for(&self, sid: &str, view: &ServerView) -> Script<'_> {
         self.issue(sid, view, None)
     }
 
     /// The script for a challenge page: it also does the proof of work, drives the
     /// page, and reports back for a verdict.
-    pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> String {
+    pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> Script<'_> {
         let claimed = crate::ua::parse(view.user_agent);
         let mobile = claimed.mobile || matches!(claimed.os, crate::ua::Os::Android | crate::ua::Os::Ios);
         self.issue(sid, view, Some((request, mobile)))
     }
 
-    fn issue(&self, sid: &str, view: &ServerView, gate: Option<(GateRequest, bool)>) -> String {
+    fn issue(&self, sid: &str, view: &ServerView, gate: Option<(GateRequest, bool)>) -> Script<'_> {
         let nonce = B64.encode(random::<9>());
         let challenge_text = B64.encode(random::<6>());
         let seed = u32::from_le_bytes(random());
@@ -527,8 +547,7 @@ impl Sensor {
         });
         drop(s);
 
-        let Variant { before, after, .. } = &self.variants[variant];
-        format!("{before}{}{after}", B64.encode(config.to_string()))
+        Script { variant: &self.variants[variant], config: B64.encode(config.to_string()) }
     }
 
     /// Opens and judges a report. On success returns the JSON to answer with, which

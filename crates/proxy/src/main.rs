@@ -34,6 +34,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use waf_security::{bot, ipintel};
 
+/// Addresses remembered as uncacheable, per shard of the predictor: 32 x 4096.
+const UNCACHEABLE_PER_SHARD: usize = 4096;
+/// Cached pages remembered as having the sensor's script in them.
+const TAGGED_PAGES: usize = 100_000;
+
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -325,7 +330,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             );
             let development: &'static waf_cache::DevelopmentMode = Box::leak(Box::default());
-            Some(proxy::Cache { store, lock, max_object: store_config.max_object(), development })
+            let predictor: &'static proxy::Predictor = Box::leak(Box::new(proxy::Predictor::new(UNCACHEABLE_PER_SHARD, Some(waf_cache::policy::passing))));
+            let tagged: &'static proxy::TaggedPages = Box::leak(Box::new(proxy::TaggedPages::new(TAGGED_PAGES)));
+            Some(proxy::Cache { store, lock, predictor, tagged, max_object: store_config.max_object(), development })
         }
         None => None,
     };
@@ -454,7 +461,7 @@ fn run(cli: Cli) -> Result<(), String> {
         verified_bots,
         waap,
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
-        cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, max_object: c.max_object, development: c.development }),
+        cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, predictor: c.predictor, tagged: c.tagged, max_object: c.max_object, development: c.development }),
         private_listen: cfg.dashboard_listen.as_ref().and_then(|l| l.parse().ok()),
         stats: stats.clone(),
         events,

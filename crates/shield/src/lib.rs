@@ -176,6 +176,10 @@ pub struct Request<'a> {
     /// crawler). Never challenged and never throttled as a heavy hitter; per-address
     /// limits still apply.
     pub verified: bool,
+    /// A page a browser asks for, where a person can be shown the challenge.
+    /// What cannot be shown it runs out of patience sooner when it carries
+    /// what the flood is throttled by (`attack.flagged_cost`).
+    pub page: bool,
 }
 
 /// A TLS handshake, as far as the shield cares, when its ClientHello arrives.
@@ -712,7 +716,7 @@ impl Shield {
         if let Err(wait) = client.req.take(now_ms, r.per_ip.per_sec / f, r.per_ip.burst / f, cost) {
             if attack && !req.verified {
                 let throttle = Decision::Throttle { retry_after: wait, reason: Reason::IpRate };
-                return self.unproven(&client, addr, now_ms, throttle);
+                return self.unproven(&client, addr, now_ms, throttle, 1.0);
             }
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::IpRate);
         }
@@ -736,7 +740,7 @@ impl Shield {
                 if let Err(retry_after) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
                     return Decision::Throttle { retry_after, reason: Reason::NetworkRate };
                 }
-                return self.unproven(&client, addr, now_ms, Decision::Challenge { reason: Reason::NetworkBanned });
+                return self.unproven(&client, addr, now_ms, Decision::Challenge { reason: Reason::NetworkBanned }, 1.0);
             }
         } else {
             let network = self.network(net);
@@ -757,7 +761,8 @@ impl Shield {
                         retry_after: Duration::from_secs_f64(self.cfg.heavy_hitters.window_secs),
                         reason: Reason::of(flag.dim),
                     };
-                    return self.unproven(&client, addr, now_ms, throttle);
+                    let cost = if req.page { 1.0 } else { self.cfg.attack.flagged_cost };
+                    return self.unproven(&client, addr, now_ms, throttle, cost);
                 }
             }
         }
@@ -767,7 +772,7 @@ impl Shield {
         let challenge = Decision::Challenge {
             reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
         };
-        self.unproven(&client, addr, now_ms, challenge)
+        self.unproven(&client, addr, now_ms, challenge, 1.0)
     }
 
     /// What a client that has not proven itself is told during an attack. One
@@ -775,9 +780,9 @@ impl Shield {
     /// check, is banned at once: a botnet moves on to new addresses within
     /// seconds, before strikes would add up, and a ban drops its packets in
     /// the kernel, where answering each request costs a response.
-    fn unproven(&self, client: &Entry, addr: u128, now_ms: u64, refusal: Decision) -> Decision {
+    fn unproven(&self, client: &Entry, addr: u128, now_ms: u64, refusal: Decision, cost: f64) -> Decision {
         let patience = self.cfg.attack.patience;
-        if client.unproven.take(now_ms, patience.per_sec, patience.burst, 1.0).is_ok() {
+        if client.unproven.take(now_ms, patience.per_sec, patience.burst, cost).is_ok() {
             return refusal;
         }
         self.impose((addr, false), now_ms, None, Why::Unproven);

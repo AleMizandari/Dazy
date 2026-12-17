@@ -2,11 +2,11 @@
 
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
-use log::{debug, error};
+use log::{debug, error, warn};
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext;
-use pingora::tls::pkey::{PKey, Private};
+use pingora::tls::pkey::{Id, PKey, Private};
 use pingora::tls::ssl::{ClientHello, NameType, SelectCertError, Ssl, SslContextBuilder, SslMethod};
 use pingora::tls::x509::X509;
 use std::any::Any;
@@ -40,11 +40,16 @@ struct Closing {
     header_since: AtomicU64,
     /// Whoever is waiting to read from the connection, to be told.
     reader: Mutex<Option<Waker>>,
+    refused: AtomicU32,
 }
 
+/// A client connection, with or without TLS, as the proxy keeps it: whether
+/// it is to end, and how long its next request header is taking.
+///
 /// Ends a connection from outside its own requests: HTTP/2 on its next read,
-/// every stream with it (see `h2_capture`). A reader waiting for the client is
-/// woken, so a connection the client has gone quiet on ends as well.
+/// every stream with it (see `h2_capture`); HTTP/1 by not keeping it alive. A
+/// reader waiting for the client is woken, so a connection the client has
+/// gone quiet on ends as well.
 #[derive(Clone, Default)]
 pub struct Closer(Arc<Closing>);
 
@@ -82,6 +87,27 @@ impl Closer {
         }
     }
 
+    /// A request's header is complete and the request is being served.
+    pub fn request_began(&self) {
+        let state = &self.0;
+        if !state.served.load(Relaxed) {
+            state.served.store(true, Relaxed);
+        }
+        state.in_request.store(true, Relaxed);
+        state.header_since.store(0, Relaxed);
+    }
+
+    /// The request is over: what arrives next is the next one's header.
+    pub fn request_ended(&self) {
+        self.0.in_request.store(false, Relaxed);
+    }
+
+    /// Counts a request refused on this connection; true once there were
+    /// enough that the connection should end.
+    pub fn refused(&self) -> bool {
+        self.0.refused.fetch_add(1, Relaxed) + 1 >= REFUSALS_BEFORE_CLOSE
+    }
+
     /// The connection's reader is about to wait for the client.
     pub fn waiting(&self, reader: &Waker) {
         let mut slot = self.0.reader.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,62 +123,19 @@ impl Closer {
 }
 
 /// One TLS connection as the proxy keeps it: what the client's handshake gave
-/// away, and whether the connection is to end.
+/// away, and the connection itself.
 pub struct Connection {
     pub client: ClientInfo,
     closer: Closer,
-    refused: AtomicU32,
 }
 
 impl Connection {
     pub fn new(client: ClientInfo) -> Self {
-        Self { client, closer: Closer::default(), refused: AtomicU32::new(0) }
+        Self { client, closer: Closer::default() }
     }
 
-    /// Ends the connection: HTTP/2 on its next read, every stream with it
-    /// (see `h2_capture`); HTTP/1 is ended by not keeping it alive.
-    pub fn close(&self) {
-        self.closer.close();
-    }
-
-    pub fn closing(&self) -> bool {
-        self.closer.closing()
-    }
-
-    /// A request's header is complete and the request is being served.
-    pub fn request_began(&self) {
-        let state = &self.closer.0;
-        if !state.served.load(Relaxed) {
-            state.served.store(true, Relaxed);
-        }
-        state.in_request.store(true, Relaxed);
-        state.header_since.store(0, Relaxed);
-    }
-
-    /// Bytes arrived on the connection, which is HTTP/1: see [`Closer::bytes_arrived`].
-    pub fn bytes_arrived(&self, limit: Duration) {
-        self.closer.bytes_arrived(limit);
-    }
-
-    /// The request is over: what arrives next is the next one's header.
-    pub fn request_ended(&self) {
-        self.closer.0.in_request.store(false, Relaxed);
-    }
-
-    /// The connection's reader is about to wait for the client.
-    pub fn reader_waiting(&self, reader: &Waker) {
-        self.closer.waiting(reader);
-    }
-
-    /// For ending the connection later, from somewhere else.
-    pub fn closer(&self) -> Closer {
-        self.closer.clone()
-    }
-
-    /// Counts a request refused on this connection; true once there were
-    /// enough that the connection should end.
-    pub fn refused(&self) -> bool {
-        self.refused.fetch_add(1, Relaxed) + 1 >= REFUSALS_BEFORE_CLOSE
+    pub fn closer(&self) -> &Closer {
+        &self.closer
     }
 }
 
@@ -228,6 +211,9 @@ impl CertKey {
             .and_then(|_| check.set_private_key(&key))
             .and_then(|_| check.check_private_key())
             .map_err(|e| format!("{key_path}: not usable with {cert_path}: {e}"))?;
+        if key.id() == Id::RSA {
+            warn!("{cert_path}: an RSA certificate; a new TLS connection costs the proxy about 2.5 times what it does with ECDSA (P-256)");
+        }
         Ok(Self {
             leaf,
             chain: certs.collect(),

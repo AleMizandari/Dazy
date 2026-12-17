@@ -121,14 +121,18 @@ pub struct TimeConfig {
     pub per_request_ms: u64,
     /// And this many more for each megabyte of body read.
     pub per_megabyte_ms: u64,
-    /// What happens to a request whose body is not read through in that time:
-    /// `refuse` it with 413, or `pass` the rest unread.
+    /// Milliseconds the URL, headers and cookies may take. Ordinary ones take
+    /// microseconds; ones built to be slow, such as a header that is a list
+    /// of thousands of items, would otherwise take seconds.
+    pub per_head_ms: u64,
+    /// What happens to a request not read through in that time: `refuse` it,
+    /// with 413 for a body and 431 for a head, or `pass` the rest unread.
     pub when_exceeded: Exceeded,
 }
 
 impl Default for TimeConfig {
     fn default() -> Self {
-        Self { per_request_ms: 250, per_megabyte_ms: 100, when_exceeded: Exceeded::Refuse }
+        Self { per_request_ms: 250, per_megabyte_ms: 100, per_head_ms: 50, when_exceeded: Exceeded::Refuse }
     }
 }
 
@@ -569,9 +573,13 @@ impl Waap {
         self.sites.load().get(site).copied().unwrap_or(self.fleet)
     }
 
-    /// The URL, headers and cookies.
-    pub fn inspect_head<'h>(&self, origin: &Origin, headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone) -> Option<Verdict> {
-        engine::inspect(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), origin, Part::Head { headers }).map(Verdict::from)
+    /// What the URL, headers and cookies hold, and whether they were read
+    /// through in the time a head may take.
+    pub fn inspect_head<'h>(&self, origin: &Origin, headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone) -> (Option<Verdict>, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(self.time.per_head_ms);
+        let origin = Origin { deadline: Some(deadline), ..*origin };
+        let inspected = engine::inspect_part(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), &origin, Part::Head { headers });
+        (inspected.hit.map(Verdict::from), inspected.complete)
     }
 
     /// How long inspection may have spent on a request once `bytes` of its
@@ -617,17 +625,17 @@ impl BodyStream {
     /// Reads the next piece of the body; false if `deadline` came first.
     pub fn push(&mut self, data: &[u8], deadline: std::time::Instant) -> bool {
         let inspector = self.inspector();
-        inspector.deadline = Some(deadline);
+        inspector.set_deadline(Some(deadline));
         inspector.body(data);
-        !inspector.out_of_time
+        !inspector.out_of_time()
     }
 
     /// The body has ended: the parsers finish what they were reading.
     pub fn finish(&mut self, deadline: std::time::Instant) -> bool {
         let inspector = self.inspector();
-        inspector.deadline = Some(deadline);
+        inspector.set_deadline(Some(deadline));
         inspector.end_body();
-        !inspector.out_of_time
+        !inspector.out_of_time()
     }
 
     /// The worst value read so far.

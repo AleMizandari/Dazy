@@ -30,7 +30,9 @@ In `config/waf.yaml`, at least:
 
 - `sites`: your domains and the origin servers behind them;
 - `listeners`: the addresses and ports to serve on;
-- TLS certificates for your domains;
+- TLS certificates for your domains, ECDSA (P-256) rather than RSA: a new
+  connection costs the proxy about 2.5 times as much with RSA. certbot issues
+  ECDSA by default since 2.0 (`--key-type ecdsa`);
 - `waap.model`: `training/models/waap.data`, Dazy's own detection model.
 
 Every option is explained in the file itself. Sections you remove are turned

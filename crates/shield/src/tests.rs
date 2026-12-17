@@ -37,6 +37,7 @@ fn get(ip: IpAddr) -> Request<'static> {
         ja4: Some("t13d1516h2_8daaf6152771_02713d6af862"),
         user_agent: Some("Mozilla/5.0"),
         verified: false,
+        page: true,
     }
 }
 
@@ -687,6 +688,29 @@ fn mixed(
 
 fn count(ds: &[Decision], r: &str) -> usize {
     ds.iter().filter(|d| reason(**d) == r).count()
+}
+
+#[test]
+fn a_program_carrying_what_the_flood_is_throttled_by_is_banned_sooner() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    let mut rng = Lcg(11);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    mixed(&s, &sim, 600, 30, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+
+    // one refusal every two seconds each, with the botnet's TLS stack
+    let flagged = |ip, page| Request { ja4: Some("t13d1011h2_botnet000000_000000000000"), page, ..get(ip) };
+    let refusals_until_banned = |ip, page| {
+        (0..60u64)
+            .take_while(|i| !matches!(s.check(&flagged(ip, page), sim.at(630_000 + i * 2000)), Decision::Drop { reason: Reason::Banned }))
+            .count()
+    };
+    // a program, which cannot be shown the challenge, at its fifth
+    assert_eq!(refusals_until_banned(ip("192.0.2.150"), false), 5);
+    // a page, which a person may yet answer, keeps the patience of thirty
+    assert!(refusals_until_banned(ip("192.0.2.151"), true) >= 30);
 }
 
 #[test]
