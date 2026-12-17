@@ -23,6 +23,12 @@ pub fn merge(members: &mut Vec<Member>, incoming: &[Member]) -> bool {
     changed
 }
 
+/// What a server's list may change: it adds servers, but says only of the
+/// server itself that it left.
+pub fn told_by(peer: &str, list: Vec<Member>) -> Vec<Member> {
+    list.into_iter().filter(|m| !m.left || m.id == peer).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,5 +46,14 @@ mod tests {
         assert!(merge(&mut members, &[member("b", true)]));
         assert!(!merge(&mut members, &[member("b", false)]), "an older list does not bring it back");
         assert!(members[1].left);
+    }
+
+    #[test]
+    fn a_server_says_only_of_itself_that_it_left() {
+        let mut members = vec![member("a", false), member("b", false)];
+        assert!(!merge(&mut members, &told_by("b", vec![member("a", true)])));
+        assert!(!members[0].left, "b cannot take a out");
+        assert!(merge(&mut members, &told_by("b", vec![member("b", true), member("c", false)])));
+        assert!(members[1].left && members.len() == 3);
     }
 }
