@@ -285,6 +285,16 @@ impl BackgroundService for StatsWriter {
             }
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             self.stats.tick(now);
+            let hours = self.stats.take_hours();
+            if !hours.is_empty() {
+                let cfg = self.stats.config().clone();
+                // the hours are compressed and written off the async threads
+                match tokio::task::spawn_blocking(move || waf_stats::hours::write(&cfg, hours, now)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!("stats: the hour not written to {}: {e}", self.stats.config().dir.as_deref().unwrap_or("")),
+                    Err(e) => warn!("stats: {e}"),
+                }
+            }
             let Some(path) = &self.stats.config().file else { continue };
             match self.write(path) {
                 // said once, not every second

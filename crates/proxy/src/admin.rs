@@ -50,6 +50,9 @@ pub struct Admin {
     pub shield: Option<std::sync::Arc<waf_shield::Shield>>,
     /// The sites as they are now.
     pub routes: crate::routes::Live,
+    pub stats: Option<std::sync::Arc<waf_stats::Stats>>,
+    /// Where the event log is.
+    pub events: Option<std::path::PathBuf>,
 }
 
 /// What the admin listener operates the cache with.
@@ -268,6 +271,60 @@ impl Admin {
     }
 }
 
+fn param<'q>(query: &'q [(String, String)], name: &str) -> Option<&'q str> {
+    query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn number(query: &[(String, String)], name: &str) -> Result<Option<u64>, Box<Response<Vec<u8>>>> {
+    param(query, name).map(|v| v.parse().map_err(|_| Box::new(reply(StatusCode::BAD_REQUEST, json!({"error": format!("{name}: not a number")}))))).transpose()
+}
+
+impl Admin {
+    /// GET /stats?site=&range=live|hour|day|week: a site's traffic, or every site's.
+    fn report(&self, query: &[(String, String)]) -> Response<Vec<u8>> {
+        let Some(stats) = &self.stats else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "stats are off: add the stats section to the configuration"}));
+        };
+        let Some(range) = waf_stats::Range::named(param(query, "range").unwrap_or("hour")) else {
+            return reply(StatusCode::BAD_REQUEST, json!({"error": "range: live, hour, day or week"}));
+        };
+        reply(StatusCode::OK, serde_json::to_value(stats.report(param(query, "site"), range)).unwrap_or_default())
+    }
+
+    /// GET /events?site=&from=&to=&before=&limit=&step=&f=field:value…: the
+    /// events of a stretch that match, newest first.
+    async fn search(&self, query: &[(String, String)]) -> Response<Vec<u8>> {
+        let Some(dir) = self.events.clone() else {
+            return reply(StatusCode::NOT_FOUND, json!({"error": "the event log is off: add the events section to the configuration"}));
+        };
+        let q = (|| {
+            let filters = query.iter().filter(|(k, _)| k == "f").map(|(_, v)| waf_events::query::Filter::parse(v)).collect::<Result<Vec<_>, _>>();
+            let filters = filters.map_err(|e| Box::new(reply(StatusCode::BAD_REQUEST, json!({"error": e}))))?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let from = number(query, "from")?.unwrap_or(now.saturating_sub(3_600_000));
+            Ok::<_, Box<Response<Vec<u8>>>>(waf_events::query::Query {
+                site: param(query, "site").map(str::to_string),
+                from,
+                to: number(query, "to")?.unwrap_or(now + 1),
+                before: number(query, "before")?,
+                filters,
+                limit: number(query, "limit")?.unwrap_or(50).min(500) as usize,
+                step: number(query, "step")?.unwrap_or(60_000),
+            })
+        })();
+        let q = match q {
+            Ok(q) => q,
+            Err(refused) => return *refused,
+        };
+        // the files are read on a thread of their own: a search may take a while
+        match tokio::task::spawn_blocking(move || waf_events::query::search(&dir, &q)).await {
+            Ok(Ok(page)) => reply(StatusCode::OK, serde_json::to_value(page).unwrap_or_default()),
+            Ok(Err(e)) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": format!("the event log: {e}")})),
+            Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+        }
+    }
+}
+
 /// A JSON body, or the reply that refuses it.
 async fn json_body<T: serde::de::DeserializeOwned>(session: &mut ServerSession) -> Result<T, Box<Response<Vec<u8>>>> {
     let Some(body) = Admin::body(session).await else {
@@ -295,6 +352,10 @@ impl ServeHttp for Admin {
         }
         if (method.as_str(), path.as_str()) == ("GET", "/origins") {
             return self.origins();
+        }
+        if method == http::Method::GET && (path == "/stats" || path == "/events") {
+            let query: Vec<(String, String)> = form_urlencoded::parse(session.req_header().uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+            return if path == "/stats" { self.report(&query) } else { self.search(&query).await };
         }
         let Some(cache) = &self.cache else {
             return reply(StatusCode::NOT_FOUND, json!({"error": "the cache is off"}));

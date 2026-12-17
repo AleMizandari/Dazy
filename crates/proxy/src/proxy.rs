@@ -610,6 +610,9 @@ impl WafProxy {
             cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
             took: ctx.started.map(|at| at.elapsed()),
             origin: ctx.origin_took,
+            inspection: inspection(ctx),
+            found_in: ctx.waf.as_ref().map_or("", |w| w.location.as_str()),
+            bot_score: ctx.bot.map(|b| b.score),
         });
     }
 
@@ -1078,6 +1081,22 @@ fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
             Some(_) => "bypass",
             None => "dynamic",
         },
+    }
+}
+
+/// What became of content inspection: "inspected", or why not, or not fully.
+fn inspection(ctx: &Ctx) -> &'static str {
+    match ctx.action {
+        Some("waf-over-time") => return "over-time",
+        Some("waf-too-large") => return "too-large",
+        Some("waf-partly-read") => return "partly-read",
+        _ => {}
+    }
+    match ctx.waf_selection {
+        Some(Selection::Skip("budget")) => "busy",
+        Some(Selection::Refuse) => "busy-refused",
+        Some(selection) => selection.name(),
+        None => "",
     }
 }
 

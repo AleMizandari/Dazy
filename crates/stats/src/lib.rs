@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+pub mod hours;
+pub mod report;
+pub use report::{Report, Totals, View};
+
 type Map<V> = HashMap<Box<str>, V, ahash::RandomState>;
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
@@ -29,11 +33,18 @@ pub struct StatsConfig {
     pub minutes: usize,
     /// Values kept per breakdown for each finished minute; the rest count as "other".
     pub top: usize,
+    /// Where each hour is written once it is over, for the last days' analytics.
+    /// Without it only the last hour is known.
+    pub dir: Option<String>,
+    /// Days of hours kept on disk.
+    pub days: u32,
+    /// Disk the hours may take together; the oldest are removed first.
+    pub max_bytes: u64,
 }
 
 impl Default for StatsConfig {
     fn default() -> Self {
-        Self { file: None, minutes: 60, top: 100 }
+        Self { file: None, minutes: 60, top: 100, dir: None, days: 14, max_bytes: 2 << 30 }
     }
 }
 
@@ -44,6 +55,12 @@ impl StatsConfig {
         }
         if !(1..=10_000).contains(&self.top) {
             return Err("stats: `top` must be between 1 and 10000".into());
+        }
+        if !(1..=90).contains(&self.days) {
+            return Err("stats: `days` must be between 1 and 90".into());
+        }
+        if self.max_bytes < 64 << 20 {
+            return Err("stats: `max_bytes` must be at least 64 MiB".into());
         }
         Ok(())
     }
@@ -86,9 +103,28 @@ pub enum Dim {
     Cache,
     /// Why connections and handshakes were refused.
     Refused,
+    /// What became of content inspection: inspected, or why not (fully).
+    Inspection,
+    /// Where in the request content inspection found an attack.
+    FoundIn,
+    /// The bot score, in bands.
+    Score,
+    /// Addresses and paths of the requests the WAF or the rules refused.
+    AttackIp,
+    AttackPath,
+    /// Addresses, networks and TLS fingerprints of what the shield held back.
+    ShieldIp,
+    ShieldAsn,
+    ShieldJa4,
+    /// The TLS clients and networks of automated visitors.
+    AutoClient,
+    AutoAsn,
+    /// Paths the cache missed, and paths it served.
+    MissPath,
+    HitPath,
 }
 
-const DIMS: usize = 23;
+const DIMS: usize = 35;
 
 impl Dim {
     pub const ALL: [Dim; DIMS] = [
@@ -115,6 +151,18 @@ impl Dim {
         Dim::Sensor,
         Dim::Cache,
         Dim::Refused,
+        Dim::Inspection,
+        Dim::FoundIn,
+        Dim::Score,
+        Dim::AttackIp,
+        Dim::AttackPath,
+        Dim::ShieldIp,
+        Dim::ShieldAsn,
+        Dim::ShieldJa4,
+        Dim::AutoClient,
+        Dim::AutoAsn,
+        Dim::MissPath,
+        Dim::HitPath,
     ];
 
     pub fn name(self) -> &'static str {
@@ -142,7 +190,123 @@ impl Dim {
             Dim::Sensor => "sensor",
             Dim::Cache => "cache",
             Dim::Refused => "refused",
+            Dim::Inspection => "inspection",
+            Dim::FoundIn => "found_in",
+            Dim::Score => "score",
+            Dim::AttackIp => "attack_ip",
+            Dim::AttackPath => "attack_path",
+            Dim::ShieldIp => "shield_ip",
+            Dim::ShieldAsn => "shield_asn",
+            Dim::ShieldJa4 => "shield_ja4",
+            Dim::AutoClient => "auto_client",
+            Dim::AutoAsn => "auto_asn",
+            Dim::MissPath => "miss_path",
+            Dim::HitPath => "hit_path",
         }
+    }
+
+    pub fn named(name: &str) -> Option<Dim> {
+        Dim::ALL.into_iter().find(|d| d.name() == name)
+    }
+}
+
+/// What the charts count, request by request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Anything the WAF, the rules, a challenge or the shield stopped or held back.
+    Mitigated,
+    /// Refused by content inspection.
+    Waf,
+    /// Refused by a rule, a rate limit among them.
+    Rules,
+    /// Matched a rule and went on: rules that only log.
+    Logged,
+    /// Throttled or dropped by the shield.
+    Shield,
+    /// Shown a challenge.
+    Challenged,
+    Human,
+    Automated,
+    Verified,
+    /// Served from the cache, sent on to the origin through it, or neither.
+    Cached,
+    Uncached,
+    Dynamic,
+}
+
+pub const KINDS: usize = 12;
+
+impl Kind {
+    pub const ALL: [Kind; KINDS] = [
+        Kind::Mitigated,
+        Kind::Waf,
+        Kind::Rules,
+        Kind::Logged,
+        Kind::Shield,
+        Kind::Challenged,
+        Kind::Human,
+        Kind::Automated,
+        Kind::Verified,
+        Kind::Cached,
+        Kind::Uncached,
+        Kind::Dynamic,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Mitigated => "mitigated",
+            Kind::Waf => "waf",
+            Kind::Rules => "rules",
+            Kind::Logged => "logged",
+            Kind::Shield => "shield",
+            Kind::Challenged => "challenged",
+            Kind::Human => "human",
+            Kind::Automated => "automated",
+            Kind::Verified => "verified",
+            Kind::Cached => "cached",
+            Kind::Uncached => "uncached",
+            Kind::Dynamic => "dynamic",
+        }
+    }
+}
+
+/// What the WAF did, as far as the charts go: whether it stopped the request, and how.
+fn action_kinds(action: &str) -> &'static [Kind] {
+    match action {
+        "waf-blocked" | "waf-over-time" | "waf-too-large" | "waf-busy" => &[Kind::Mitigated, Kind::Waf],
+        "blocked" | "rate-limited" => &[Kind::Mitigated, Kind::Rules],
+        "shield-throttled" | "shield-dropped" => &[Kind::Mitigated, Kind::Shield],
+        "challenge" => &[Kind::Mitigated, Kind::Challenged],
+        "challenge-denied" | "challenge-refused" | "challenge-throttled" | "upload-limit" | "body-stalled" | "body-too-slow" => &[Kind::Mitigated],
+        _ => &[],
+    }
+}
+
+fn visitor_kind(visitor: &str) -> Option<Kind> {
+    match visitor {
+        "human" | "likely-human" => Some(Kind::Human),
+        "automated" | "likely-automated" => Some(Kind::Automated),
+        "verified-bot" => Some(Kind::Verified),
+        _ => None,
+    }
+}
+
+fn cache_kind(cache: &str) -> Option<Kind> {
+    match cache {
+        "hit" | "stale" | "revalidated" => Some(Kind::Cached),
+        "miss" | "expired" => Some(Kind::Uncached),
+        "dynamic" | "bypass" => Some(Kind::Dynamic),
+        _ => None,
+    }
+}
+
+/// The bot score's band, as the charts show it.
+fn score_band(score: u8) -> &'static str {
+    match score {
+        0..=9 => "1-9",
+        10..=29 => "10-29",
+        30..=69 => "30-69",
+        _ => "70-99",
     }
 }
 
@@ -183,6 +347,11 @@ pub struct Request<'a> {
     pub took: Option<Duration>,
     /// From the request to the origin to its response headers.
     pub origin: Option<Duration>,
+    /// What became of content inspection: "inspected", or why not (fully).
+    pub inspection: &'a str,
+    /// Where content inspection found what it found.
+    pub found_in: &'a str,
+    pub bot_score: Option<u8>,
 }
 
 /// Values a breakdown holds in a shard, a second, or the minute under way,
@@ -193,6 +362,28 @@ const SECONDS: usize = 120;
 /// The windows a snapshot sums up, in minutes: the minute under way and the
 /// finished ones before it.
 const WINDOWS: [usize; 3] = [1, 10, 60];
+/// How far back a report goes: the last two minutes second by second, the
+/// last hour minute by minute, the last day, the last week.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    Live,
+    Hour,
+    Day,
+    Week,
+}
+
+impl Range {
+    pub fn named(name: &str) -> Option<Range> {
+        match name {
+            "live" => Some(Range::Live),
+            "hour" => Some(Range::Hour),
+            "day" => Some(Range::Day),
+            "week" => Some(Range::Week),
+            _ => None,
+        }
+    }
+}
+
 /// Where requests for no configured site, and refused connections, are counted.
 pub const NO_SITE: &str = "(none)";
 pub const NETWORK: &str = "(network)";
@@ -319,7 +510,8 @@ impl Times {
         }
     }
 
-    /// The bound, in milliseconds, of the bucket the `q` quantile falls in.
+    /// The `q` quantile, in milliseconds: where it falls in its bucket, taking
+    /// the times in a bucket as spread evenly over it.
     fn quantile(&self, q: f64) -> Option<f64> {
         let total: u64 = self.0.iter().sum();
         if total == 0 {
@@ -327,12 +519,20 @@ impl Times {
         }
         let rank = ((q * total as f64).ceil() as u64).max(1);
         let mut seen = 0;
-        for (i, n) in self.0.iter().enumerate() {
-            seen += n;
-            if seen >= rank {
-                let bound = BOUNDS_US.get(i).copied().unwrap_or(BOUNDS_US[BOUNDS_US.len() - 1]);
-                return Some(bound as f64 / 1000.0);
+        for (i, &n) in self.0.iter().enumerate() {
+            if seen + n >= rank {
+                let last = BOUNDS_US[BOUNDS_US.len() - 1];
+                let (low, high) = match i {
+                    0 => (0, BOUNDS_US[0]),
+                    _ if i < BOUNDS_US.len() => (BOUNDS_US[i - 1], BOUNDS_US[i]),
+                    // beyond the last bound nothing is known but that it is beyond
+                    _ => (last, last),
+                };
+                let within = (rank - seen) as f64 / n as f64;
+                let us = low as f64 + (high - low) as f64 * within;
+                return Some((us / 10.0).round() / 100.0);
             }
+            seen += n;
         }
         None
     }
@@ -343,7 +543,7 @@ impl Times {
 }
 
 /// One site's counts over some time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Tally {
     requests: u64,
     bytes: u64,
@@ -351,10 +551,36 @@ struct Tally {
     handshakes: u64,
     /// Connections and handshakes refused.
     refused: u64,
+    /// Response bytes served from the cache.
+    cached_bytes: u64,
+    kinds: [u64; KINDS],
     dims: [Top; DIMS],
     ips: Distinct,
     took: Times,
     origin: Times,
+    /// The whole request's time, for what the cache served and for what went to the origin.
+    took_cached: Times,
+    took_sent: Times,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            bytes: 0,
+            pages: 0,
+            handshakes: 0,
+            refused: 0,
+            cached_bytes: 0,
+            kinds: [0; KINDS],
+            dims: std::array::from_fn(|_| Top::default()),
+            ips: Distinct::default(),
+            took: Times::default(),
+            origin: Times::default(),
+            took_cached: Times::default(),
+            took_sent: Times::default(),
+        }
+    }
 }
 
 impl Tally {
@@ -370,9 +596,15 @@ impl Tally {
         self.pages += from.pages;
         self.handshakes += from.handshakes;
         self.refused += from.refused;
+        self.cached_bytes += from.cached_bytes;
+        for (a, b) in self.kinds.iter_mut().zip(from.kinds) {
+            *a += b;
+        }
         self.ips.merge(&from.ips);
         self.took.merge(&from.took);
         self.origin.merge(&from.origin);
+        self.took_cached.merge(&from.took_cached);
+        self.took_sent.merge(&from.took_sent);
         for (ours, theirs) in self.dims.iter_mut().zip(from.dims) {
             ours.merge(theirs, keep);
         }
@@ -395,11 +627,37 @@ impl Tally {
             refused: self.refused,
             took_ms: self.took.summary(),
             origin_ms: self.origin.summary(),
+            kinds: Kind::ALL.iter().map(|k| (k.name(), self.kinds[*k as usize])).collect(),
             top: Dim::ALL
                 .iter()
                 .filter(|dim| !self.dims[**dim as usize].counts.is_empty())
                 .map(|&dim| (dim.name(), self.dims[dim as usize].largest(largest)))
                 .collect(),
+        }
+    }
+}
+
+/// A stretch of time on a chart: what was counted in it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    /// Unix time of its start.
+    pub at: u64,
+    pub requests: u64,
+    pub bytes: u64,
+    /// By [`Kind`], in its order.
+    pub kinds: [u64; KINDS],
+}
+
+impl Point {
+    fn of(at: u64, t: &Tally) -> Self {
+        Self { at, requests: t.requests, bytes: t.bytes, kinds: t.kinds }
+    }
+
+    fn add(&mut self, other: &Point) {
+        self.requests += other.requests;
+        self.bytes += other.bytes;
+        for (a, b) in self.kinds.iter_mut().zip(other.kinds) {
+            *a += b;
         }
     }
 }
@@ -412,6 +670,7 @@ pub struct Second {
     pub bytes: u64,
     pub handshakes: u64,
     pub refused: u64,
+    pub kinds: [u64; KINDS],
     pub actions: BTreeMap<String, u64>,
     pub visitors: BTreeMap<String, u64>,
 }
@@ -425,6 +684,7 @@ impl Second {
             bytes: t.bytes,
             handshakes: t.handshakes,
             refused: t.refused,
+            kinds: t.kinds,
             actions: counts(Dim::Action),
             visitors: counts(Dim::Visitor),
         }
@@ -457,6 +717,7 @@ pub struct Summary {
     pub refused: u64,
     pub took_ms: Quantiles,
     pub origin_ms: Quantiles,
+    pub kinds: BTreeMap<&'static str, u64>,
     /// The largest values of each breakdown, then "(other)".
     pub top: BTreeMap<&'static str, Vec<Count>>,
 }
@@ -488,17 +749,73 @@ struct SiteHistory {
     finished: VecDeque<Minute>,
     /// The finished minutes each window covers, summed; redone as a minute ends.
     spans: Vec<Tally>,
+    /// The last hour's minutes, as a chart shows them.
+    points: VecDeque<Point>,
+    /// The finished minutes of the hour under way, summed, and their points:
+    /// written to disk once the hour is over.
+    hour: Hour,
+}
+
+/// An hour of one site's traffic.
+#[derive(Default)]
+struct Hour {
+    at: u64,
+    tally: Tally,
+    points: Vec<Point>,
+}
+
+/// An hour that is over, to be written to disk.
+pub struct HourDone {
+    /// Unix time of its start.
+    pub at: u64,
+    pub site: Box<str>,
+    pub report: Report,
 }
 
 impl SiteHistory {
     fn new(minute: u64) -> Self {
-        Self { seconds: VecDeque::new(), current: Minute { at: minute, tally: Tally::default() }, finished: VecDeque::new(), spans: Vec::new() }
+        Self {
+            seconds: VecDeque::new(),
+            current: Minute { at: minute, tally: Tally::default() },
+            finished: VecDeque::new(),
+            spans: Vec::new(),
+            points: VecDeque::new(),
+            hour: Hour { at: minute / 60, ..Hour::default() },
+        }
     }
 
-    fn second(&mut self, now: u64, tally: Tally, cfg: &StatsConfig) {
+    /// Takes the finished minute into its hour, and hands each hour over once
+    /// the minute under way, `now`, is past it.
+    fn close(&mut self, minute: &Minute, now: u64, cfg: &StatsConfig, site: &str, done: &mut Vec<HourDone>) {
+        let point = Point::of(minute.at * 60, &minute.tally);
+        self.points.push_back(point.clone());
+        while self.points.front().is_some_and(|p| p.at + 3600 <= minute.at * 60) {
+            self.points.pop_front();
+        }
+        self.hand_over(minute.at / 60, cfg, site, done);
+        self.hour.tally.merge(minute.tally.clone(), cfg.top);
+        self.hour.points.push(point);
+        self.hand_over(now / 60, cfg, site, done);
+    }
+
+    fn hand_over(&mut self, hour: u64, cfg: &StatsConfig, site: &str, done: &mut Vec<HourDone>) {
+        if hour == self.hour.at {
+            return;
+        }
+        let over = std::mem::replace(&mut self.hour, Hour { at: hour, ..Hour::default() });
+        if cfg.dir.is_some() && (over.tally.requests > 0 || over.tally.handshakes > 0 || over.tally.refused > 0) {
+            let mut tally = over.tally;
+            tally.trim(cfg.top);
+            let at = over.at * 3600;
+            done.push(HourDone { at, site: site.into(), report: Report::of(&tally, over.points, at, at + 3600, 60, cfg.top) });
+        }
+    }
+
+    fn second(&mut self, now: u64, tally: Tally, cfg: &StatsConfig, site: &str, hours: &mut Vec<HourDone>) {
         let minute = now / 60;
         if minute != self.current.at {
             let mut done = std::mem::replace(&mut self.current, Minute { at: minute, tally: Tally::default() });
+            self.close(&done, minute, cfg, site, hours);
             done.tally.trim(cfg.top);
             self.finished.push_back(done);
             // minutes left idle are not there: what is too old goes by time
@@ -527,7 +844,7 @@ pub struct Stats {
     cfg: StatsConfig,
     shards: Box<[Mutex<Map<Tally>>]>,
     history: Mutex<History>,
-    /// The same for every shard, so their counts of distinct addresses merge.
+    /// The same for every shard and every server, so their counts of distinct addresses merge.
     hasher: ahash::RandomState,
 }
 
@@ -535,6 +852,8 @@ pub struct Stats {
 struct History {
     at: u64,
     sites: Map<SiteHistory>,
+    /// Hours that are over and not yet written.
+    hours: Vec<HourDone>,
 }
 
 impl std::fmt::Debug for Stats {
@@ -581,6 +900,68 @@ fn is_id(segment: &str) -> bool {
             || (b.len() >= 24 && b.iter().any(u8::is_ascii_digit) && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')))
 }
 
+/// What a User-Agent comes down to, for counting: "Chrome 131 · macOS", a
+/// bot's or a program's own name, cut to fit `buf`.
+pub fn browser<'b>(ua: &str, buf: &'b mut [u8; 64]) -> &'b str {
+    if ua.is_empty() {
+        return "";
+    }
+    let has = |s: &str| ua.contains(s);
+    let major = |marker: &str| ua.find(marker).map(|i| ua[i + marker.len()..].split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""));
+    // a bot says so in a token of its own
+    let lower = ua.to_ascii_lowercase();
+    if ["bot", "spider", "crawler"].iter().any(|w| lower.contains(w)) {
+        if let Some(token) = ua.split([' ', ';', '(', ')', ',']).find(|t| ["bot", "spider", "crawler"].iter().any(|w| t.to_ascii_lowercase().contains(w))) {
+            return format(buf, format_args!("{}", token.split('/').next().unwrap_or(token)));
+        }
+    }
+    let os = if has("iPhone") || has("iPad") || has("iPod") {
+        "iOS"
+    } else if has("Android") {
+        "Android"
+    } else if has("Windows") {
+        "Windows"
+    } else if has("CrOS") {
+        "ChromeOS"
+    } else if has("Macintosh") || has("Mac OS X") {
+        "macOS"
+    } else if has("Linux") || has("X11") {
+        "Linux"
+    } else {
+        ""
+    };
+    let found = [
+        ("Edg/", "Edge"),
+        ("EdgA/", "Edge"),
+        ("OPR/", "Opera"),
+        ("SamsungBrowser/", "Samsung Internet"),
+        ("YaBrowser/", "Yandex"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("HeadlessChrome/", "Headless Chrome"),
+        ("CriOS/", "Chrome"),
+        ("Chrome/", "Chrome"),
+    ]
+    .iter()
+    .find_map(|(marker, name)| major(marker).map(|v| (*name, v)))
+    .or_else(|| (has("Safari/") && has("Version/")).then(|| ("Safari", major("Version/").unwrap_or(""))));
+    match found {
+        Some((name, version)) if !os.is_empty() => format(buf, format_args!("{name} {version} · {os}")),
+        Some((name, version)) => format(buf, format_args!("{name} {version}")),
+        None if ua.starts_with("Mozilla/") => format(buf, format_args!("Other browser{}{os}", if os.is_empty() { "" } else { " · " })),
+        // a program: its name and version, as far as the version's second part
+        None => {
+            let token = ua.split([' ', ';', '(']).next().unwrap_or(ua);
+            let (name, version) = token.split_once('/').unwrap_or((token, ""));
+            let version: Vec<&str> = version.split('.').take(2).collect();
+            match version.join(".") {
+                v if v.is_empty() => format(buf, format_args!("{name}")),
+                v => format(buf, format_args!("{name}/{v}")),
+            }
+        }
+    }
+}
+
 /// The path with its ids as `{id}`, so `/product/123` and `/product/456`
 /// count together; cut to fit `buf`.
 pub fn shape<'b>(path: &str, buf: &'b mut [u8; 128]) -> &'b str {
@@ -606,7 +987,8 @@ impl Stats {
             cfg,
             shards: (0..threads * 2).map(|_| Mutex::default()).collect(),
             history: Mutex::default(),
-            hasher: ahash::RandomState::new(),
+            // the same on every server, so that their counts of distinct addresses add up
+            hasher: ahash::RandomState::with_seeds(0x6461_7a79, 0x7374_6174, 0x6869_6c6c, 0x6164_6472),
         }
     }
 
@@ -633,6 +1015,7 @@ impl Stats {
     pub fn record(&self, r: &Request) {
         let mut number = [0u8; 64];
         let mut path = [0u8; 128];
+        let mut agent = [0u8; 64];
         self.with_site(r.site, |t| {
             t.requests += 1;
             t.bytes += r.bytes;
@@ -652,7 +1035,7 @@ impl Stats {
             }
             t.add(Dim::Ja4, cut(r.ja4, 64));
             t.add(Dim::Client, r.client);
-            t.add(Dim::UserAgent, cut(r.user_agent, 160));
+            t.add(Dim::UserAgent, browser(r.user_agent, &mut agent));
             t.add(Dim::Visitor, r.visitor);
             t.add(Dim::Bot, r.bot);
             t.add(Dim::BotName, r.bot_name);
@@ -668,8 +1051,64 @@ impl Stats {
             t.add(Dim::Behaviour, r.behaviour);
             t.add(Dim::Sensor, r.sensor);
             t.add(Dim::Cache, r.cache);
+            t.add(Dim::Inspection, r.inspection);
+            if !r.attacks.is_empty() {
+                t.add(Dim::FoundIn, r.found_in);
+            }
+            if let Some(score) = r.bot_score {
+                t.add(Dim::Score, score_band(score));
+            }
+            let kinds = action_kinds(r.action);
+            for kind in kinds {
+                t.kinds[*kind as usize] += 1;
+            }
+            if !r.rules.is_empty() && r.action == "passed" {
+                t.kinds[Kind::Logged as usize] += 1;
+            }
+            if kinds.contains(&Kind::Waf) || kinds.contains(&Kind::Rules) {
+                if let Some(ip) = r.ip {
+                    t.add(Dim::AttackIp, format(&mut number, format_args!("{ip}")));
+                }
+                t.add(Dim::AttackPath, shape(r.path, &mut path));
+            }
+            if kinds.contains(&Kind::Shield) || !r.shield.is_empty() {
+                if let Some(ip) = r.ip {
+                    t.add(Dim::ShieldIp, format(&mut number, format_args!("{ip}")));
+                }
+                if r.asn != 0 {
+                    t.add(Dim::ShieldAsn, format(&mut number, format_args!("AS{}", r.asn)));
+                }
+                t.add(Dim::ShieldJa4, cut(r.ja4, 64));
+            }
+            let visitor = visitor_kind(r.visitor);
+            if let Some(kind) = visitor {
+                t.kinds[kind as usize] += 1;
+            }
+            if visitor == Some(Kind::Automated) {
+                t.add(Dim::AutoClient, r.client);
+                if r.asn != 0 {
+                    t.add(Dim::AutoAsn, format(&mut number, format_args!("AS{}", r.asn)));
+                }
+            }
+            let cache = cache_kind(r.cache);
+            if let Some(kind) = cache {
+                t.kinds[kind as usize] += 1;
+            }
+            match cache {
+                Some(Kind::Cached) => {
+                    t.cached_bytes += r.bytes;
+                    t.add(Dim::HitPath, shape(r.path, &mut path));
+                }
+                Some(Kind::Uncached) => t.add(Dim::MissPath, shape(r.path, &mut path)),
+                _ => {}
+            }
             if let Some(took) = r.took {
                 t.took.add(took);
+                match cache {
+                    Some(Kind::Cached) => t.took_cached.add(took),
+                    _ if r.origin.is_some() => t.took_sent.add(took),
+                    _ => {}
+                }
             }
             if let Some(origin) = r.origin {
                 t.origin.add(origin);
@@ -712,16 +1151,96 @@ impl Stats {
             }
         }
         let mut history = lock(&self.history);
+        let history = &mut *history;
         history.at = now;
         // a site that went quiet still gets its second: the live view shows the gap
         for (site, h) in history.sites.iter_mut() {
-            h.second(now, fresh.remove(site).unwrap_or_default(), &self.cfg);
+            h.second(now, fresh.remove(site).unwrap_or_default(), &self.cfg, site, &mut history.hours);
         }
         for (site, tally) in fresh {
             let mut h = SiteHistory::new(now / 60);
-            h.second(now, tally, &self.cfg);
+            h.second(now, tally, &self.cfg, &site, &mut history.hours);
             history.sites.insert(site, h);
         }
+    }
+
+    /// The hours that are over, for [`hours::write`].
+    pub fn take_hours(&self) -> Vec<HourDone> {
+        std::mem::take(&mut lock(&self.history).hours)
+    }
+
+    /// A site's traffic, or every site's, over `range`, as of the last tick.
+    /// What is longer ago than the hour under way is read from disk.
+    pub fn report(&self, site: Option<&str>, range: Range) -> Report {
+        let keep = self.cfg.top;
+        let mut report = Report::default();
+        let now;
+        {
+            let history = lock(&self.history);
+            now = history.at;
+            let minute = now / 60;
+            let of_site = |name: &str| site.is_none_or(|s| s == name);
+            let mut sites: BTreeMap<String, Totals> = BTreeMap::new();
+            for (name, h) in history.sites.iter().filter(|(name, _)| of_site(name)) {
+                let mut tally = h.current.tally.clone();
+                let (points, from, step): (Vec<Point>, u64, u64) = match range {
+                    Range::Live => {
+                        if let Some(last) = h.finished.back().filter(|m| m.at + 1 == minute) {
+                            tally.merge(last.tally.clone(), LIVE);
+                        }
+                        let points = h.seconds.iter().map(|s| Point { at: s.at, requests: s.requests, bytes: s.bytes, kinds: s.kinds }).collect();
+                        (points, now.saturating_sub(SECONDS as u64 - 1), 1)
+                    }
+                    Range::Hour => {
+                        for m in h.finished.iter().filter(|m| m.at + 60 > minute) {
+                            tally.merge(m.tally.clone(), LIVE);
+                        }
+                        let mut points: Vec<Point> = h.points.iter().filter(|p| p.at / 60 + 60 > minute).cloned().collect();
+                        points.push(Point::of(minute * 60, &h.current.tally));
+                        (points, (minute + 1).saturating_sub(60) * 60, 60)
+                    }
+                    Range::Day | Range::Week => {
+                        // the hour under way; the hours before it are on disk
+                        tally.merge(h.hour.tally.clone(), LIVE);
+                        let mut points = h.hour.points.clone();
+                        points.push(Point::of(minute * 60, &h.current.tally));
+                        (points, (minute / 60) * 3600, 60)
+                    }
+                };
+                tally.trim(keep);
+                let part = Report::of(&tally, points, from, now + 1, step, keep);
+                if site.is_none() && name.as_ref() != NETWORK {
+                    sites.insert(name.to_string(), part.totals());
+                }
+                report.merge(part, keep);
+            }
+            report.sites = sites;
+            report.step = match range {
+                Range::Live => 1,
+                _ => 60,
+            };
+        }
+        if let Range::Day | Range::Week = range {
+            let hours = if range == Range::Day { 24 } else { 168 };
+            let this_hour = now / 3600 * 3600;
+            let from = this_hour - (hours - 1) * 3600;
+            let mut past = hours::read(&self.cfg, site, from, this_hour);
+            past.sites.clear();
+            report.merge(past, keep);
+            report.from = from;
+            let totals = hours::totals(&self.cfg, from - hours * 3600, from);
+            let key = site.unwrap_or(hours::ALL);
+            report.previous = totals.get(key).cloned();
+            if site.is_none() {
+                for (name, t) in hours::totals(&self.cfg, from, this_hour) {
+                    if name != hours::ALL && name != NETWORK {
+                        report.sites.entry(name).or_default().add(&t);
+                    }
+                }
+            }
+            report.coarser(if range == Range::Day { 600 } else { 3600 });
+        }
+        report
     }
 
     /// What the counters hold, as of the last tick: the last seconds, and the

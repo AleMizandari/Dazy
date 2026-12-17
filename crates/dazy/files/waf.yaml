@@ -34,6 +34,10 @@ admin:
 events:
   dir: /var/lib/dazy/events
 
+# the dashboard's analytics: the last hour in memory, the days before on disk
+stats:
+  dir: /var/lib/dazy/stats
+
 sites:
   - hosts: ["example.com"]
     default: true

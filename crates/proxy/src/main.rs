@@ -530,6 +530,8 @@ fn run(cli: Cli) -> Result<(), String> {
             cache: cache.as_ref().map(|c| admin::CacheAdmin { store: c.store, development: c.development }),
             shield: shield.clone(),
             routes: routes.clone(),
+            stats: stats.clone(),
+            events: cfg.events.as_ref().map(|e| e.dir.clone().into()),
         };
         let mut admin = Service::new("admin".to_string(), pingora::apps::http_app::HttpServer::new_app(app));
         admin.add_tcp(&ac.listen);

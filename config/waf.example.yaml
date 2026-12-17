@@ -271,11 +271,17 @@ cache:
 # connections and handshakes. Per second for the last two minutes, per minute
 # for `minutes`. Fixed memory: at most `top` values per breakdown and minute,
 # the rest counted as "(other)"; about 10 MB per busy site for an hour.
-# `file` gets what they hold every second, as JSON. Off unless set.
+# `file` gets what they hold every second, as JSON. With `dir`, each hour is
+# written there once it is over, so the dashboard's analytics reach back
+# `days`; the oldest hours go first when they take more than `max_bytes`.
+# Off unless set.
 # stats:
 #   file: /run/waf/stats.json
 #   minutes: 60
 #   top: 100
+#   dir: /var/lib/waf/stats
+#   days: 14
+#   max_bytes: 2147483648             # 2 GiB
 
 # The event log: a record of each request as it ended (client, fingerprints,
 # scores, what the WAF did and why), written to compressed files by a thread of

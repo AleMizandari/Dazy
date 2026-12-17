@@ -4984,6 +4984,7 @@ dependencies = [
  "argon2 0.5.3",
  "axum",
  "base64 0.22.1",
+ "form_urlencoded",
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "http-body-util",
@@ -4999,7 +5000,9 @@ dependencies = [
  "tokio",
  "tower",
  "waf-control",
+ "waf-events",
  "waf-fleet",
+ "waf-stats",
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "x509-parser",
@@ -5080,6 +5083,7 @@ dependencies = [
  "clap",
  "env_logger",
  "flate2",
+ "form_urlencoded",
  "futures-util",
  "http",
  "libc",
@@ -5165,6 +5169,8 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tempfile",
+ "zstd",
 ]
 
 [[package]]
