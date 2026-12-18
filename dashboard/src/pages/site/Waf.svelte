@@ -127,6 +127,7 @@
         </Row>
       </div>
       <h2>Attack types</h2>
+      <p class="muted small">Switched off, requests of that kind are let through to the site.</p>
       <div class="card">
         {#each attackTypes as [name, label, desc]}
           <Row {label} {desc}>

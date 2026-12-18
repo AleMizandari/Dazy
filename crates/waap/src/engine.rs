@@ -538,6 +538,35 @@ impl Sink<'_> {
                 return;
             }
         }
+        // A kind of attack left alone takes its evidence with it, before the
+        // score: otherwise the same score stands, under the names of whatever
+        // weaker kinds the value also touches.
+        if !self.tuning.disabled_attack_types.is_empty() {
+            let disabled = &self.tuning.disabled_attack_types;
+            let left_alone = |group: &str| self.model.signatures.attack_types.get(group).is_some_and(|types| !types.is_empty() && types.iter().all(|t| disabled.contains(t)));
+            let groups: Vec<String> = scan.found_patterns.keys().filter(|g| left_alone(g)).cloned().collect();
+            if !groups.is_empty() {
+                // what the kind matched goes from every group, a general one too
+                let mut gone: BTreeSet<String> = BTreeSet::new();
+                for group in groups {
+                    gone.extend(scan.found_patterns.remove(&group).unwrap_or_default());
+                    gone.insert(group);
+                }
+                for texts in scan.found_patterns.values_mut() {
+                    texts.retain(|text| !gone.contains(text));
+                }
+                scan.found_patterns.retain(|_, texts| !texts.is_empty());
+                scan.keyword_matches.retain(|kw| !gone.contains(kw));
+                scan.regex_matches.retain(|name| !gone.contains(name));
+                if scan.found_patterns.is_empty() {
+                    return;
+                }
+                // and from the value the trees read, which they take apart themselves
+                for text in gone.iter().filter(|text| !text.is_empty()) {
+                    blank(&mut scan.unescaped_line, text.as_bytes());
+                }
+            }
+        }
 
         let learned = self.learned;
         let sample = scan.unescaped_line.clone();
@@ -669,6 +698,16 @@ impl Sink<'_> {
             scan: ScanResult { keyword_matches: vec![keyword.to_string()], ..Default::default() },
         };
         self.best = Some(Hit { location: location.to_string(), param: param.to_string(), threat: ThreatLevel::of(score), final_score: score, finding });
+    }
+}
+
+/// Every occurrence of `text` in `line` turned to spaces.
+fn blank(line: &mut [u8], text: &[u8]) {
+    let mut at = 0;
+    while let Some(found) = line[at..].windows(text.len()).position(|w| w == text) {
+        let start = at + found;
+        line[start..start + text.len()].fill(b' ');
+        at = start + text.len();
     }
 }
 
@@ -1637,6 +1676,23 @@ mod tests {
         assert_eq!(inspect(m, no_sqli, attack, &[], None), None);
         // other kinds are still caught
         assert!(inspect(m, no_sqli, "/?q=<script>alert(document.cookie)</script>", &[], None).is_some());
+        // a kind left alone is let through, not refused under the names of
+        // the weaker kinds the same value touches
+        let no_xss = leak(r#"{"disabled_attack_types":["Cross Site Scripting"]}"#);
+        let script = "/search.html?q=%3Cscript%3Ealert(document.cookie)%3C%2Fscript%3E";
+        assert!(inspect(m, default_tuning(), script, &[], None).is_some_and(|hit| hit.threat == ThreatLevel::High));
+        let left = inspect(m, no_xss, script, &[], None);
+        assert!(left.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&left));
+        // what the value matches besides is judged on its own, without the
+        // evidence of the kind left alone
+        let iframe = "/search.html?q=%3Ciframe%20src%3D%27javascript%3Aalert(1)%27%3E%3C%2Fiframe%3E";
+        let on = inspect(m, default_tuning(), iframe, &[], None).unwrap();
+        let off = inspect(m, no_xss, iframe, &[], None);
+        assert!(on.finding.attack_types.contains("Cross Site Scripting"));
+        assert!(off.as_ref().is_none_or(|hit| !hit.finding.attack_types.contains("Cross Site Scripting") && hit.finding.score < on.finding.score), "{}", describe(&off));
+        assert!(inspect(m, no_xss, attack, &[], None).is_some_and(|hit| hit.threat >= ThreatLevel::Medium));
+        let both = "/search.html?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E%27%20UNION%20SELECT%20password%20FROM%20users--";
+        assert!(inspect(m, no_xss, both, &[], None).is_some_and(|hit| hit.threat >= ThreatLevel::Medium && hit.finding.attack_types.contains("SQL Injection")));
 
         for exception in [
             r#"{"path":"/products"}"#,
@@ -1870,4 +1926,5 @@ mod tests {
         assert!(super::inspect(m, default_tuning(), None, &origin, part).is_some());
     }
 }
+
 
