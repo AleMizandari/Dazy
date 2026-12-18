@@ -648,7 +648,7 @@ impl Sink<'_> {
             let text = decoded.unwrap_or(value);
             let in_path = || extra::addresses_in_path(text).find_map(extra::construct).filter(|_| location == "url");
             let decoded = decoded.filter(|decoded| *decoded != value);
-            let found = extra::construct(value).or_else(|| decoded.and_then(extra::construct)).or_else(in_path);
+            let found = extra::construct_or_command(value).or_else(|| decoded.and_then(extra::construct_or_command)).or_else(in_path);
             if let Some((name, kind, score)) = found.filter(|(name, _, _)| location != "url" || !extra::ONLY_IN_PARAMETERS.contains(name)) {
                 self.report_certain(location, named, name, kind, score);
             }

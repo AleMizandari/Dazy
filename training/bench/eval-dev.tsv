@@ -17,12 +17,12 @@ attacks/gotestwaf/nosql	19	9
 attacks/gotestwaf/other	34	15
 attacks/gotestwaf/sqli	29	29
 attacks/gotestwaf/ssti	4	4
-attacks/gotestwaf/xss	107	66
+attacks/gotestwaf/xss	107	74
 attacks/gotestwaf/xxe	3	1
-attacks/payloadbox/cmdexe	1466	1342
+attacks/payloadbox/cmdexe	1466	1364
 attacks/payloadbox/inclusion	6	3
 attacks/payloadbox/sqli	64	57
-attacks/payloadbox/ssti	1706	1487
+attacks/payloadbox/ssti	1706	1521
 attacks/payloadbox/xss	740	677
 attacks/payloadbox/xxe	720	720
 attacks/seclists/cmdexe	5152	5152
@@ -31,8 +31,8 @@ attacks/seclists/ldap	0	0
 attacks/seclists/nosql	4	4
 attacks/seclists/other	74	74
 attacks/seclists/sqli	442	392
-attacks/seclists/ssti	50	20
-attacks/seclists/xss	1254	1067
+attacks/seclists/ssti	50	22
+attacks/seclists/xss	1254	1070
 attacks/seclists/xxe	4	4
 legit/cc/urls-00	9916	24
 legit/cc/urls-01	9954	15
