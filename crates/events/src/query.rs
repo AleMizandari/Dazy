@@ -19,8 +19,8 @@ pub struct Filter {
 }
 
 /// The fields a filter can name.
-pub const FIELDS: [&str; 16] =
-    ["action", "host", "path", "method", "status", "ip", "country", "asn", "visitor", "bot_name", "bot_category", "attack", "rule", "client", "ja4", "cache"];
+pub const FIELDS: [&str; 17] =
+    ["action", "host", "path", "method", "status", "ip", "country", "asn", "visitor", "bot_name", "bot_category", "attack", "rule", "client", "ja4", "cache", "shield"];
 
 impl Filter {
     /// `field:value`, or `field:!value` for "is not".
@@ -55,6 +55,8 @@ impl Filter {
             "rule" => r.rules.split(',').any(|id| id == v),
             "client" => r.client == v,
             "ja4" => r.ja4 == v,
+            // why the shield refused it; `shield:` is what it did not refuse
+            "shield" => r.shield == v,
             "cache" => r.cache == v,
             _ => false,
         };
