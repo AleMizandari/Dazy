@@ -7,7 +7,6 @@
 
 use crate::preconditions::{Preconditions, WordSet, EMPTY_WORD};
 use pcre2::bytes::{Regex, RegexBuilder};
-use std::collections::HashMap;
 
 /// One capture group of a match. Unnamed groups have an empty name.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,14 +119,14 @@ impl Single {
 /// A list of signatures, each run only when its precondition was seen.
 pub struct Set {
     singles: Vec<Single>,
-    /// Precondition word to the signatures it enables.
-    by_word: HashMap<usize, Vec<usize>>,
+    /// Per precondition word, the signatures it enables.
+    by_word: Vec<Vec<usize>>,
 }
 
 impl Set {
     pub fn new(patterns: &[String], preconditions: &Preconditions) -> Result<Self, String> {
         let mut singles = Vec::with_capacity(patterns.len());
-        let mut by_word: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_word: Vec<Vec<usize>> = vec![Vec::new(); preconditions.word_count()];
         for pattern in patterns {
             let word = preconditions.word_of_regex(pattern);
             // Wrapped so that group 1 is always the whole match
@@ -141,7 +140,7 @@ impl Set {
                     .ok_or_else(|| format!("literal signature '{pattern}' has no named group"))?;
                 single.literal = Some((name, preconditions.base_word(word).as_bytes().to_vec()));
             }
-            by_word.entry(word).or_default().push(singles.len());
+            by_word[word].push(singles.len());
             singles.push(single);
         }
         Ok(Self { singles, by_word })
@@ -167,7 +166,7 @@ impl Set {
     #[cfg(test)]
     pub(crate) fn find_all_regexes(&self, subject: &[u8], words: Option<&WordSet>, max: usize) -> Vec<Match> {
         let enabled = |index: &usize| {
-            words.is_none_or(|words| self.by_word.iter().any(|(word, list)| words.contains(word) && list.contains(index)))
+            words.is_none_or(|words| self.by_word.iter().enumerate().any(|(word, list)| words.contains(&word) && list.contains(index)))
         };
         let mut matches = Vec::new();
         for index in (0..self.singles.len()).filter(enabled) {
@@ -193,7 +192,8 @@ pub fn unconditional(patterns: &[String]) -> Result<Set, String> {
     for pattern in patterns {
         singles.push(Single::new(&format!("({pattern})"))?);
     }
-    let by_word = HashMap::from([(EMPTY_WORD, (0..singles.len()).collect())]);
+    let mut by_word = vec![Vec::new(); EMPTY_WORD + 1];
+    by_word[EMPTY_WORD] = (0..singles.len()).collect();
     Ok(Set { singles, by_word })
 }
 
