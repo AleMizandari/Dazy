@@ -209,7 +209,9 @@ fn collapse_utf8(text: &mut Vec<u8>, repl: Option<u8>) {
     text.truncate(out);
 }
 
-/// Decodes `+...-` UTF-7 chunks that hold printable ASCII. `+-` is a literal plus.
+/// Decodes `+...-` UTF-7 chunks that hold printable ASCII. `+-` is left as it
+/// is: UTF-7 writes a plus so, but in a query or a form it is a space and a
+/// minus, and dropping the minus would hide `nc -e` or a `--` comment.
 fn filter_utf7(text: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(text.len());
     let mut i = 0;
@@ -219,7 +221,6 @@ fn filter_utf7(text: &[u8]) -> Vec<u8> {
             result.push(text[i]);
         } else if text[i + 1] == b'-' {
             result.push(b'+');
-            i += 1;
         } else {
             match decode_utf7_chunk(&text[i + 1..]) {
                 Some((decoded, consumed)) => {
@@ -1280,8 +1281,9 @@ mod tests {
             (b"a+b", b"a b"),
             (b"1+OR+1=1", b"1 or 1=1"),
             (b"a+", b"a "),
-            // "+-" is UTF-7 for a plus, which the next step turns into a space.
-            (b"a+-b", b"a b"),
+            // a space and a minus, as a query or a form has them
+            (b"a+-b", b"a -b"),
+            (b"nc+-e+/bin/sh", b"nc -e /bin/sh"),
             // An encoded plus is decoded by the first pass and hit by the second.
             (b"a%2Bb", b"a b"),
         ]);
