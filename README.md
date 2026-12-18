@@ -140,6 +140,29 @@ On data from sources neither engine was fitted to:
 | CSIC 2010 normal traffic (36,000) | 0% refused | 0% refused |
 | Hard ordinary requests: SQL, code and commands as text (123) | 16% refused | 16% refused |
 
+Compared with Coraza and the OWASP Core Rule Set 4.25 (its content rules,
+without the protocol checks), on the held-out half of an evaluation set
+nothing was fitted or tuned to: 320,016 ordinary requests (URLs of 44,120 sites
+from Common Crawl, Wikipedia in twelve languages, CSIC 2010, JSON bodies from
+OpenAPI examples) and 15,749 attacks from gotestwaf, payloadbox and SecLists
+that are in none of the training data:
+
+| | Ordinary refused | Attacks caught |
+|---|---|---|
+| **Dazy, trees** | **0.12%** | **94.9%** |
+| Dazy, scores | 0.13% | 94.8% |
+| open-appsec basic model, Dazy's engine | 0.85% | 97.5% |
+| CRS, paranoia level 1 | 0.95% | 77.0% |
+| CRS, paranoia level 2 | 5.13% | 97.0% |
+
+JSON bodies alone: 0.68% refused by Dazy, 35% by CRS at level 1. With its
+threshold moved to refuse as many ordinary requests as open-appsec's model
+does, Dazy's model catches as many attacks. CRS's own regression tests favour
+CRS: it catches 66% of them at level 1, Dazy 32%. Stack Exchange posts, full of
+SQL, shell and HTML, are refused 45% (trees) to 94% (CRS level 2) of the time;
+a site like that needs its post fields excepted. How the set was built:
+[`training/README.md`](training/README.md#evaluation-on-unseen-data).
+
 How the trees were fitted and tested is in
 [`training/README.md`](training/README.md).
 
