@@ -57,6 +57,37 @@ are and not how many a site would see. Whoever improves detection reads this
 benchmark's misses, so it stops being unseen for what was written after it:
 add payloads from new sources when measuring a new claim.
 
+## Evaluation on unseen data
+
+    python3 training/tools/split_eval.py training/data/eval/all training/data/eval
+    target/release/waf-train bench training/models/waap.data training/data/eval/dev --check training/bench/eval-dev.tsv
+
+Attacks and ordinary requests from sources nothing is fitted to (`fit` refuses
+the folder), and attacks in none of the fitting data: 36,356 attacks from
+gotestwaf, OWASP CRS's regression tests, payloadbox and SecLists, and 690,547
+ordinary requests: URLs of 44,120 sites from Common Crawl, Wikipedia text in
+twelve languages, CSIC 2010, JSON bodies from OpenAPI examples, and Stack
+Exchange posts. Sources, licences and counts are written next to the data.
+
+It is split in two, a payload or a site on one side only. `dev` is read
+while improving detection; `test` is measured when a change is done, and its
+misses are not read.
+
+At medium sensitivity, before any change made from it (both halves):
+
+| | Ordinary refused: URLs, Wikipedia, CSIC, OpenAPI | Attacks caught: gotestwaf, payloadbox, SecLists | CRS tests caught |
+|---|---|---|---|
+| `models/waap.data` | 0.16% | 94.1% | 32.8% |
+| the same, with its trees | 0.14% | 94.4% | 32.6% |
+| open-appsec basic | 0.92% | 97.3% | 47.0% |
+| Coraza 3.8 + CRS 4.25, paranoia 1, content rules | 1.17% | 77.7% | 64.7% |
+| the same, paranoia 2 | 5.43% | 97.1% | 83.7% |
+
+With the threshold moved so each refuses as many ordinary requests,
+`models/waap.data` and open-appsec basic catch about as many attacks: 95.2%
+and 93.7% at 0.2% refused, 97.6% and 97.4% at 1%. Stack Exchange posts,
+which carry SQL, shell and HTML, are refused 45% to 95% by every engine here.
+
 ## Data
 
 Nothing under `training/data/` is in the repository.

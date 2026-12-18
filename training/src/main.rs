@@ -261,6 +261,12 @@ fn alarms(model_path: &str, sources: &[Source]) -> Result<(), String> {
     Ok(())
 }
 
+/// A file's name in a benchmark: its path in the folder, without `.json`.
+fn bench_label(root: &std::path::Path, source: &Source) -> String {
+    let within = source.path.strip_prefix(root).unwrap_or(&source.path);
+    within.with_extension("").to_string_lossy().into_owned()
+}
+
 /// The model at `path`, with the trees of `--trees=FILE` scoring in place of
 /// its score table when given.
 pub fn load_model(path: &str) -> Result<Model, String> {
@@ -296,8 +302,9 @@ fn print_line(name: &str, tally: &Tally) {
     );
 }
 
-/// Measures a model on the benchmark (`training/bench/generate.py`): requests
-/// written by hand that nothing is ever fitted to. Per file, at medium
+/// Measures a model on a benchmark: a folder of `attacks/`, `evasions/` and
+/// `legit/` request files that nothing is ever fitted to, as the hand-written
+/// one of `training/bench/generate.py` or a part of `training/data/eval`. Per file, at medium
 /// sensitivity, with no part held out. `--record FILE` writes the counts down;
 /// `--check FILE` fails when a file of attacks has fewer caught than written
 /// there, or a file of ordinary requests more refused.
@@ -308,7 +315,7 @@ fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>)
         data::sources(&root.join(folder), attacks, &mut sources);
     }
     if sources.is_empty() {
-        return Err(format!("no request files under {dir}: run training/bench/generate.py"));
+        return Err(format!("no request files under {dir}: run training/bench/generate.py, or see training/README.md"));
     }
     let model = load_model(model_path)?;
     let tuning = tuning();
@@ -332,29 +339,28 @@ fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>)
         "{:<34} {:>8} {:>15} {:>15} {:>15}",
         "", "requests", "low sens.", "medium sens.", "high sens."
     );
-    // attacks, evasions, ordinary
-    let mut totals = [Tally::default(); 3];
+    // totals per folder, and per set of files in it when there are sets
+    let mut totals: Vec<(String, Tally)> = Vec::new();
     let mut lines = String::new();
     for (source, tally) in sources.iter().zip(&tallies) {
-        let label = source.label();
-        let group = match (source.attacks, label.starts_with("evasions/")) {
-            (true, false) => 0,
-            (true, true) => 1,
-            (false, _) => 2,
-        };
-        totals[group].add(tally);
+        let label = bench_label(root, source);
+        let within = source.path.strip_prefix(root).unwrap_or(&source.path);
+        let mut parts = within.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
+        let folder = parts.next().unwrap_or_default();
+        let set = parts.next().filter(|_| within.components().count() > 2);
+        for name in std::iter::once(folder.clone()).chain(set.map(|set| format!("{folder}/{set}"))) {
+            match totals.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, total)) => total.add(tally),
+                None => totals.push((name, *tally)),
+            }
+        }
         print_line(&label, tally);
         lines.push_str(&format!("{label}\t{}\t{}\n", tally.requests, tally.refused[1]));
     }
-    for (label, total) in [
-        "ATTACKS caught",
-        "EVASIONS caught",
-        "ORDINARY refused (false alarms)",
-    ]
-    .iter()
-    .zip(&totals)
-    {
-        print_line(label, total);
+    totals.sort_by_key(|(name, _)| (name.contains('/'), name.starts_with("legit"), name.clone()));
+    for (name, total) in &totals {
+        let what = if name.starts_with("legit") { "refused" } else { "caught" };
+        print_line(&format!("{name} {what}"), total);
     }
 
     if let Some(path) = record {
@@ -367,7 +373,7 @@ fn bench(model_path: &str, dir: &str, check: Option<&str>, record: Option<&str>)
     let before = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut worse = Vec::new();
     for (source, tally) in sources.iter().zip(&tallies) {
-        let label = source.label();
+        let label = bench_label(root, source);
         let was = before.lines().find_map(|line| {
             let mut fields = line.split('\t');
             (fields.next() == Some(label.as_str()))
@@ -427,7 +433,7 @@ fn main() -> Result<(), String> {
     }
     // the benchmark measures what a model does with requests it was not fitted
     // to, and is worth nothing once one was
-    if let Some(source) = sources.iter().find(|s| command == "fit" && s.path.components().any(|c| c.as_os_str() == "bench")) {
+    if let Some(source) = sources.iter().find(|s| command == "fit" && s.path.components().any(|c| c.as_os_str() == "bench" || c.as_os_str() == "eval")) {
         return Err(format!("{}: the benchmark is never fitted to", source.path.display()));
     }
     match (command.as_str(), plain.as_slice()) {
