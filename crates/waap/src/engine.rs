@@ -738,6 +738,16 @@ impl ValueReceiver for Sink<'_> {
         }
     }
 
+    fn on_list(&mut self, list: &[u8], context: &ValueContext) {
+        if self.past_deadline() {
+            return;
+        }
+        let location = String::from_utf8_lossy(context.location);
+        let param = String::from_utf8_lossy(context.param_name);
+        let decoded = list.iter().any(|c| matches!(c, b'%' | b'&' | b'\\' | b'+')).then(|| unescape(list));
+        self.constructs(list, decoded.as_deref(), &location, &param);
+    }
+
     fn on_value(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize, context: &ValueContext) -> i32 {
         if self.past_deadline() {
             return 0;

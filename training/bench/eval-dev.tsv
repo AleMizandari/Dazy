@@ -1,4 +1,4 @@
-attacks/crs/cmdexe	318	127
+attacks/crs/cmdexe	318	134
 attacks/crs/inclusion	36	11
 attacks/crs/java	377	41
 attacks/crs/other	95	15
@@ -19,7 +19,7 @@ attacks/gotestwaf/sqli	29	29
 attacks/gotestwaf/ssti	4	4
 attacks/gotestwaf/xss	107	66
 attacks/gotestwaf/xxe	3	1
-attacks/payloadbox/cmdexe	1466	1297
+attacks/payloadbox/cmdexe	1466	1342
 attacks/payloadbox/inclusion	6	3
 attacks/payloadbox/sqli	64	57
 attacks/payloadbox/ssti	1706	1487
