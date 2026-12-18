@@ -15,6 +15,7 @@
   import Icon from "../../components/Icon.svelte";
   import SitePage from "../../components/SitePage.svelte";
   import Tabs from "../../components/Tabs.svelte";
+  import Toggle from "../../components/Toggle.svelte";
 
   let { site, tab = "traffic" }: { site: string; tab?: string } = $props();
   const base = $derived(`/sites/${encodeURIComponent(site)}/analytics`);
@@ -57,6 +58,11 @@
   ];
   const fieldName = (f: string) => FIELDS.find(([k]) => k === f)?.[1] ?? f;
   let filters = $state<string[]>(["action:!passed"]);
+  // What the shield refuses in a flood is kept summed up, one event a window
+  // per network (its weight), and left out unless asked for: it would bury
+  // the requests the WAF and the rules acted on.
+  let ddos = $state(false);
+  const searched = $derived(ddos ? filters : [...filters, "shield:"]);
   let page = $state<EventsPage | null>(null);
   let older = $state<any[]>([]);
   let selected = $state<any | null>(null);
@@ -65,10 +71,10 @@
   let loadingMore = $state(false);
   $effect(() => {
     if (tab !== "events") return;
-    void choice.range, choice.server, site, filters.length, filters.join();
+    void choice.range, choice.server, site, searched.length, searched.join();
     return live(async () => {
       try {
-        page = await events(site, filters);
+        page = await events(site, searched);
         older = [];
         error = "";
       } catch (e) {
@@ -90,7 +96,7 @@
     if (!last) return;
     loadingMore = true;
     try {
-      const next = await events(site, filters, last.time);
+      const next = await events(site, searched, last.time);
       older = [...older, ...next.events];
       if (page) page.more = next.more;
     } catch (e) {
@@ -176,6 +182,7 @@
           <button class="btn ghost" onclick={() => (adding = true)}><Icon name="plus" />Add filter</button>
         {/if}
         <span class="grow"></span>
+        <span class="ddos"><Toggle on={ddos} label="Include DDoS refusals" onchange={(on) => (ddos = on)} /><span class="small">Include DDoS refusals</span></span>
         {#if page}<span class="muted small">{page.total.toLocaleString()} event{page.total === 1 ? "" : "s"}{page.partial ? ", at least" : ""}</span>{/if}
       </div>
       {#if page && eventsChart}
@@ -186,11 +193,12 @@
               <table class="table">
                 <thead><tr><th>Time</th><th>Action</th><th>Client</th><th>Request</th><th>Why</th></tr></thead>
                 <tbody>
-                  {#each shown as e (`${e.time}-${e.node}-${e.ip}-${e.path}`)}
+                  <!-- not keyed: in a flood, many share their time, address and path -->
+                  {#each shown as e}
                     {@const [what, detail] = why(e, described)}
                     <tr class="link" class:selected={selected === e} onclick={() => (selected = e)}>
                       <td class="num">{time(e.time)}</td>
-                      <td><span class="badge {tone(e.action)}">{action(e.action)}</span></td>
+                      <td><span class="badge {tone(e.action)}">{action(e.action)}</span>{#if e.weight > 1}<span class="muted small" title="This event stands for {e.weight.toLocaleString()} requests"> ×{compact(e.weight)}</span>{/if}</td>
                       <td><div>{e.ip ?? "—"}</div><div class="muted small">{e.country ? country(e.country) : ""}</div></td>
                       <td class="request" title="{e.method} {e.path}{e.query ? `?${e.query}` : ''}">{e.method} {e.path}{e.query ? `?${e.query}` : ""}</td>
                       <td><div>{what}</div><div class="muted small">{detail}</div></td>
@@ -222,6 +230,11 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 16px;
+  }
+  .ddos {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .filters {
     display: flex;
