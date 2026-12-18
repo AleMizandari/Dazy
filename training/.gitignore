@@ -4,3 +4,4 @@
 trees/.venv/
 trees/out/
 trees/__pycache__/
+__pycache__/

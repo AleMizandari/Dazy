@@ -107,9 +107,9 @@ sensor:
 # open-appsec's basic one. Remove this section to turn inspection off.
 waap:
   model: training/models/waap.data
-  engine: scores                      # scores = the model's score table
-                                      # trees  = gradient-boosted trees: about half the false
-                                      #          alarms, as many attacks caught (training/trees)
+  engine: trees                       # trees  = gradient-boosted trees: fewer false alarms,
+                                      #          as many attacks caught (training/trees)
+                                      # scores = the model's score table
   trees: training/models/waap-trees.json
   mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                 # low: refuse only near-certain attacks
@@ -299,7 +299,10 @@ cache:
 # its own. A request never waits for the disk: if the writer cannot keep up,
 # events are let go and counted. A new file is begun at `file_bytes`, the
 # oldest are removed at `max_bytes`. With `sample: N` one in N ordinary
-# requests is kept; requests the WAF acted on always are. `node` names this
+# requests is kept; requests the WAF acted on always are. What the shield
+# refuses in a flood is kept as one event per network, action and reason every
+# `flood_window_secs`, standing for the others (0 keeps every one), so a flood
+# cannot push out the rest. `node` names this
 # server in its events (the host's name if left out). Read with
 # `waf-events DIR`. Off unless set.
 # events:
@@ -307,6 +310,7 @@ cache:
 #   max_bytes: 1073741824             # 1 GiB
 #   file_bytes: 67108864              # 64 MiB
 #   sample: 1
+#   flood_window_secs: 10
 
 # The shield's bans applied in the kernel's firewall (nftables): a banned
 # client's packets to the proxy's listening ports are dropped on arrival, before

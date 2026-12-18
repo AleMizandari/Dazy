@@ -395,3 +395,98 @@ fn a_search_pages_through_what_matches_newest_first() {
     assert!(older.events.iter().all(|r| r.time < blocked.events[3].time));
     assert!(query::Filter::parse("password:x").is_err());
 }
+
+fn refused(ip: &str) -> Event<'_> {
+    Event { ip: Some(ip.parse().unwrap()), action: "shield-throttled", shield: "ip-rate", status: 429, ..passed("/") }
+}
+
+fn weight_of(record: &[u8]) -> u32 {
+    u32::from_le_bytes(record[10..14].try_into().unwrap())
+}
+
+#[test]
+fn a_flood_is_kept_as_one_event_a_window_for_each_network_and_the_rest_counted() {
+    let floods = Floods::new(10);
+    let (a, a_too, b) = (refused("198.51.100.7"), refused("198.51.100.200"), refused("203.0.113.9"));
+    let Flood::Opens(key, None) = floods.see(&a, 0) else { panic!("the first opens a window") };
+    let mut first = Vec::new();
+    encode(&mut first, &a, 0, 1);
+    assert!(floods.open(key, 0, first).is_empty());
+    // the same /24 in the same window: only counted
+    for ms in 1..1000 {
+        assert!(matches!(floods.see(if ms % 2 == 0 { &a } else { &a_too }, ms), Flood::Counted));
+    }
+    // another network has its own window
+    assert!(matches!(floods.see(&b, 500), Flood::Opens(_, None)));
+    // what the shield did not refuse is kept as itself
+    assert!(matches!(floods.see(&passed("/"), 600), Flood::No));
+    // the next one after the window brings the summary of those counted
+    let Flood::Opens(_, Some(summary)) = floods.see(&a, 10_000) else { panic!("a new window, after a summary") };
+    assert_eq!(weight_of(&summary), 999);
+    assert!(matches!(Floods::new(0).see(&a, 0), Flood::No));
+}
+
+#[test]
+fn a_window_that_ends_quietly_is_summed_up_all_the_same() {
+    let floods = Floods::new(10);
+    let a = refused("198.51.100.7");
+    let Flood::Opens(key, None) = floods.see(&a, 0) else { panic!() };
+    let mut first = Vec::new();
+    encode(&mut first, &a, 0, 1);
+    floods.open(key, 0, first);
+    for ms in 1..=41 {
+        floods.see(&a, ms);
+    }
+    assert!(floods.ended(9_999).is_empty());
+    let summaries = floods.ended(10_000);
+    assert_eq!(summaries.iter().map(|s| weight_of(s)).collect::<Vec<_>>(), [41]);
+    assert_eq!(floods.len(), 0);
+}
+
+#[test]
+fn a_flood_cannot_push_out_the_events_that_matter_and_its_total_stays_exact() {
+    let dir = Dir::new("flood");
+    let events = Events::start(EventsConfig { flood_window_secs: 1, ..dir.config() }).unwrap();
+    for i in 0..50_000u32 {
+        let ip = format!("10.{}.{}.{}", i % 7, (i / 7) % 256, i % 250);
+        events.record(&refused(&ip));
+        if i % 5000 == 0 {
+            events.record(&Event { action: "waf-blocked", status: 403, ..passed("/search") });
+        }
+    }
+    // the windows end, and the writer writes what they counted
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    events.flush();
+    let records = dir.read();
+    assert_eq!(records.iter().filter(|r| r.action == "waf-blocked").count(), 10);
+    let refusals: Vec<_> = records.iter().filter(|r| r.action == "shield-throttled").collect();
+    assert!(refusals.len() <= 2 * 7 * 256, "{} refusals kept", refusals.len());
+    assert_eq!(refusals.iter().map(|r| u64::from(r.weight)).sum::<u64>(), 50_000);
+    assert!(events.flood_networks() <= FLOOD_NETWORKS);
+}
+
+#[test]
+fn the_networks_followed_stay_within_their_cap_and_give_back_their_counts() {
+    let floods = Floods::new(3600);
+    let mut written = 0u64;
+    for i in 0..100_000u32 {
+        let ip = std::net::Ipv4Addr::from(i << 8);
+        let e = Event { ip: Some(ip.into()), action: "shield-dropped", shield: "banned", ..passed("/") };
+        for _ in 0..2 {
+            match floods.see(&e, u64::from(i)) {
+                Flood::Opens(key, summary) => {
+                    written += summary.map_or(0, |s| u64::from(weight_of(&s)));
+                    let mut record = Vec::new();
+                    encode(&mut record, &e, u64::from(i), 1);
+                    written += 1;
+                    written += floods.open(key, u64::from(i), record).iter().map(|s| u64::from(weight_of(s))).sum::<u64>();
+                }
+                Flood::Counted => {}
+                Flood::No => panic!(),
+            }
+        }
+        assert!(floods.len() <= FLOOD_NETWORKS);
+    }
+    written += floods.ended(u64::MAX / 2).iter().map(|s| u64::from(weight_of(s))).sum::<u64>();
+    assert_eq!(written, 200_000);
+}

@@ -143,6 +143,11 @@ pub trait ValueReceiver {
     /// it apart: what the document declares, and markup the parse splits up,
     /// show only here. Not in the original.
     fn on_markup(&mut self, _markup: &[u8], _context: &ValueContext) {}
+
+    /// A value just cut into the items of a list, as it was before: what is
+    /// written across the items, `x | whoami`, shows only here. Not in the
+    /// original.
+    fn on_list(&mut self, _list: &[u8], _context: &ValueContext) {}
 }
 
 /// One entry of the report of what a request is made of.
@@ -786,6 +791,7 @@ impl<'a> DeepParser<'a> {
         if !split {
             return CONTINUE_PARSING;
         }
+        out.on_list(cur_val, &self.context());
         if base64_param_found {
             self.key.pop(false);
         }

@@ -15,7 +15,7 @@ WAAP engine (Apache 2.0). It scores what it finds, and the score decides.
 ```yaml
 waap:
   model: training/models/waap.data   # Dazy's model
-  engine: scores                     # scores | trees (see below)
+  engine: trees                      # trees | scores (see below)
   trees: training/models/waap-trees.json
   mode: prevent                      # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                # low | medium | high
