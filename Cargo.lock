@@ -5051,6 +5051,7 @@ dependencies = [
 name = "waf-cache"
 version = "0.2.0"
 dependencies = [
+ "alloc-stdlib",
  "async-trait",
  "brotli",
  "bytes",
