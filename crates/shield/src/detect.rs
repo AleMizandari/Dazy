@@ -29,6 +29,10 @@ impl Thresholds {
         Self::new(c, c.global_floor, c.global_ceiling)
     }
 
+    pub fn connections(c: &AttackConfig) -> Self {
+        Self::new(c, c.connection_floor, c.connection_ceiling)
+    }
+
     fn new(c: &AttackConfig, floor: f64, ceiling: f64) -> Self {
         let ms = |s: f64| (s * 1000.0) as u64;
         Self {

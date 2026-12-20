@@ -1169,3 +1169,86 @@ fn the_challenge_in_an_attack_and_the_cache_guard_can_be_turned_off() {
         assert_eq!(s.check_miss(&miss(v4(100 + n % 3), true, false), sim.at(711_000)), Decision::Allow);
     }
 }
+
+/// New connections from `addrs` different addresses, spread evenly over one second each.
+fn connections(s: &Shield, sim: &Sim, from_s: u64, secs: u64, per_sec: u32, first: u32) {
+    for sec in from_s..from_s + secs {
+        for n in 0..per_sec {
+            s.should_accept(v4(first + n), sim.at(sec * 1000 + u64::from(n) * 1000 / u64::from(per_sec)));
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+}
+
+#[test]
+fn a_handshake_flood_without_requests_is_an_attack_and_its_addresses_are_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let first = 0x0a00_0000;
+    connections(&s, &sim, 0, 700, 20, first);
+    assert!(!s.connection_status().under_attack);
+    // what a browser opening a connection ahead of time looks like: nothing
+    let visitor = v4(first + 1);
+    for n in 0..10 {
+        assert!(s.empty_connection(visitor, sim.at(700_000 + n)).is_allow());
+    }
+    // 3000 addresses, one connection a second each, well within their own
+    // limit, and not one request: nothing for the request side to see
+    let bots = 0xc000_0000;
+    connections(&s, &sim, 700, 10, 3000, bots);
+    assert!(s.connection_status().under_attack);
+    assert!(!s.under_attack(None));
+    // each of them closes its connections empty, and is banned for it
+    let bot = v4(bots + 7);
+    let decisions: Vec<Decision> = (0..5).map(|n| s.empty_connection(bot, sim.at(710_000 + n * 1000))).collect();
+    assert_eq!(decisions.last(), Some(&Decision::Drop { reason: Reason::Banned }), "{decisions:?}");
+    assert!(!s.should_accept(bot, sim.at(715_000)));
+    // the visitor, with a couple of its own, is not
+    s.empty_connection(visitor, sim.at(715_000));
+    assert!(s.should_accept(visitor, sim.at(715_000)));
+    // the flood stops; so does the attack
+    connections(&s, &sim, 710, 120, 20, first);
+    assert!(!s.connection_status().under_attack);
+    assert!(s.empty_connection(v4(first + 2), sim.at(831_000)).is_allow());
+}
+
+#[test]
+fn a_banned_network_keeps_its_connection_limit() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.connections.per_network = Rate::new(50.0, 50.0);
+    let s = sim.shield(cfg);
+    s.ban(ip("198.51.100.1"), true, None, sim.at(0));
+    // 200 addresses, one connection each
+    let accepted = (0..200).filter(|n| s.should_accept(ip(&format!("198.51.100.{}", 2 + n)), sim.at(1000))).count();
+    assert_eq!(accepted, 50);
+    // and nobody in it was struck for the others
+    assert!(s.client_status(ip("198.51.100.7"), sim.at(1000)).banned_for.is_none());
+}
+
+#[test]
+fn live_bans_outlast_expired_ones_in_a_full_table() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.capacity.bans = 1000;
+    let s = sim.shield(cfg);
+    // a first wave, banned for a minute and knocking all that time
+    let first: Vec<IpAddr> = (0..900).map(|n| v4(0x0a00_0000 + n)).collect();
+    for a in &first {
+        s.ban(*a, false, Some(Duration::from_secs(60)), sim.at(0));
+    }
+    for t in 0..10 {
+        for a in &first {
+            s.should_accept(*a, sim.at(t * 1000));
+        }
+    }
+    // its bans run out, and stay on record; a second wave comes
+    let second: Vec<IpAddr> = (0..900).map(|n| v4(0xc000_0000 + n)).collect();
+    for a in &second {
+        s.ban(*a, false, Some(Duration::from_secs(3600)), sim.at(61_000));
+    }
+    // all but what quick_cache's shards, each with its share of the room, round off
+    // (kept for the record, the first wave's took one in five of them)
+    let held = second.iter().filter(|a| !s.should_accept(**a, sim.at(62_000))).count();
+    assert!(held >= 870, "{held} of 900 bans in force kept");
+}
