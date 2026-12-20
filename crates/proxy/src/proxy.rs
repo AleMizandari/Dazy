@@ -1088,9 +1088,17 @@ impl WafProxy {
     fn page_tagged(&self, session: &Session, ctx: &Ctx) {
         if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
             let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
-            sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()));
+            sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()), fetched_ahead(session.req_header()));
         }
     }
+}
+
+/// A page the browser fetched ahead of a navigation that may not come, and
+/// does not run until then. Prerendered pages do run, and are not among them.
+fn fetched_ahead(req: &RequestHeader) -> bool {
+    ["sec-purpose", "purpose", "x-moz"].iter().any(|name| {
+        req.headers.get(*name).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("prefetch") && !v.contains("prerender"))
+    })
 }
 
 /// Whole seconds, rounded up so the client does not retry a moment too early.
