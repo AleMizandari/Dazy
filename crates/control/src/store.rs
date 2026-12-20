@@ -218,6 +218,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     {
         let mut machine = self.machine.lock().await;
         let mut changed = false;
+        // answered once what they wrote can be read
+        let mut answers = Vec::new();
         while let Some((entry, responder)) = entries.try_next().await? {
             machine.applied = Some(entry.log_id);
             let outcome = match &entry.payload {
@@ -231,12 +233,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
                 EntryPayload::Blank => Outcome::None,
             };
-            if let Some(responder) = responder {
-                responder.send(outcome);
-            }
+            answers.extend(responder.map(|responder| (responder, outcome)));
         }
         if changed {
             self.changed.send_replace(machine.state.clone());
+        }
+        for (responder, outcome) in answers {
+            responder.send(outcome);
         }
         Ok(())
     }
