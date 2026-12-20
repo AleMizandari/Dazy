@@ -61,7 +61,7 @@ fn take_u16(b: &mut &[u8]) -> Option<u16> {
 }
 
 fn u16_list(b: &[u8]) -> impl Iterator<Item = u16> + '_ {
-    b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]))
+    b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c))
 }
 
 /// RFC 8701 placeholder values (0x0a0a, 0x1a1a, ...) that clients sprinkle in at random.

@@ -1140,9 +1140,7 @@ fn bans_made_here_are_shared_and_bans_from_elsewhere_are_not() {
 #[test]
 fn a_shared_ban_is_bounded() {
     let sim = Sim::new();
-    let mut cfg = ShieldConfig::default();
-    cfg.allow = vec!["10.0.0.0/8".into()];
-    let s = sim.shield(cfg);
+    let s = sim.shield(ShieldConfig { allow: vec!["10.0.0.0/8".into()], ..Default::default() });
     let ban = |addr: &str, secs| SharedBan { addr: ip(addr), network: false, secs };
     assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0), 7), "never the allow list");
     assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0), 7));
@@ -1247,8 +1245,9 @@ fn live_bans_outlast_expired_ones_in_a_full_table() {
     for a in &second {
         s.ban(*a, false, Some(Duration::from_secs(3600)), sim.at(61_000));
     }
-    // all but what quick_cache's shards, each with its share of the room, round off
-    // (kept for the record, the first wave's took one in five of them)
+    // all but what quick_cache's shards, each with its share of the room and
+    // seeded at random, round off: 857 to 891 kept over 60 runs (kept for the
+    // record, the first wave's took one in five of them)
     let held = second.iter().filter(|a| !s.should_accept(**a, sim.at(62_000))).count();
-    assert!(held >= 870, "{held} of 900 bans in force kept");
+    assert!(held >= 820, "{held} of 900 bans in force kept");
 }

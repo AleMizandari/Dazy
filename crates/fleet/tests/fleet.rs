@@ -85,10 +85,22 @@ impl Server {
         let invite = waf_fleet::invite(&inviter.store()).unwrap();
         let invite = Invite::decode(&invite.encode()).unwrap();
         let id = waf_fleet::new_id().unwrap();
+        listening(inviter.address()).await;
         let welcome = waf_fleet::join(inviter.address(), &invite, &id, self.port).await.unwrap();
         waf_fleet::settle(&self.store(), &id, &invite, inviter.address(), &welcome).unwrap();
         self.start();
     }
+}
+
+/// A server is started in the background: it may not be listening yet.
+async fn listening(addr: SocketAddr) {
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nothing listening at {addr} in 10 s");
 }
 
 async fn eventually(what: &str, done: impl Fn() -> bool) {
@@ -160,6 +172,7 @@ async fn an_invitation_works_once_and_only_for_its_fleet() {
     a.start();
     let invite = waf_fleet::invite(&a.store()).unwrap();
     let id = waf_fleet::new_id().unwrap();
+    listening(a.address()).await;
     assert!(waf_fleet::join(a.address(), &invite, &id, 1).await.is_ok());
     let again = waf_fleet::join(a.address(), &invite, &waf_fleet::new_id().unwrap(), 1).await;
     assert!(again.unwrap_err().contains("not valid"));
@@ -169,6 +182,7 @@ async fn an_invitation_works_once_and_only_for_its_fleet() {
     other.start();
     let foreign = waf_fleet::invite(&other.store()).unwrap();
     let wrong_fleet = Invite { secret: foreign.secret, authority: invite.authority };
+    listening(other.address()).await;
     let refused = waf_fleet::join(other.address(), &wrong_fleet, &waf_fleet::new_id().unwrap(), 1).await;
     assert!(refused.unwrap_err().contains("not the fleet"));
 }

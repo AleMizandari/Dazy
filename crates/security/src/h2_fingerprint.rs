@@ -45,7 +45,7 @@ pub fn fingerprint(buf: &[u8], last: bool) -> Option<String> {
 
         match ty {
             FRAME_SETTINGS if flags & FLAG_ACK == 0 => {
-                for s in payload.chunks_exact(6) {
+                for s in payload.as_chunks::<6>().0 {
                     let sep = if settings.is_empty() { "" } else { ";" };
                     let _ = write!(settings, "{sep}{}:{}", u16::from_be_bytes([s[0], s[1]]), be32(&s[2..]));
                 }
