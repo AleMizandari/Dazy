@@ -113,6 +113,14 @@ rules:
     expression: bot.score lt 50 and not bot.verified
     action: challenge
 
+  - id: proven-visitors-only
+    description: >-
+      The pages a scraper wants: a client that changes its address and cookies
+      every few pages is a new visitor every time, so only browsers the sensor
+      vouches for get through; a real one passes the check once, unasked
+    expression: http.request.uri.path wildcard "/pricing*" and bot.score lt 90 and not bot.verified
+    action: challenge
+
   - id: login-needs-a-click
     expression: http.request.uri.path eq "/login" and http.request.method eq "GET"
     action: challenge

@@ -280,6 +280,10 @@ struct Audience {
 const AUDIENCE_WINDOW: Duration = Duration::from_secs(3600);
 /// Tagged pages without one report after which a client is not running the script.
 const SILENT_PAGES: u32 = 3;
+/// Pages without one report that end the grace period early. Browsers report
+/// within seconds of their first page, however many they open at once; a
+/// program that drops its cookies reads as many as it likes in that time.
+const SILENT_PAGES_IN_GRACE: u32 = 16;
 /// With reports among them: pages after which fewer than one report in
 /// `SILENT_RATIO` pages means the same. People behind one address all report;
 /// a program among them that loads far more pages than all of them does not.
@@ -504,7 +508,7 @@ impl Sensor {
     pub fn silence(&self, ip: IpAddr, ja4: &str) -> Option<Silence> {
         let a = self.audiences.get(&self.audience_key(ip, ja4))?;
         if a.reports == 0 {
-            if a.since.elapsed() <= self.grace {
+            if a.since.elapsed() <= self.grace && a.tagged < SILENT_PAGES_IN_GRACE {
                 return None;
             }
             return match a.tagged {

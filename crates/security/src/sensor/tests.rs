@@ -280,8 +280,14 @@ fn a_client_that_never_answers_is_noticed_whatever_its_cookies() {
 fn a_client_gets_time_to_answer() {
     let patient = Sensor::with(&SensorConfig { grace_secs: 60, ..Default::default() }, &scripts(), [7; 32]).unwrap();
     let ip: IpAddr = "203.0.113.5".parse().unwrap();
-    (0..5).for_each(|_| patient.page_tagged(&patient.new_visitor().0, Some(ip), view().ja4, false));
+    let page = || patient.page_tagged(&patient.new_visitor().0, Some(ip), view().ja4, false);
+    (0..5).for_each(|_| page());
     assert_eq!(patient.silence(ip, view().ja4), None);
+    // but not for as many pages as it can read in that time
+    (5..15).for_each(|_| page());
+    assert_eq!(patient.silence(ip, view().ja4), None);
+    page();
+    assert_eq!(patient.silence(ip, view().ja4), Some(Silence::Missing));
     // and one that answered on its first page is never unproven
     let s = sensor();
     s.page_tagged(&s.new_visitor().0, Some(ip), view().ja4, false);

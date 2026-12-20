@@ -72,6 +72,14 @@ last report. A visitor cookie copied to another client carries nothing over,
 while anything found wrong follows the cookie. Rules read `sensor.status` and
 `sensor.findings`; the origin gets `X-Bot-Sensor`.
 
+A client that drops its cookies is still counted by its address and TLS
+stack: one that loads 16 pages without a report, or keeps loading pages for
+15 seconds without one, is `no-sensor` whatever cookie it shows. A client that
+changes its address too looks like a new visitor every time, and gets the
+score of a browser not yet heard from (80). Where that matters, a `challenge`
+rule on `bot.score lt 90` lets only browsers that have proven themselves
+through: a real browser passes once, without a click, and goes on.
+
 Set `WAF_SENSOR_SECRET` to keep sensor sessions across restarts and servers.
 
 ## 4. Behaviour
