@@ -78,7 +78,9 @@ stack: one that loads 16 pages without a report, or keeps loading pages for
 changes its address too looks like a new visitor every time, and gets the
 score of a browser not yet heard from (80). Where that matters, a `challenge`
 rule on `bot.score lt 90` lets only browsers that have proven themselves
-through: a real browser passes once, without a click, and goes on.
+through: a real browser passes once, without a click, and goes on. It costs
+every new visitor to those pages about a second, so it is off by default
+(`proven-visitors-only` in `config/rules.example.yaml`).
 
 Set `WAF_SENSOR_SECRET` to keep sensor sessions across restarts and servers.
 
