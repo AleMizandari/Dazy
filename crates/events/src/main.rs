@@ -13,6 +13,8 @@ Prints the events in DIR, oldest first, one JSON object per line.
   --site NAME      only this site
   --ip ADDRESS     only this client
   --action NAME    only this action (passed, blocked, challenged, ...)
+  --bot NAME       only this bot (Googlebot, GPTBot, ...)
+  --bot-category NAME  only bots of this category (search-engine, ai-crawler, ...)
   --status CODE    only this response status
   --path PREFIX    only paths that begin so
   --acted          only requests the WAF did something with
@@ -26,6 +28,8 @@ struct Filter {
     site: Option<String>,
     ip: Option<IpAddr>,
     action: Option<String>,
+    bot: Option<String>,
+    bot_category: Option<String>,
     status: Option<u16>,
     path: Option<String>,
     acted: bool,
@@ -39,6 +43,8 @@ impl Filter {
             && self.site.as_ref().is_none_or(|s| *s == r.site)
             && self.ip.is_none_or(|ip| Some(ip) == r.ip)
             && self.action.as_ref().is_none_or(|a| *a == r.action)
+            && self.bot.as_ref().is_none_or(|b| b.eq_ignore_ascii_case(&r.bot_name))
+            && self.bot_category.as_ref().is_none_or(|c| *c == r.bot_category)
             && self.status.is_none_or(|s| s == r.status)
             && self.path.as_ref().is_none_or(|p| r.path.starts_with(p.as_str()))
             && (!self.acted || r.action != "passed")
@@ -75,6 +81,8 @@ fn options() -> Result<Options, String> {
             "--site" => o.filter.site = Some(value()?),
             "--ip" => o.filter.ip = Some(value()?.parse::<IpAddr>().map_err(|_| bad("an address"))?.to_canonical()),
             "--action" => o.filter.action = Some(value()?),
+            "--bot" => o.filter.bot = Some(value()?),
+            "--bot-category" => o.filter.bot_category = Some(value()?),
             "--status" => o.filter.status = Some(value()?.parse().map_err(|_| bad("a status"))?),
             "--path" => o.filter.path = Some(value()?),
             "--acted" => o.filter.acted = true,

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use std::time::{Duration, SystemTime};
 
 /// How the query string takes part in the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryMode {
     /// As sent: `?a=1&b=2` and `?b=2&a=1` are two objects.
@@ -28,9 +28,10 @@ pub enum QueryMode {
 }
 
 /// A site's caching, as configured.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SiteCache {
+    /// Cache this site's responses.
     pub enabled: bool,
     /// Requests carrying one of these cookies are neither looked up nor
     /// stored: those of signed-in users, whose pages are their own. A name
@@ -42,6 +43,7 @@ pub struct SiteCache {
     pub ignore_query_params: Vec<String>,
     /// How long a static file is kept when its origin says nothing, seconds.
     pub static_ttl_secs: u64,
+    /// How the query string takes part in the key.
     pub query: QueryMode,
     /// How long an expired object may still be served while it is fetched
     /// again in the background, seconds.
@@ -284,6 +286,12 @@ fn status_ttl(rule: &Override, status: StatusCode) -> Option<Duration> {
     rule.ttl_by_status.iter().filter(|s| (s.from..=s.to).contains(&code)).min_by_key(|s| s.to - s.from).map(|s| s.ttl)
 }
 
+/// Reasons a response was not kept that say nothing of the next one to the
+/// same address: a cookie set for one visitor, an error.
+pub fn passing(reason: &'static str) -> bool {
+    matches!(reason, "set-cookie" | "status")
+}
+
 /// Whether, and for how long, a response may be kept. `path` is the request's.
 pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bool, settings: &CacheSettings) -> RespCacheable {
     let no = |reason: &'static str| RespCacheable::Uncacheable(NoCacheReason::Custom(reason));
@@ -320,7 +328,10 @@ pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bo
     // what the origin says, without defaults of our own
     let says = cache_control.as_ref().and_then(|cc| cc.fresh_duration()).is_some() || resp.headers.contains_key(header::EXPIRES);
     if says {
-        let defaults = CacheMetaDefaults::new(|_| None, site.stale_while_revalidate_secs, site.stale_if_error_secs);
+        // no-cache: asked again before every use, stale only where the origin allows it
+        let no_cache = cache_control.as_ref().is_some_and(|cc| cc.no_cache());
+        let stale = |secs: u32| if no_cache { 0 } else { secs };
+        let defaults = CacheMetaDefaults::new(|_| None, stale(site.stale_while_revalidate_secs), stale(site.stale_if_error_secs));
         return resp_cacheable(cache_control.as_ref(), resp.clone(), had_credentials, &defaults);
     }
     let content_type = resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -338,12 +349,12 @@ pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bo
 /// compressed response varies by encoding even when its origin forgot to say
 /// so: a client that cannot read it must not be given it.
 ///
-/// `asked_encoding` is the `Accept-Encoding` the proxy sent the origin, when it
-/// changed the client's (it asks for plain pages it adds a script to).
+/// `tagged`: the copy carries the sensor's script tag, and is kept apart from
+/// the plain copy that programs and other clients are given.
 ///
 /// What a rule adds to the key (headers, cookies, device) goes in here too,
 /// so that purging an address removes every version kept for it.
-pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&str>, key: &KeyOptions) -> Option<pingora_cache::key::HashBinary> {
+pub fn variance(meta: &CacheMeta, req: &RequestHeader, tagged: bool, key: &KeyOptions) -> Option<pingora_cache::key::HashBinary> {
     let mut names: Vec<String> = meta
         .headers()
         .get_all(header::VARY)
@@ -358,7 +369,7 @@ pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&s
     for name in names {
         let value = req.headers.get(name.as_str()).map(|v| v.as_bytes()).unwrap_or_default();
         let value = if name == "accept-encoding" {
-            accepted_encoding(asked_encoding.map_or(value, str::as_bytes)).as_bytes().to_vec()
+            accepted_encoding(value).as_bytes().to_vec()
         } else {
             value.to_vec()
         };
@@ -375,6 +386,9 @@ pub fn variance(meta: &CacheMeta, req: &RequestHeader, asked_encoding: Option<&s
     if key.device {
         let ua = req.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
         builder.add_owned_name_value("device".into(), device(ua).as_bytes().to_vec());
+    }
+    if tagged {
+        builder.add_value("sensor", "tagged");
     }
     builder.finalize()
 }
@@ -551,6 +565,14 @@ mod tests {
         assert_eq!(kept_for(response_cacheable(&page, "/about", false, &s)), None);
         let public_page = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "public, max-age=300")]);
         assert_eq!(kept_for(response_cacheable(&public_page, "/about", false, &s)), Some(300));
+        // no-cache: kept, but never served without asking the origin first
+        let no_cache = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "no-cache")]);
+        let RespCacheable::Cacheable(meta) = response_cacheable(&no_cache, "/about", false, &s) else { panic!("no-cache is kept") };
+        assert!(!meta.is_fresh(SystemTime::now()));
+        assert!(!meta.serve_stale_while_revalidate(SystemTime::now()) && !meta.serve_stale_if_error(SystemTime::now()));
+        let allowed = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "no-cache, stale-if-error=30")]);
+        let RespCacheable::Cacheable(meta) = response_cacheable(&allowed, "/about", false, &s) else { panic!("no-cache is kept") };
+        assert!(meta.serve_stale_if_error(SystemTime::now()));
         // what the origin says wins over our default
         let short = response(200, &[("Content-Type", "text/css"), ("Cache-Control", "max-age=60")]);
         assert_eq!(kept_for(response_cacheable(&short, "/a.css", false, &s)), Some(60));
@@ -613,16 +635,17 @@ mod tests {
         let plain = RequestHeader::build("GET", b"/", None).unwrap();
         let none = KeyOptions::default();
         // a response that does not vary needs nothing more in its key
-        assert_eq!(variance(&meta(&[]), &gzip, None, &none), None);
+        assert_eq!(variance(&meta(&[]), &gzip, false, &none), None);
         // one that varies by encoding: by the encoding that would be used
         let varies = meta(&[("Vary", "Accept-Encoding")]);
-        assert_eq!(variance(&varies, &gzip, None, &none), variance(&varies, &gzip_too, None, &none));
-        assert_ne!(variance(&varies, &gzip, None, &none), variance(&varies, &plain, None, &none));
+        assert_eq!(variance(&varies, &gzip, false, &none), variance(&varies, &gzip_too, false, &none));
+        assert_ne!(variance(&varies, &gzip, false, &none), variance(&varies, &plain, false, &none));
         // a compressed one without Vary all the same
         let compressed = meta(&[("Content-Encoding", "gzip")]);
-        assert_ne!(variance(&compressed, &gzip, None, &none), variance(&compressed, &plain, None, &none));
-        // what the proxy asked for counts, not what the client sent
-        assert_eq!(variance(&varies, &gzip, Some(""), &none), variance(&varies, &plain, None, &none));
+        assert_ne!(variance(&compressed, &gzip, false, &none), variance(&compressed, &plain, false, &none));
+        // a copy with the sensor's tag is kept apart from the plain one
+        assert_ne!(variance(&varies, &gzip, true, &none), variance(&varies, &gzip, false, &none));
+        assert!(variance(&meta(&[]), &gzip, true, &none).is_some());
         // what a rule adds to the key
         let by_device = KeyOptions { device: true, cookies: vec!["currency".into()], headers: vec!["X-Region".into()], ..Default::default() };
         let request = |ua: &str, cookie: &str| {
@@ -636,9 +659,9 @@ mod tests {
         let desktop = request("Mozilla/5.0 (Windows NT 10.0)", "currency=EUR");
         let dollars = request("Mozilla/5.0 (iPhone) Mobile", "currency=USD");
         let page = meta(&[]);
-        assert_eq!(variance(&page, &phone, None, &by_device), variance(&page, &phone_too, None, &by_device));
-        assert_ne!(variance(&page, &phone, None, &by_device), variance(&page, &desktop, None, &by_device));
-        assert_ne!(variance(&page, &phone, None, &by_device), variance(&page, &dollars, None, &by_device));
+        assert_eq!(variance(&page, &phone, false, &by_device), variance(&page, &phone_too, false, &by_device));
+        assert_ne!(variance(&page, &phone, false, &by_device), variance(&page, &desktop, false, &by_device));
+        assert_ne!(variance(&page, &phone, false, &by_device), variance(&page, &dollars, false, &by_device));
     }
 
     #[test]

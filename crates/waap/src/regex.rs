@@ -7,7 +7,6 @@
 
 use crate::preconditions::{Preconditions, WordSet, EMPTY_WORD};
 use pcre2::bytes::{Regex, RegexBuilder};
-use std::collections::HashMap;
 
 /// One capture group of a match. Unnamed groups have an empty name.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,13 +40,22 @@ impl Single {
         Ok(Self { re, names, literal: None })
     }
 
+    /// Whether the expression matches. One that could not be run to the end (a
+    /// resource limit, usually) counts as a match: in the original it counts as
+    /// none, and so a value padded to exhaust the limit hides what it holds.
     pub fn has_match(&self, subject: &[u8]) -> bool {
-        // An error (a resource limit, usually) counts as no match, as in the original
+        self.re.is_match(subject).unwrap_or(true)
+    }
+
+    /// Whether the expression surely matches, for one whose match clears a
+    /// value: there, one that could not be run to the end must not.
+    pub fn has_sure_match(&self, subject: &[u8]) -> bool {
         self.re.is_match(subject).unwrap_or(false)
     }
 
     /// Appends up to `max` matches, each starting where the previous one ended.
-    pub fn find_all(&self, subject: &[u8], matches: &mut Vec<Match>, max: usize) -> usize {
+    /// `Err` holds the count when the expression could not be run to the end.
+    pub fn find_all(&self, subject: &[u8], matches: &mut Vec<Match>, max: usize) -> Result<usize, usize> {
         if let Some((name, value)) = &self.literal {
             matches.push(Match {
                 groups: vec![
@@ -55,14 +63,16 @@ impl Single {
                     Group { name: name.clone(), value: value.clone() },
                 ],
             });
-            return 1;
+            return Ok(1);
         }
         let mut locations = self.re.capture_locations();
         let mut start = 0;
         let mut count = 0;
         while count < max && start <= subject.len() {
-            let Ok(Some(whole)) = self.re.captures_read_at(&mut locations, subject, start) else {
-                break;
+            let whole = match self.re.captures_read_at(&mut locations, subject, start) {
+                Ok(Some(whole)) => whole,
+                Ok(None) => break,
+                Err(_) => return Err(count),
             };
             let groups = (1..locations.len())
                 .filter_map(|i| {
@@ -75,7 +85,7 @@ impl Single {
             // An empty match would be found again at the same place for ever
             start = if whole.end() > whole.start() { whole.end() } else { whole.end() + 1 };
         }
-        count
+        Ok(count)
     }
 
     /// Start and end of every match.
@@ -109,14 +119,14 @@ impl Single {
 /// A list of signatures, each run only when its precondition was seen.
 pub struct Set {
     singles: Vec<Single>,
-    /// Precondition word to the signatures it enables.
-    by_word: HashMap<usize, Vec<usize>>,
+    /// Per precondition word, the signatures it enables.
+    by_word: Vec<Vec<usize>>,
 }
 
 impl Set {
     pub fn new(patterns: &[String], preconditions: &Preconditions) -> Result<Self, String> {
         let mut singles = Vec::with_capacity(patterns.len());
-        let mut by_word: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_word: Vec<Vec<usize>> = vec![Vec::new(); preconditions.word_count()];
         for pattern in patterns {
             let word = preconditions.word_of_regex(pattern);
             // Wrapped so that group 1 is always the whole match
@@ -130,24 +140,25 @@ impl Set {
                     .ok_or_else(|| format!("literal signature '{pattern}' has no named group"))?;
                 single.literal = Some((name, preconditions.base_word(word).as_bytes().to_vec()));
             }
-            by_word.entry(word).or_default().push(singles.len());
+            by_word[word].push(singles.len());
             singles.push(single);
         }
         Ok(Self { singles, by_word })
     }
 
     /// Matches of every signature whose precondition is in `words`, at most `max`
-    /// per signature.
-    pub fn find_all(&self, subject: &[u8], words: &WordSet, max: usize) -> Vec<Match> {
+    /// per signature, and whether any signature could not be run to the end.
+    pub fn find_all(&self, subject: &[u8], words: &WordSet, max: usize) -> (Vec<Match>, bool) {
         let mut enabled: Vec<usize> = words.iter().filter_map(|word| self.by_word.get(word)).flatten().copied().collect();
         // The original walks a hash set here; any fixed order is as good
         enabled.sort_unstable();
         enabled.dedup();
         let mut matches = Vec::new();
+        let mut unfinished = false;
         for index in enabled {
-            self.singles[index].find_all(subject, &mut matches, max);
+            unfinished |= self.singles[index].find_all(subject, &mut matches, max).is_err();
         }
-        matches
+        (matches, unfinished)
     }
 
     /// Matches of the signatures that are real regexes: all of them, or with
@@ -155,12 +166,12 @@ impl Set {
     #[cfg(test)]
     pub(crate) fn find_all_regexes(&self, subject: &[u8], words: Option<&WordSet>, max: usize) -> Vec<Match> {
         let enabled = |index: &usize| {
-            words.is_none_or(|words| self.by_word.iter().any(|(word, list)| words.contains(word) && list.contains(index)))
+            words.is_none_or(|words| self.by_word.iter().enumerate().any(|(word, list)| words.contains(&word) && list.contains(index)))
         };
         let mut matches = Vec::new();
         for index in (0..self.singles.len()).filter(enabled) {
             if self.singles[index].literal.is_none() {
-                self.singles[index].find_all(subject, &mut matches, max);
+                let _ = self.singles[index].find_all(subject, &mut matches, max);
             }
         }
         matches
@@ -181,7 +192,8 @@ pub fn unconditional(patterns: &[String]) -> Result<Set, String> {
     for pattern in patterns {
         singles.push(Single::new(&format!("({pattern})"))?);
     }
-    let by_word = HashMap::from([(EMPTY_WORD, (0..singles.len()).collect())]);
+    let mut by_word = vec![Vec::new(); EMPTY_WORD + 1];
+    by_word[EMPTY_WORD] = (0..singles.len()).collect();
     Ok(Set { singles, by_word })
 }
 
@@ -200,16 +212,16 @@ mod tests {
     fn groups_and_limits() {
         let re = Single::new(r"((?P<word>(?<!\w)select(?!\w)))").unwrap();
         let mut matches = Vec::new();
-        assert_eq!(re.find_all(b"select a, select b; selected select", &mut matches, 5), 3);
+        assert_eq!(re.find_all(b"select a, select b; selected select", &mut matches, 5), Ok(3));
         assert_eq!(values(&matches)[0], [("".to_string(), "select".to_string()), ("word".to_string(), "select".to_string())]);
 
         let mut matches = Vec::new();
-        assert_eq!(re.find_all(b"select select select", &mut matches, 2), 2);
+        assert_eq!(re.find_all(b"select select select", &mut matches, 2), Ok(2));
 
         // groups that did not take part are left out
         let re = Single::new(r"((?P<a>x)|(?P<b>y))").unwrap();
         let mut matches = Vec::new();
-        re.find_all(b"y", &mut matches, 5);
+        re.find_all(b"y", &mut matches, 5).unwrap();
         assert_eq!(values(&matches), [[("".to_string(), "y".to_string()), ("b".to_string(), "y".to_string())]]);
     }
 
@@ -229,5 +241,18 @@ mod tests {
         // an expression that can match nothing still terminates
         let empty = Single::new("x*").unwrap();
         assert_eq!(empty.sub(b"axxb", b"-"), b"-a--b-");
+    }
+
+    #[test]
+    fn an_expression_that_cannot_finish_counts_as_a_match() {
+        let re = Single::new(r#"(('|")+\s*(or|and)\s+\d)"#).unwrap();
+        let mut matches = Vec::new();
+        assert_eq!(re.find_all(br#"x" or 1"#, &mut matches, 5), Ok(1));
+        assert!(!re.has_match(br#"x" ok"#));
+
+        let padded = [&[b'"'; 20_000][..], b"x"].concat();
+        assert!(re.has_match(&padded));
+        assert!(!re.has_sure_match(&padded));
+        assert_eq!(re.find_all(&padded, &mut matches, 5), Err(0));
     }
 }

@@ -37,6 +37,7 @@ fn get(ip: IpAddr) -> Request<'static> {
         ja4: Some("t13d1516h2_8daaf6152771_02713d6af862"),
         user_agent: Some("Mozilla/5.0"),
         verified: false,
+        page: true,
     }
 }
 
@@ -389,11 +390,12 @@ fn attack_mode_tightens_and_challenges() {
     assert!(s.status(Some("example.com")).unwrap().attack_since.is_some());
     assert_eq!(reason(*during.last().unwrap()), "attack");
 
-    // limits are a quarter: 62 of the 250 burst, then throttled
+    // an unproven client is challenged thirty times, then banned
     let now = sim.at(711_000);
     let a = ip("192.0.2.77");
-    let allowed = (0..300).take_while(|_| !matches!(s.check(&get(a), now), Decision::Throttle { .. })).count();
-    assert_eq!(allowed, 62);
+    let challenged = (0..300).take_while(|_| matches!(s.check(&get(a), now), Decision::Challenge { .. })).count();
+    assert_eq!(challenged, 30);
+    assert_eq!(reason(s.check(&get(a), now)), "banned");
     // a verified client is let through, not challenged
     let b = ip("192.0.2.78");
     assert!(s.check(&Request { verified: true, ..get(b) }, now).is_allow());
@@ -405,6 +407,67 @@ fn attack_mode_tightens_and_challenges() {
     assert!(after.last().unwrap().is_allow());
     let st = s.status(Some("example.com")).unwrap();
     assert!(st.baseline < 25.0, "the attack leaked into the baseline: {st:?}");
+}
+
+#[test]
+fn during_an_attack_whoever_keeps_being_refused_is_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(3);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    let (hammers, waits, proven) = (ip("192.0.2.90"), ip("192.0.2.91"), ip("192.0.2.92"));
+
+    // ten requests a second, under its own limit, and never an answer to the check
+    let mut banned_after = None;
+    for tenth in 0..200u64 {
+        let now = sim.at(711_000 + tenth * 100);
+        match s.check(&get(hammers), now) {
+            Decision::Challenge { .. } => {}
+            Decision::Drop { reason } => {
+                assert_eq!(reason, Reason::Banned);
+                banned_after = Some(tenth / 10);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+        // the same pace from a client that has passed the check
+        assert!(s.check(&Request { verified: true, ..get(proven) }, now).is_allow());
+    }
+    // thirty refusals of patience
+    assert_eq!(banned_after, Some(3));
+    assert!(s.client_status(hammers, sim.at(720_000)).banned_for.is_some());
+
+    // someone who looks at the check page now and then is never struck
+    for third in 0..40u64 {
+        assert!(matches!(s.check(&get(waits), sim.at(711_000 + third * 3000)), Decision::Challenge { .. }));
+    }
+    assert_eq!(s.client_status(waits, sim.at(831_000)).strikes, 0);
+}
+
+#[test]
+fn during_an_attack_a_short_burst_over_the_address_limit_is_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut rng = Lcg(5);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+
+    // 166 requests in two seconds, then on to the next address
+    let burst = ip("192.0.2.93");
+    let answered = (0..166u64)
+        .take_while(|i| !matches!(s.check(&get(burst), sim.at(711_000 + i * 12)), Decision::Drop { .. }))
+        .count();
+    assert!(answered < 60, "{answered}");
+    assert!(s.client_status(burst, sim.at(712_000)).banned_for.is_some());
+
+    // one that has passed the check keeps the ordinary limit and its strikes
+    let proven = ip("192.0.2.94");
+    for i in 0..166u64 {
+        assert!(!matches!(s.check(&Request { verified: true, ..get(proven) }, sim.at(711_000 + i * 12)), Decision::Drop { .. }));
+    }
 }
 
 #[test]
@@ -628,6 +691,29 @@ fn count(ds: &[Decision], r: &str) -> usize {
 }
 
 #[test]
+fn a_program_carrying_what_the_flood_is_throttled_by_is_banned_sooner() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    let mut rng = Lcg(11);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    mixed(&s, &sim, 600, 30, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+
+    // one refusal every two seconds each, with the botnet's TLS stack
+    let flagged = |ip, page| Request { ja4: Some("t13d1011h2_botnet000000_000000000000"), page, ..get(ip) };
+    let refusals_until_banned = |ip, page| {
+        (0..60u64)
+            .take_while(|i| !matches!(s.check(&flagged(ip, page), sim.at(630_000 + i * 2000)), Decision::Drop { reason: Reason::Banned }))
+            .count()
+    };
+    // a program, which cannot be shown the challenge, at its fifth
+    assert_eq!(refusals_until_banned(ip("192.0.2.150"), false), 5);
+    // a page, which a person may yet answer, keeps the patience of thirty
+    assert!(refusals_until_banned(ip("192.0.2.151"), true) >= 30);
+}
+
+#[test]
 fn botnet_sharing_a_fingerprint_is_throttled_by_it() {
     let sim = Sim::new();
     let s = sim.shield(ShieldConfig::default());
@@ -657,7 +743,7 @@ fn botnet_sharing_a_fingerprint_is_throttled_by_it() {
 
     // the last 30 seconds: bots throttled by fingerprint, the crowd only challenged
     let late_bots = &bots[bots.len() / 2..];
-    let throttled = count(late_bots, "attack-ja4");
+    let throttled = count(late_bots, "attack-ja4") + count(late_bots, "banned");
     assert!(
         throttled * 100 >= late_bots.len() * 95,
         "{throttled} of {} bot requests throttled",
@@ -1036,24 +1122,132 @@ fn bans_made_here_are_shared_and_bans_from_elsewhere_are_not() {
 
     s.take_ban_changes();
     let remote = SharedBan { addr: v4(3), network: false, secs: 120 };
-    assert!(s.impose_shared(remote, sim.at(banned_at)));
+    assert!(s.impose_shared(remote, sim.at(banned_at), 7));
     assert_eq!(reason(s.check(&get(v4(3)), sim.at(banned_at + 1000))), "banned");
     assert!(s.take_shared_bans().is_empty(), "a peer's ban is not sent back out");
     assert_eq!(s.take_ban_changes(), [BanChange::Imposed { addr: v4(3), prefix: 32, secs: 120 }], "but the firewall applies it");
+
+    let listed = s.bans(sim.at(banned_at));
+    let of = |addr| listed.iter().find(|b| b.addr == addr && !b.network).unwrap();
+    assert_eq!(of(v4(3)).why, Why::Fleet(7));
+    assert_eq!(of(v4(3)).left, Duration::from_secs(120));
+    assert!(matches!(of(v4(1)).why, Why::Strikes(_) | Why::Manual));
+    assert!(listed.windows(2).all(|w| w[0].left >= w[1].left), "longest left first");
+    s.unban(v4(3), false);
+    assert!(!s.bans(sim.at(banned_at)).iter().any(|b| b.addr == v4(3)));
 }
 
 #[test]
 fn a_shared_ban_is_bounded() {
     let sim = Sim::new();
-    let mut cfg = ShieldConfig::default();
-    cfg.allow = vec!["10.0.0.0/8".into()];
-    let s = sim.shield(cfg);
+    let s = sim.shield(ShieldConfig { allow: vec!["10.0.0.0/8".into()], ..Default::default() });
     let ban = |addr: &str, secs| SharedBan { addr: ip(addr), network: false, secs };
-    assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0)), "never the allow list");
-    assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0)));
-    assert!(s.impose_shared(ban("192.0.2.9", u32::MAX), sim.at(0)));
+    assert!(!s.impose_shared(ban("10.1.2.3", 60), sim.at(0), 7), "never the allow list");
+    assert!(!s.impose_shared(ban("192.0.2.9", 0), sim.at(0), 7));
+    assert!(s.impose_shared(ban("192.0.2.9", u32::MAX), sim.at(0), 7));
     let held = s.active_bans(sim.at(0));
     assert_eq!(held, [ban("192.0.2.9", 6 * 3600)], "no longer than the longest ban here");
-    assert!(!s.impose_shared(ban("192.0.2.9", 60), sim.at(1000)), "a shorter ban does not shorten it");
+    assert!(!s.impose_shared(ban("192.0.2.9", 60), sim.at(1000), 7), "a shorter ban does not shorten it");
     assert!(s.active_bans(sim.at(6 * 3600 * 1000)).is_empty());
+}
+
+#[test]
+fn the_challenge_in_an_attack_and_the_cache_guard_can_be_turned_off() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.attack.challenge = false;
+    cfg.cache_misses.enabled = false;
+    let s = sim.shield(cfg);
+    let mut rng = Lcg(5);
+    steady(&s, &sim, 0, 700, 20, &mut rng);
+    let during = steady(&s, &sim, 700, 10, 400, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+    assert!(!during.iter().any(|d| matches!(d, Decision::Challenge { .. })));
+    for n in 0..1000 {
+        assert_eq!(s.check_miss(&miss(v4(100 + n % 3), true, false), sim.at(711_000)), Decision::Allow);
+    }
+}
+
+/// New connections from `addrs` different addresses, spread evenly over one second each.
+fn connections(s: &Shield, sim: &Sim, from_s: u64, secs: u64, per_sec: u32, first: u32) {
+    for sec in from_s..from_s + secs {
+        for n in 0..per_sec {
+            s.should_accept(v4(first + n), sim.at(sec * 1000 + u64::from(n) * 1000 / u64::from(per_sec)));
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+}
+
+#[test]
+fn a_handshake_flood_without_requests_is_an_attack_and_its_addresses_are_banned() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let first = 0x0a00_0000;
+    connections(&s, &sim, 0, 700, 20, first);
+    assert!(!s.connection_status().under_attack);
+    // what a browser opening a connection ahead of time looks like: nothing
+    let visitor = v4(first + 1);
+    for n in 0..10 {
+        assert!(s.empty_connection(visitor, sim.at(700_000 + n)).is_allow());
+    }
+    // 3000 addresses, one connection a second each, well within their own
+    // limit, and not one request: nothing for the request side to see
+    let bots = 0xc000_0000;
+    connections(&s, &sim, 700, 10, 3000, bots);
+    assert!(s.connection_status().under_attack);
+    assert!(!s.under_attack(None));
+    // each of them closes its connections empty, and is banned for it
+    let bot = v4(bots + 7);
+    let decisions: Vec<Decision> = (0..5).map(|n| s.empty_connection(bot, sim.at(710_000 + n * 1000))).collect();
+    assert_eq!(decisions.last(), Some(&Decision::Drop { reason: Reason::Banned }), "{decisions:?}");
+    assert!(!s.should_accept(bot, sim.at(715_000)));
+    // the visitor, with a couple of its own, is not
+    s.empty_connection(visitor, sim.at(715_000));
+    assert!(s.should_accept(visitor, sim.at(715_000)));
+    // the flood stops; so does the attack
+    connections(&s, &sim, 710, 120, 20, first);
+    assert!(!s.connection_status().under_attack);
+    assert!(s.empty_connection(v4(first + 2), sim.at(831_000)).is_allow());
+}
+
+#[test]
+fn a_banned_network_keeps_its_connection_limit() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.connections.per_network = Rate::new(50.0, 50.0);
+    let s = sim.shield(cfg);
+    s.ban(ip("198.51.100.1"), true, None, sim.at(0));
+    // 200 addresses, one connection each
+    let accepted = (0..200).filter(|n| s.should_accept(ip(&format!("198.51.100.{}", 2 + n)), sim.at(1000))).count();
+    assert_eq!(accepted, 50);
+    // and nobody in it was struck for the others
+    assert!(s.client_status(ip("198.51.100.7"), sim.at(1000)).banned_for.is_none());
+}
+
+#[test]
+fn live_bans_outlast_expired_ones_in_a_full_table() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.capacity.bans = 1000;
+    let s = sim.shield(cfg);
+    // a first wave, banned for a minute and knocking all that time
+    let first: Vec<IpAddr> = (0..900).map(|n| v4(0x0a00_0000 + n)).collect();
+    for a in &first {
+        s.ban(*a, false, Some(Duration::from_secs(60)), sim.at(0));
+    }
+    for t in 0..10 {
+        for a in &first {
+            s.should_accept(*a, sim.at(t * 1000));
+        }
+    }
+    // its bans run out, and stay on record; a second wave comes
+    let second: Vec<IpAddr> = (0..900).map(|n| v4(0xc000_0000 + n)).collect();
+    for a in &second {
+        s.ban(*a, false, Some(Duration::from_secs(3600)), sim.at(61_000));
+    }
+    // all but what quick_cache's shards, each with its share of the room and
+    // seeded at random, round off: 857 to 891 kept over 60 runs (kept for the
+    // record, the first wave's took one in five of them)
+    let held = second.iter().filter(|a| !s.should_accept(**a, sim.at(62_000))).count();
+    assert!(held >= 820, "{held} of 900 bans in force kept");
 }

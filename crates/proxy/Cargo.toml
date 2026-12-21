@@ -9,13 +9,17 @@ name = "waf-proxy"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = "0.3"
+schemars = "1"
 waf-ratelimit = { path = "../ratelimit" }
 waf-rules = { path = "../rules" }
 waf-security = { path = "../security" }
 waf-shield = { path = "../shield" }
+waf-xdp = { path = "../xdp" }
 waf-stats = { path = "../stats" }
 waf-waap = { path = "../waap" }
 arc-swap = "1"
+quick_cache = "0.6"
 pingora = { version = "0.9", features = ["proxy", "lb", "boringssl", "connection_filter"] }
 async-trait = "0.1"
 waf-cache = { path = "../cache" }
@@ -32,10 +36,13 @@ env_logger = "0.11"
 boring = "5"
 bytes = "1"
 http = "1"
-flate2 = "1"
+form_urlencoded = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"
+
+[dev-dependencies]
+tempfile = "3"

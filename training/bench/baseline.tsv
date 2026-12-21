@@ -1,4 +1,4 @@
-attacks/cmdexe	286	230
+attacks/cmdexe	286	241
 attacks/deserialization	12	12
 attacks/injection-other	260	213
 attacks/log4shell	130	130
@@ -7,7 +7,7 @@ attacks/prototype-pollution	8	8
 attacks/sqli	312	309
 attacks/ssrf	286	286
 attacks/ssti	260	247
-attacks/traversal	312	311
+attacks/traversal	312	312
 attacks/xss	286	285
 attacks/xxe	14	14
 evasions/after-sensor-data	15	14

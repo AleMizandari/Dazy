@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+schemars = "1"
 aho-corasick = "1"
 # hashing only; the same BoringSSL build pingora links
 boring = "5"
@@ -13,6 +14,8 @@ chacha20poly1305 = "0.10"
 getrandom = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
+flate2 = "1"
+crc32fast = "1"
 log = "0.4"
 quick_cache = "0.6"
 redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
@@ -20,3 +23,5 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+arc-swap = "1"

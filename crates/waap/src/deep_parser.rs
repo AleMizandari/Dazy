@@ -67,6 +67,8 @@ const CONTINUE_PARSING: i32 = 1;
 /// How deep a value inside a value inside a value may go. Deeper ones are
 /// handed on as they are.
 const MAX_DEPTH: usize = 7;
+/// Items a `;` or `|` list is taken apart into, at most; a longer one is scanned whole.
+const MAX_SPLIT_ITEMS: usize = 100;
 
 const JSON_PARSER_NAME: &str = "jsonParser";
 const XML_PARSER_NAME: &str = "ParserXML";
@@ -141,6 +143,11 @@ pub trait ValueReceiver {
     /// it apart: what the document declares, and markup the parse splits up,
     /// show only here. Not in the original.
     fn on_markup(&mut self, _markup: &[u8], _context: &ValueContext) {}
+
+    /// A value just cut into the items of a list, as it was before: what is
+    /// written across the items, `x | whoami`, shows only here. Not in the
+    /// original.
+    fn on_list(&mut self, _list: &[u8], _context: &ValueContext) {}
 }
 
 /// One entry of the report of what a request is made of.
@@ -547,7 +554,7 @@ impl<'a> DeepParser<'a> {
             self.emit_full_key(crate::extra::SERIALIZED_OBJECT_MARKER, flags, parser_depth, out);
         }
 
-        if at.body && v.len() < 32 && k.eq_ignore_ascii_case(b"temperature") && TEMPERATURE_VALUE.has_match(v) {
+        if at.body && v.len() < 32 && k.eq_ignore_ascii_case(b"temperature") && TEMPERATURE_VALUE.has_sure_match(v) {
             self.temperature_detected = true;
         }
 
@@ -784,6 +791,7 @@ impl<'a> DeepParser<'a> {
         if !split {
             return CONTINUE_PARSING;
         }
+        out.on_list(cur_val, &self.context());
         if base64_param_found {
             self.key.pop(false);
         }
@@ -1000,14 +1008,14 @@ impl<'a> DeepParser<'a> {
         } else if at.body && is_gzipped(cur_val) {
             self.add_parser(Box::new(ParserGzip::new(child)));
             offset = Some(0);
-        } else if !cur_val.is_empty() && signatures.php_serialize_identifier.has_match(cur_val) {
+        } else if !cur_val.is_empty() && signatures.php_serialize_identifier.has_sure_match(cur_val) {
             self.add_parser(Box::new(ParserPhpSerialized::new(child)));
             offset = Some(0);
         } else if is_potential_gql_query && !cur_val.is_empty() && !validate_json(cur_val) {
             self.add_parser(Box::new(ParserGql::new(child)));
             offset = Some(0);
         } else if cur_val.first().is_some_and(|&c| c == b'[' || c == b'{') {
-            if signatures.confluence_macro.has_match(cur_val) {
+            if signatures.confluence_macro.has_sure_match(cur_val) {
                 self.add_parser(Box::new(ParserConfluence::new(child)));
                 offset = Some(0);
             } else if is_valid_json(cur_val) {
@@ -1130,7 +1138,11 @@ impl<'a> DeepParser<'a> {
     /// name `key_prefix`. Returns whether there was anything to cut.
     fn split_by_regex(&mut self, val: &[u8], re: &Single, key_prefix: &'static str, parser_depth: usize, out: &mut dyn ValueReceiver) -> bool {
         let mut matches = Vec::new();
-        re.find_all(val, &mut matches, usize::MAX);
+        // A list longer than any a client sends is scanned whole: piece by
+        // piece, a value of `a;a;a;...` would cost one scan per byte pair.
+        if !re.find_all(val, &mut matches, MAX_SPLIT_ITEMS + 1).is_ok_and(|count| count <= MAX_SPLIT_ITEMS) {
+            return false;
+        }
 
         let mut split_done = false;
         let mut split_index = 0;
@@ -1553,6 +1565,11 @@ mod tests {
         );
         // an empty item counts: what follows it is not the first
         assert_eq!(query(&signatures, b"q=|ls"), [item("pipe", "ls", Some("pipe"))]);
+        // a list longer than any client sends is one value, scanned whole
+        let long = format!("q={}", "a|".repeat(MAX_SPLIT_ITEMS + 1));
+        let seen = query(&signatures, long.as_bytes());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].value, "a|".repeat(MAX_SPLIT_ITEMS + 1));
 
         // the items of a list are not in the report of the request, the list is
         let mut deep_parser = new_parser(&signatures, ContentType::Unknown);
@@ -1664,7 +1681,7 @@ mod tests {
     #[test]
     fn learned_types_choose_the_parser() {
         let Some(signatures) = signatures() else { return };
-        if !signatures.params_type.get("comma_delimiter").is_some_and(|re| re.has_match(b"1,2,3")) {
+        if !signatures.params_type.get("comma_delimiter").is_some_and(|re| re.has_sure_match(b"1,2,3")) {
             return;
         }
         let learned = Learned("comma_delimiter");

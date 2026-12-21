@@ -36,12 +36,17 @@ Matched rule ids are recorded in the event log and sent to the origin in
 
 - **The request:** host, method, URI, path, query, headers, cookies,
   user agent, referer, HTTPS or not.
-- **The client:** `bot.score`, `bot.class`, `tls.ja3`, `tls.ja4`,
+- **The client:** `bot.score`, `bot.class`, `bot.name`, `bot.category`,
+  `bot.verified` (see [Verified bots](bot-detection.md#verified-bots)), `tls.ja3`, `tls.ja4`,
   `tls.client.kind`, `tls.client.name`, `http2.fingerprint`, `sensor.status`,
   `sensor.findings`, `behaviour.findings`.
 - **The address:** `ip.src` and the [reputation](ip-reputation.md) fields.
 - **Content inspection:** `waf.score` and `waf.threat` (`none`, `low`,
   `medium`, `high`).
+
+`waf-proxy --schema` prints every field with what it holds, every operator,
+function and action, and every shared setting, as JSON: what the dashboard
+builds its forms from.
 
 Rules read the path in its normal form, and the host in lower case: `//login`,
 `/./login`, `/%6cogin` and `/a/../login` are all `/login` to a rule, as they

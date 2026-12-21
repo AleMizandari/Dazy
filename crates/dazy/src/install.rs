@@ -2,7 +2,7 @@
 
 use crate::release::{self, Release};
 use crate::slot::Slot;
-use crate::{cmd, doctor, paths, service, setup, tune};
+use crate::{cmd, doctor, paths, service, setup, shared, tune};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -86,11 +86,13 @@ pub fn install(source: &Path) -> Result<(), String> {
     tune::apply()?;
     step("Starting");
     let before = serving_release();
+    shared::localize_config()?;
     serve(&release)?;
     if let Some(before) = before.filter(|before| *before != release) {
         before.link(Path::new(paths::PREVIOUS))?;
     }
     install_cli(&release)?;
+    service::start_agent()?;
     release::prune(&kept());
     println!("Dazy {} is serving.", release.id);
     if first_configuration {
@@ -101,6 +103,7 @@ pub fn install(source: &Path) -> Result<(), String> {
 
 pub fn reload() -> Result<(), String> {
     let release = serving_release().ok_or("Dazy is not running: `dazy install` starts it")?;
+    shared::localize_config()?;
     serve(&release)?;
     println!("Dazy {} is serving the new configuration.", release.id);
     Ok(())
@@ -121,7 +124,7 @@ pub fn uninstall(purge: bool) -> Result<(), String> {
     crate::fleet::leave_quietly();
     service::remove_units()?;
     tune::undo()?;
-    let mut removed = vec![paths::ROOT, paths::CLI, paths::RUN, crate::fleet::DIR];
+    let mut removed = vec![paths::ROOT, paths::CLI, paths::RUN, crate::fleet::DIR, paths::CONTROL, paths::SHARED];
     if purge {
         removed.extend([paths::ETC, paths::STATE, paths::CACHE]);
     }

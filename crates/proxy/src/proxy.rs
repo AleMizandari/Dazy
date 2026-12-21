@@ -1,9 +1,10 @@
 use crate::actions::{Action, Policy};
 use crate::balancer::Balancer;
 use crate::config::{ApiScope, Limits, UpstreamDefaults};
-use crate::hostmap::{strip_port, HostMap};
+use crate::hostmap::strip_port;
 use crate::inject::{self, Csp, Injector};
-use crate::tls::Connection;
+use crate::h2_capture::Admitted;
+use crate::tls::{Closer, Connection};
 use crate::uploads::{Refused, Upload, Uploads};
 use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
 use arc_swap::ArcSwap;
@@ -16,10 +17,11 @@ use pingora::protocols::ALPN;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
-use pingora_cache::key::HashBinary;
+use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::lock::CacheKeyLockImpl;
 use pingora_cache::{CacheKey, CacheMeta, CachePhase, RespCacheable};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
 use waf_rules::{Facts, Flow, IpFacts};
@@ -27,39 +29,57 @@ use waf_security::behaviour::{self, Behaviour, Kind};
 use waf_security::bot::{self, Verdict};
 use waf_security::challenge::{GateRequest, Mode};
 use waf_security::ipintel::{flag, IpInfo, IpIntel};
+use waf_security::packed::Packed;
 use waf_security::sensor::{Assessment, Sensor, ServerView, COOKIE_NAME, MAX_REPORT_BYTES};
 use waf_security::tls_fingerprint::ClientInfo;
+use waf_security::verified_bots::{Bot as NamedBot, Verification, VerifiedBots};
 use waf_shield::{Decision as ShieldDecision, Reason, Request as ShieldRequest, Shield};
 use waf_stats::Stats;
 
 pub struct Site {
-    /// Its first host name.
+    /// Its name: its first host unless it has one.
     pub name: String,
-    pub lb: Balancer,
+    pub lb: Arc<Balancer>,
     pub upstream_tls: bool,
     pub upstream_sni: String,
     pub force_https: bool,
     pub api: ApiScope,
     /// Content inspection mode for this site, if it differs from the global one.
     pub waap: Option<WaapMode>,
+    /// Protection paused: no rules, bot checks or content inspection.
+    pub paused: bool,
+    /// The browser sensor goes into its pages.
+    pub sensor: bool,
+    /// Its origins' timeouts and checks.
+    pub upstream: UpstreamDefaults,
     pub cache: waf_cache::SiteCache,
     pub compression: waf_cache::Compression,
+    /// The dashboard's own site, and who may reach it which way.
+    pub dashboard: Option<DashboardAccess>,
+}
+
+/// Who may reach the dashboard on the public listeners, and on
+/// `dashboard_listen`; `None`: not that way. An empty list lets anyone.
+pub struct DashboardAccess {
+    pub public: Option<waf_shield::AllowList>,
+    pub private: Option<waf_shield::AllowList>,
 }
 
 pub struct WafProxy {
-    pub sites: HostMap<Arc<Site>>,
-    pub default_site: Option<Arc<Site>>,
+    /// The sites, swapped as a whole when they change.
+    pub routes: crate::routes::Live,
     pub limits: Limits,
     pub upstream: UpstreamDefaults,
     pub access_log: bool,
     pub ip_intel: Option<Arc<IpIntel>>,
     /// Swapped as a whole when the rules file changes.
-    pub policy: Option<Arc<ArcSwap<Policy>>>,
+    pub policy: Arc<ArcSwap<Policy>>,
     pub sensor: Option<Arc<Sensor>>,
     /// The first line: floods are turned away here, before anything costly runs.
     pub shield: Option<Arc<Shield>>,
     /// Remembers what each client does across its requests.
     pub behaviour: Option<Arc<Behaviour>>,
+    pub verified_bots: Option<&'static VerifiedBots>,
     pub waap: Option<&'static Waap>,
     pub limiter: Arc<RateLimiter>,
     pub cache: Option<Cache>,
@@ -67,13 +87,66 @@ pub struct WafProxy {
     pub events: Option<Arc<waf_events::Events>>,
     /// Request bodies on their way in: how many, and how much is held.
     pub uploads: Arc<Uploads>,
+    /// This server's `dashboard_listen`, where the dashboard alone is served.
+    pub private_listen: Option<std::net::SocketAddr>,
+    /// Where ACME challenge files are answered from (`acme_webroot`).
+    pub acme_webroot: Option<std::path::PathBuf>,
+    /// Requests the dashboard's agent is answering.
+    pub agent: AgentSlots,
+}
+
+/// Requests waiting on the dashboard's agent at once, per server. Past them a
+/// flood is answered 503 here, instead of queueing at the agent until
+/// everyone's requests time out.
+const AGENT_AT_ONCE: usize = 256;
+
+#[derive(Default)]
+pub struct AgentSlots(Arc<AtomicUsize>);
+
+/// One of them, given back when its request ends.
+pub struct AgentSlot(Arc<AtomicUsize>);
+
+impl AgentSlots {
+    fn take(&self) -> Option<AgentSlot> {
+        if self.0.fetch_add(1, Ordering::Relaxed) >= AGENT_AT_ONCE {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(AgentSlot(self.0.clone()))
+    }
+}
+
+impl Drop for AgentSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The response cache, as the proxy uses it.
+/// 32 shards of uncacheable addresses, each kept as a 16-byte hash.
+pub type Predictor = pingora_cache::predictor::Predictor<32>;
+
+/// Whether the sensor's script went into the copy cached at an address.
+pub type TaggedPages = quick_cache::sync::Cache<u128, bool>;
+
+/// On a page from the origin with the script put in, so that a copy served
+/// from the cache is known to have it. Never sent to visitors.
+const TAGGED: &str = "x-waf-tagged";
+
+fn tagged_key(session: &Session) -> u128 {
+    u128::from_be_bytes(session.cache.cache_key().primary_bin())
+}
+
 pub struct Cache {
     pub store: &'static waf_cache::Store,
     /// Lets one request fetch a missing object while others for it wait.
     pub lock: &'static CacheKeyLockImpl,
+    /// Addresses whose last response could not be kept: their next request
+    /// goes past the cache, and past the lock, until one can be.
+    pub predictor: &'static Predictor,
+    /// Which cached pages have the script in them: a page without a `</head>`
+    /// does not, and one not known to is not counted as having been tagged.
+    pub tagged: &'static TaggedPages,
     /// Larger responses are not kept.
     pub max_object: usize,
     /// Sites whose requests go past the cache for now.
@@ -82,7 +155,18 @@ pub struct Cache {
 
 #[derive(Default)]
 pub struct Ctx {
+    /// Set once the request may go on to its site.
     site: Option<Arc<Site>>,
+    /// The site its host names, from the start: whose rules it meets.
+    routed: Option<Arc<Site>>,
+    /// The rules leave the request alone: it is for the dashboard, or for a
+    /// site whose protection is paused.
+    unruled: bool,
+    /// The dashboard's request came in on `dashboard_listen`, else on the
+    /// public listeners; `None` for every other request.
+    dashboard_way: Option<&'static str>,
+    /// Held while the dashboard's agent answers this request.
+    agent_slot: Option<AgentSlot>,
     /// What a `cache` rule said about this request.
     cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
@@ -93,6 +177,8 @@ pub struct Ctx {
     /// The client carries a challenge pass.
     has_pass: bool,
     bot: Option<Verdict>,
+    /// The bot the User-Agent names, and whether its address was checked to be its own.
+    named_bot: Option<(&'static NamedBot, Verification)>,
     /// This request as the client's behaviour record took it.
     behaviour: Option<behaviour::Observed>,
     /// The two layers behind `bot`, e.g. "tls-mismatch,datacenter".
@@ -117,8 +203,6 @@ pub struct Ctx {
     injector: Option<Injector>,
     /// Compresses the response from the origin, before it is cached.
     encoder: Option<waf_cache::compress::Encoder>,
-    /// Compresses a page the sensor goes into, after the script is in.
-    page_encoder: Option<waf_cache::compress::Encoder>,
     /// The worst thing content inspection found in this request.
     waf: Option<WaapVerdict>,
     /// Refuse the request if its body turns out to be an attack.
@@ -235,12 +319,8 @@ fn accepts_gzip(session: &Session) -> bool {
         .is_some_and(|v| v.contains("gzip"))
 }
 
-fn gzip(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 2), flate2::Compression::new(3));
-    encoder.write_all(data).expect("writing to memory");
-    encoder.finish().expect("writing to memory")
-}
+/// The challenge page with its fixed text compressed once.
+static CHALLENGE_PAGE: LazyLock<Packed> = LazyLock::new(|| Packed::new(waf_security::challenge::Page::fixed()));
 
 impl WafProxy {
     /// Serves the sensor script, or takes in one of its reports.
@@ -315,9 +395,9 @@ impl WafProxy {
         }
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(script.as_bytes())
+            script.gzip()
         } else {
-            script.into_bytes()
+            script.text().into_bytes()
         };
         respond(session, 200, &headers, body.into()).await
     }
@@ -352,9 +432,9 @@ impl WafProxy {
         ];
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(script.as_bytes())
+            script.gzip()
         } else {
-            script.into_bytes()
+            script.text().into_bytes()
         };
         respond(session, 200, &headers, body.into()).await
     }
@@ -390,7 +470,7 @@ impl WafProxy {
             }
         };
         let visitor = checks.visitor_key(client, &sid);
-        let (page, id) = if checks.locked(visitor) {
+        let page = if checks.locked(visitor) {
             ctx.action = Some("challenge-denied");
             checks.page(&host, client_ip, None)
         } else {
@@ -398,13 +478,13 @@ impl WafProxy {
             let link = format!("{}?g={}", inject::CHECK_PATH, checks.script_link(&sid, GateRequest { client, visitor, score, mode }));
             checks.page(&host, client_ip, Some(&link))
         };
-        ctx.challenge_id = Some(id);
         let body = if accepts_gzip(session) {
             headers.push((http::header::CONTENT_ENCODING, "gzip".to_string()));
-            gzip(page.as_bytes())
+            CHALLENGE_PAGE.gzip(&page.values.iter().map(String::as_str).collect::<Vec<_>>())
         } else {
-            page.into_bytes()
+            page.html().into_bytes()
         };
+        ctx.challenge_id = Some(page.id);
         // 403, so a script does not mistake this page for the one it asked for
         respond(session, 403, &headers, body.into()).await
     }
@@ -423,12 +503,13 @@ impl WafProxy {
                 // what is kept in memory for one address, and for all, has a limit
                 if let Some(Err(refused)) = ctx.upload.as_mut().map(|upload| upload.hold(chunk.len())) {
                     ctx.action = Some("upload-limit");
-                    let status = if refused == Refused::Address { 429 } else { 503 };
+                    let status = self.upload_refused(session, ctx, refused);
                     return Error::e_explain(ErrorType::HTTPStatus(status), "too much request body held for inspection");
                 }
                 held.extend_from_slice(&chunk);
             }
-            let full = held.len() >= waap.max_body_bytes;
+            let site = waap.of(&ctx.waf_site);
+            let full = held.len() >= site.max_body_bytes;
             if !end_of_stream && !full {
                 ctx.waf_body = Some(held);
                 // an empty piece means "nothing yet"; no piece at all would end the body
@@ -442,16 +523,16 @@ impl WafProxy {
             if held.is_empty() {
                 return Ok(());
             }
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Block {
+            if full && !end_of_stream && site.beyond_limit == BeyondLimit::Block {
                 ctx.action = Some("waf-too-large");
                 return Error::e_explain(ErrorType::HTTPStatus(413), "request body larger than content inspection allows");
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
-            if full && !end_of_stream && waap.beyond_limit == BeyondLimit::Scan {
+            if full && !end_of_stream && site.beyond_limit == BeyondLimit::Scan {
                 // Too large to hold back whole: read as a stream from here on,
                 // each piece forwarded once it has been read
-                let mut stream = waap.body_stream(req.uri.path(), content_type);
+                let mut stream = waap.body_stream(&ctx.waf_site, req.uri.path(), content_type);
                 let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
                     let complete = stream.push(&held, deadline);
                     (stream.worst(), complete)
@@ -500,9 +581,27 @@ impl WafProxy {
 
     /// A strike for the client whose request body came too slowly or stopped.
     fn slow_body(&self, session: &Session, ctx: &mut Ctx) {
-        ctx.shield = Some(Reason::SlowBody.as_str());
+        self.strike(session, ctx, Reason::SlowBody);
+    }
+
+    fn strike(&self, session: &Session, ctx: &mut Ctx, reason: Reason) {
+        ctx.shield = Some(reason.as_str());
         if let (Some(shield), Some(ip)) = (&self.shield, session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip())) {
-            shield.strike(ip, Reason::SlowBody, Instant::now());
+            shield.strike(ip, reason, Instant::now());
+        }
+    }
+
+    /// The status for an upload, or more of its body, not taken on. An address
+    /// over its own cap gets a strike; one whose network or everyone is over
+    /// theirs may be a bystander, and does not.
+    fn upload_refused(&self, session: &Session, ctx: &mut Ctx, refused: Refused) -> u16 {
+        match refused {
+            Refused::Address => {
+                self.strike(session, ctx, Reason::Uploads);
+                429
+            }
+            Refused::Network => 429,
+            Refused::Everyone => 503,
         }
     }
 
@@ -524,7 +623,7 @@ impl WafProxy {
             Err(refused) => {
                 ctx.action = Some("upload-limit");
                 count_refusal(session);
-                let status = if refused == Refused::Address { 429 } else { 503 };
+                let status = self.upload_refused(session, ctx, refused);
                 respond(session, status, &[(http::header::RETRY_AFTER, "5".to_string())], Bytes::from_static(b"Too many uploads under way\n")).await?;
                 Ok(false)
             }
@@ -535,7 +634,7 @@ impl WafProxy {
     fn count(&self, session: &Session, ctx: &Ctx, stats: &Stats) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let tls = is_tls(session);
         let behaviour = ctx
@@ -568,6 +667,8 @@ impl WafProxy {
             user_agent: req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or(""),
             visitor: visitor(ctx),
             bot: ctx.bot.map_or("", |b| b.class),
+            bot_name: ctx.named_bot.map_or("", |(named, _)| named.name.as_str()),
+            bot_category: ctx.named_bot.map_or("", |(named, _)| named.category),
             action: ctx.action.unwrap_or("passed"),
             shield: ctx.shield.unwrap_or(""),
             rules: &ctx.matched_rules,
@@ -577,6 +678,9 @@ impl WafProxy {
             cache: if self.cache.is_some() { cache_status(session, ctx) } else { "" },
             took: ctx.started.map(|at| at.elapsed()),
             origin: ctx.origin_took,
+            inspection: inspection(ctx),
+            found_in: ctx.waf.as_ref().map_or("", |w| w.location.as_str()),
+            bot_score: ctx.bot.map(|b| b.score),
         });
     }
 
@@ -584,7 +688,7 @@ impl WafProxy {
     fn record(&self, session: &Session, e: Option<&Error>, ctx: &Ctx, events: &waf_events::Events) {
         let req = session.req_header();
         let host = request_host(req).unwrap_or("");
-        let site = self.sites.get(host).or(self.default_site.as_ref());
+        let site = ctx.routed.as_ref();
         let info = client_info(session);
         let header = |name: http::HeaderName| req.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
         // put together only for the few requests that have them
@@ -624,6 +728,8 @@ impl WafProxy {
             visitor: visitor(ctx),
             bot_score: ctx.bot.map(|b| b.score),
             bot: ctx.bot.map_or("", |b| b.class),
+            bot_name: ctx.named_bot.map_or("", |(named, _)| named.name.as_str()),
+            bot_category: ctx.named_bot.map_or("", |(named, _)| named.category),
             signals: &ctx.signals,
             action: ctx.action.unwrap_or("passed"),
             shield: ctx.shield.unwrap_or(""),
@@ -665,7 +771,7 @@ impl WafProxy {
         let Some(found) = found else {
             return Ok(());
         };
-        let refuse = ctx.waf_prevent && waap.refuses(found.threat);
+        let refuse = ctx.waf_prevent && waap.of(&ctx.waf_site).refuses(found.threat);
         if ctx.waf.as_ref().is_none_or(|known| found.score > known.score) {
             ctx.waf = Some(found);
         }
@@ -710,10 +816,47 @@ impl WafProxy {
         Ok(())
     }
 
+    /// The dashboard's way in. Signing in costs the agent a password hash, so
+    /// a write through its API that carries neither a session nor a key must
+    /// come from a browser the sensor ran in (the sign-in page runs it), or one
+    /// that passed the check. Returns whether the request was answered here.
+    async fn dashboard_gate(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        let req = session.req_header();
+        let write = !matches!(req.method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS);
+        let signed_in = req.headers.contains_key(http::header::AUTHORIZATION)
+            || cookies(req).split(';').any(|c| c.trim().strip_prefix(crate::config::DASHBOARD_SESSION).is_some_and(|rest| rest.starts_with('=')));
+        if let (Some(sensor), true, true, false) = (&self.sensor, ctx.is_api, write, signed_in) {
+            let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+            let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
+            let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let ran = ctx.sid.as_deref().is_some_and(|sid| sensor.runs_in(sid, client_ip, ja4, user_agent));
+            if !(ctx.verified || ran) {
+                ctx.action = Some("dashboard-unproven");
+                let body = Bytes::from_static(b"{\"error\":\"This browser has not been checked yet: reload the page and try again.\"}");
+                respond(session, 403, &[(http::header::CONTENT_TYPE, "application/json".into())], body).await?;
+                return Ok(true);
+            }
+        }
+        match self.agent.take() {
+            Some(slot) => ctx.agent_slot = Some(slot),
+            None => {
+                ctx.action = Some("dashboard-busy");
+                let body = Bytes::from_static(b"{\"error\":\"The dashboard is busy: try again in a few seconds.\"}");
+                respond(session, 503, &[(http::header::CONTENT_TYPE, "application/json".into()), (http::header::RETRY_AFTER, "5".into())], body).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Runs the rules of one phase and returns what the first deciding rule
     /// decided. Rules that only count or log let the next rule run.
     fn run_rules(&self, session: &Session, ctx: &mut Ctx, phase: Phase) -> Option<Outcome> {
-        let policy = self.policy.as_ref()?.load();
+        if ctx.unruled {
+            return None;
+        }
+        let policy = self.policy.load();
+        let policy = policy.of(ctx.routed.as_ref().map(|s| s.name.as_str()));
         let wanted = |uses_waf: bool| if phase == Phase::Before { !uses_waf } else { uses_waf };
         if !policy.rules.rules().iter().any(|rule| wanted(rule.uses_waf)) {
             return None;
@@ -762,6 +905,10 @@ impl WafProxy {
             ip_info: ctx.ip.as_ref().map(ip_facts),
             bot_score: ctx.bot.map_or(0, |b| b.score),
             bot_class: ctx.bot.map_or("", |b| b.class),
+            bot_name: ctx.named_bot.map_or("", |(named, _)| named.name.as_str()),
+            bot_category: ctx.named_bot.map_or("", |(named, _)| named.category),
+            // by our own check, or by the provider's word for the address
+            bot_verified: ctx.bot == Some(bot::VERIFIED_BOT),
             ja3: tls.map_or("", |t| &t.ja3),
             ja4: tls.map_or("", |t| &t.ja4),
             tls_client_kind: tls.and_then(|t| t.known).map_or("unknown", |k| k.kind.name()),
@@ -824,9 +971,13 @@ impl WafProxy {
                     Flow::Continue
                 }
                 Action::RateLimit(rl) => {
-                    let key = rl.key(&self.limiter, &rule.id, &facts);
+                    let key = rl.key(&self.limiter, &policy.counters[index], &facts);
                     match self.limiter.check(key, &rl.limit) {
                         Decision::Allow => Flow::Continue,
+                        Decision::Limited { .. } if rl.log_only => {
+                            info!("rule {} would refuse: {} \"{} {}{}\" (log only)", rule.id, facts.ip, facts.method, facts.host, facts.uri);
+                            Flow::Continue
+                        }
                         Decision::Limited { retry_after } => {
                             outcome = Some(Outcome::Refuse("rate-limited", rl.status, String::new(), Some(retry_after)));
                             Flow::Stop
@@ -878,11 +1029,13 @@ impl WafProxy {
         let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok());
         let ja4 = client_info(session).map(|info| info.ja4.as_str());
         let verified = ctx.verified;
+        // where the challenge could be shown: see `act_on_shield`
+        let page = self.sensor.is_some() && is_page(req) && !ctx.is_api;
         let Some(ip) = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
             return Ok(false);
         };
         let decision = shield.check(
-            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified },
+            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified, page },
             std::time::Instant::now(),
         );
         let path = path.to_string();
@@ -946,8 +1099,30 @@ impl WafProxy {
         }
     }
 
-    /// Puts the sensor's script into a page, when the page lets it run.
-    fn inject(&self, session: &Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
+    /// The token of a request for an ACME challenge file, when such files are
+    /// answered here: a plain name, so nothing outside the folder is read.
+    fn acme_token<'r>(&self, req: &'r RequestHeader) -> Option<&'r str> {
+        self.acme_webroot.as_ref()?;
+        let token = req.uri.path().strip_prefix("/.well-known/acme-challenge/")?;
+        let plain = !token.is_empty() && token.len() <= 128 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        plain.then_some(token)
+    }
+
+    async fn acme_challenge(&self, session: &mut Session, ctx: &mut Ctx, token: &str) -> Result<()> {
+        ctx.action = Some("acme-challenge");
+        let Some(webroot) = &self.acme_webroot else {
+            return respond(session, 404, &[], Bytes::new()).await;
+        };
+        match std::fs::read(webroot.join(".well-known/acme-challenge").join(token)) {
+            Ok(answer) => respond(session, 200, &[(http::header::CONTENT_TYPE, "text/plain".to_string())], answer.into()).await,
+            Err(_) => respond(session, 404, &[], Bytes::new()).await,
+        }
+    }
+
+    /// Puts the sensor's script into a page from the origin, when the page lets
+    /// it run, before the page is compressed and cached: a copy served from the
+    /// cache has it already.
+    fn tag_page(resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
         let content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
         let is_html = content_type.trim_start().to_ascii_lowercase().starts_with("text/html");
         if resp.status != 200 || !is_html || resp.headers.contains_key(http::header::CONTENT_ENCODING) {
@@ -969,11 +1144,26 @@ impl WafProxy {
         if resp.version != http::Version::HTTP_10 {
             resp.insert_header(http::header::TRANSFER_ENCODING, "chunked")?;
         }
-        if let Some(cookie) = ctx.new_cookie.take() {
-            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
-        }
+        resp.insert_header(TAGGED, "1")?;
         Ok(())
     }
+
+    /// The visitor was given a page with the script in it: from the origin
+    /// now, or from the cache when that copy is known to have had it put in.
+    fn page_tagged(&self, session: &Session, ctx: &Ctx) {
+        if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
+            let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+            sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()), fetched_ahead(session.req_header()));
+        }
+    }
+}
+
+/// A page the browser fetched ahead of a navigation that may not come, and
+/// does not run until then. Prerendered pages do run, and are not among them.
+fn fetched_ahead(req: &RequestHeader) -> bool {
+    ["sec-purpose", "purpose", "x-moz"].iter().any(|name| {
+        req.headers.get(*name).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("prefetch") && !v.contains("prerender"))
+    })
 }
 
 /// Whole seconds, rounded up so the client does not retry a moment too early.
@@ -1034,6 +1224,22 @@ fn cache_status(session: &Session, ctx: &Ctx) -> &'static str {
     }
 }
 
+/// What became of content inspection: "inspected", or why not, or not fully.
+fn inspection(ctx: &Ctx) -> &'static str {
+    match ctx.action {
+        Some("waf-over-time") => return "over-time",
+        Some("waf-too-large") => return "too-large",
+        Some("waf-partly-read") => return "partly-read",
+        _ => {}
+    }
+    match ctx.waf_selection {
+        Some(Selection::Skip("budget")) => "busy",
+        Some(Selection::Refuse) => "busy-refused",
+        Some(selection) => selection.name(),
+        None => "",
+    }
+}
+
 /// Person or program, as far as the request showed: the sensor's word for a
 /// person at the keyboard, otherwise the bot score.
 fn visitor(ctx: &Ctx) -> &'static str {
@@ -1052,7 +1258,8 @@ fn visitor(ctx: &Ctx) -> &'static str {
 }
 
 /// The headers the proxy itself sets for the origin, lowercase.
-const OWN_HEADERS: [&str; 14] = [
+const OWN_HEADERS: [&str; 15] = [
+    "x-dazy-way",
     "x-forwarded-for",
     "x-real-ip",
     "x-forwarded-proto",
@@ -1177,19 +1384,28 @@ fn connection(session: &Session) -> Option<&Connection> {
     session.digest()?.ssl_digest.as_ref()?.extension.get()
 }
 
+/// The client's connection, with or without TLS.
+fn closer(session: &Session) -> Option<&Closer> {
+    let digest = session.digest()?;
+    match &digest.ssl_digest {
+        Some(ssl) => ssl.extension.get::<Connection>().map(Connection::closer),
+        None => digest.proxy_digest.as_ref()?.user_data.as_ref()?.downcast_ref::<Admitted>().map(|admitted| &admitted.0),
+    }
+}
+
 /// Ends the client's connection once this response is out, with every other
 /// request on it if it is HTTP/2.
 fn close_connection(session: &mut Session) {
     session.set_keepalive(None);
-    if let Some(c) = connection(session) {
-        c.close();
+    if let Some(closer) = closer(session) {
+        closer.close();
     }
 }
 
 /// Counts a refusal against the client's connection, and ends the connection
 /// once it has seen enough of them.
 fn count_refusal(session: &mut Session) {
-    if connection(session).is_some_and(Connection::refused) {
+    if closer(session).is_some_and(Closer::refused) {
         close_connection(session);
     }
 }
@@ -1216,18 +1432,46 @@ impl ProxyHttp for WafProxy {
             p if p >= 0.75 => Some(limits.keepalive_under_pressure_secs.min(limits.keepalive_timeout_secs)),
             _ => Some(limits.keepalive_timeout_secs),
         });
-        if let Some(connection) = connection(session) {
-            connection.request_began();
+        if let Some(closer) = closer(session) {
+            closer.request_began();
         }
 
         let req = session.req_header();
         let host = request_host(req).map(str::to_string);
         // Unknown hosts are refused further down, after the rules have seen them
-        let site = host
-            .as_deref()
-            .and_then(|h| self.sites.get(h))
-            .or(self.default_site.as_ref())
-            .cloned();
+        let routes = self.routes.load();
+        let site = host.as_deref().and_then(|h| routes.sites.get(h)).or(routes.default_site.as_ref()).cloned();
+        drop(routes);
+        ctx.routed = site.clone();
+        // `dashboard_listen` serves the dashboard and nothing else, and the
+        // public listeners serve it only while it is public
+        let local = session.server_addr().and_then(|a| a.as_inet()).copied();
+        let private = self.private_listen.is_some_and(|listen| local.is_some_and(|l| l.port() == listen.port() && (listen.ip().is_unspecified() || l.ip() == listen.ip())));
+        let access = site.as_ref().and_then(|s| s.dashboard.as_ref()).map(|d| if private { &d.private } else { &d.public });
+        match access {
+            None if private => {
+                session.respond_error(421).await?;
+                return Ok(true);
+            }
+            None => {}
+            Some(None) => {
+                session.respond_error(421).await?;
+                return Ok(true);
+            }
+            Some(Some(allow)) => {
+                let ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+                // the certificate authority checks from addresses of its own
+                if !allow.is_empty() && !ip.is_some_and(|ip| allow.has(ip)) && self.acme_token(session.req_header()).is_none() {
+                    session.respond_error(403).await?;
+                    return Ok(true);
+                }
+                ctx.unruled = true;
+                ctx.dashboard_way = Some(if private { "private" } else { "public" });
+            }
+        }
+        let paused = site.as_ref().is_some_and(|s| s.paused);
+        ctx.unruled |= paused;
+        let req = session.req_header();
         let is_api = site.as_ref().is_some_and(|s| s.api.covers(&waf_rules::normal::path(req.uri.path())));
 
         ctx.is_api = is_api;
@@ -1279,6 +1523,20 @@ impl ProxyHttp for WafProxy {
                     && ctx.sid.as_deref().is_some_and(|sid| sensor.vouches_for(sid, client_ip, ja4, user_agent) || (!page && sensor.runs_in(sid, client_ip, ja4, user_agent))));
         }
 
+        // A bot that names itself is checked to be the one it names. A verified
+        // one is spared what the shield does to unproven clients in an attack.
+        if let (Some(bots), Some(ip)) = (self.verified_bots, client_ip) {
+            if let Some(named) = user_agent.and_then(|ua| bots.identify(ua)) {
+                // a banned client is about to be dropped: no lookup is spent on it
+                let now = Instant::now();
+                let banned = self.shield.as_ref().is_some_and(|shield| shield.client_status(ip, now).banned_for.is_some());
+                let verification = bots.verify(named, ip, now, !banned).await;
+                verdict = bot::known_bot(verdict, verification);
+                ctx.verified |= verification == Verification::Verified;
+                ctx.named_bot = Some((named, verification));
+            }
+        }
+
         // 1. The shield: floods and abusive clients are turned away before
         //    anything else is spent on them.
         if let Some(shield) = &self.shield {
@@ -1287,13 +1545,17 @@ impl ProxyHttp for WafProxy {
                 return Ok(true);
             }
         }
+        if let Some(token) = self.acme_token(session.req_header()).map(str::to_string) {
+            self.acme_challenge(session, ctx, &token).await?;
+            return Ok(true);
+        }
         let req = session.req_header();
 
         // 2. Who the client is: its stack, its address, what its browser
         //    reported, how it behaved so far. Verified crawlers and API
         //    callers are programs by right: their behaviour is not recorded.
-        let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT));
-        if let (Some(behaviour), Some(site), Some(ip), false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot) {
+        let good_bot = ctx.ip.is_some_and(|ip| ip.has(flag::GOOD_BOT)) || ctx.named_bot.is_some_and(|(_, v)| v == Verification::Verified);
+        if let (Some(behaviour), Some(site), Some(ip), false, false, false) = (&self.behaviour, &site, client_ip, is_api, good_bot, paused) {
             let header = |name| req.headers.get(name).and_then(|v: &http::HeaderValue| v.to_str().ok());
             let path = req.uri.path();
             let request = behaviour::Request {
@@ -1325,6 +1587,10 @@ impl ProxyHttp for WafProxy {
         }
 
         ctx.signals.push_str(verdict.class);
+        if let Some((named, _)) = ctx.named_bot {
+            ctx.signals.push(',');
+            ctx.signals.push_str(&named.name);
+        }
         if let Some(ip) = &ctx.ip {
             ctx.signals.push(',');
             ctx.signals.push_str(bot::IpKind::of(ip).name());
@@ -1398,6 +1664,10 @@ impl ProxyHttp for WafProxy {
             return Ok(true);
         }
 
+        if ctx.dashboard_way.is_some() && self.dashboard_gate(session, ctx).await? {
+            return Ok(true);
+        }
+
         // 3. The rules that do not need content inspection: rate limits,
         //    bot and verification rules, blocks and allows.
         let outcome = self.run_rules(session, ctx, Phase::Before);
@@ -1423,7 +1693,7 @@ impl ProxyHttp for WafProxy {
         }
 
         // 5. Content inspection, for what got this far and is worth it.
-        let mode = self.waap.as_ref().map(|w| site.waap.unwrap_or(w.mode)).unwrap_or(WaapMode::Off);
+        let mode = self.waap.as_ref().filter(|_| !site.paused).map(|w| site.waap.unwrap_or(w.mode)).unwrap_or(WaapMode::Off);
         if let (Some(waap), true, None) = (&self.waap, mode != WaapMode::Off, ctx.waf_selection) {
             let under_attack = self.shield.as_ref().is_some_and(|s| s.under_attack(Some(&site.name)));
             let selection = waap.select(req, verdict.score, ctx.sensor.as_ref().is_some_and(|a| a.human_input), under_attack);
@@ -1434,13 +1704,19 @@ impl ProxyHttp for WafProxy {
                     ctx.waf_site = site.name.clone();
                     ctx.waf_source = client_ip.map(|ip| ip.to_canonical().to_string()).unwrap_or_default();
                     ctx.waf_sender = waap.source_identifiers.identify(&ctx.waf_source, req.headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
-                    ctx.waf_proxy_ip = req
-                        .headers
-                        .get("x-forwarded-for")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(waf_waap::source_id::proxy_address);
-                    ctx.waf = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
+                    ctx.waf_proxy_ip = waap.source_identifiers.proxy_address(&ctx.waf_source, req.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()));
+                    let (found, complete) = waap.inspect_head(&waf_origin(req, ctx, &cookies), headers.iter().copied());
+                    ctx.waf = found;
                     ctx.waf_prevent = mode == WaapMode::Prevent;
+                    if !complete {
+                        if ctx.waf_prevent && waap.time.when_exceeded == Exceeded::Refuse {
+                            ctx.action = Some("waf-over-time");
+                            count_refusal(session);
+                            respond(session, 431, &[], Bytes::from_static(b"Request headers take too long to inspect\n")).await?;
+                            return Ok(true);
+                        }
+                        ctx.action = Some("waf-partly-read");
+                    }
                     ctx.waf_body = Some(Vec::new());
                 }
                 Selection::Refuse => {
@@ -1459,7 +1735,7 @@ impl ProxyHttp for WafProxy {
                     return Ok(true);
                 }
                 if let (Some(found), true) = (&ctx.waf, ctx.waf_prevent) {
-                    if waap.refuses(found.threat) {
+                    if waap.of(&ctx.waf_site).refuses(found.threat) {
                         ctx.action = Some("waf-blocked");
                         let headers = [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string())];
                         respond(session, 403, &headers, Bytes::from_static(b"Request blocked\n")).await?;
@@ -1470,7 +1746,7 @@ impl ProxyHttp for WafProxy {
         }
         let req = session.req_header();
 
-        if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api) {
+        if let Some(sensor) = self.sensor.as_ref().filter(|_| !is_api && site.sensor && !site.paused) {
             let accept = req.headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
             if req.method == http::Method::GET && accept.contains("text/html") {
                 if ctx.sid.is_none() {
@@ -1483,8 +1759,8 @@ impl ProxyHttp for WafProxy {
         }
         // A copy kept in an encoding this visitor does not take (an origin
         // that ignored what it was asked for) is unpacked on the way out.
-        // Pages the sensor goes into are asked for uncompressed and
-        // compressed here after the script is in (`page_encoder`).
+        // Pages the sensor goes into are asked for uncompressed, and the
+        // script put in before they are compressed and cached (`tag_page`).
         let Session { downstream_session, downstream_modules_ctx, .. } = session;
         if let Some(compression) = downstream_modules_ctx.get_mut::<ResponseCompression>() {
             compression.adjust_decompression(true);
@@ -1508,7 +1784,7 @@ impl ProxyHttp for WafProxy {
             ctx.cache_bypass = Some("development");
             return Ok(());
         }
-        session.cache.enable(cache.store, None, None, Some(cache.lock), None);
+        session.cache.enable(cache.store, None, Some(cache.predictor), Some(cache.lock), None);
         session.cache.set_max_file_size_bytes(cache.max_object);
         Ok(())
     }
@@ -1573,20 +1849,22 @@ impl ProxyHttp for WafProxy {
     }
 
     fn cache_vary_filter(&self, meta: &CacheMeta, ctx: &mut Ctx, req: &RequestHeader) -> Option<HashBinary> {
-        // pages the sensor goes into are asked for uncompressed
-        waf_cache::policy::variance(meta, req, ctx.may_inject.then_some(""), &cache_rule(ctx).key)
+        waf_cache::policy::variance(meta, req, ctx.may_inject, &cache_rule(ctx).key)
     }
 
-    /// Compresses what the origin sent uncompressed, before it is cached.
+    /// Puts the sensor's script into pages and compresses what the origin
+    /// sent uncompressed, before it is cached.
     async fn upstream_response_filter(&self, session: &mut Session, resp: &mut ResponseHeader, ctx: &mut Ctx) -> Result<()> {
         ctx.origin_took = ctx.origin_started.map(|at| at.elapsed());
-        let Some(site) = &ctx.site else {
+        let Some(compressible) = ctx.site.as_ref().map(|site| waf_cache::compress::compressible(resp, &site.compression)) else {
             return Ok(());
         };
-        // pages the sensor may go into are compressed after it is in
-        if ctx.may_inject || !waf_cache::compress::compressible(resp, &site.compression) {
-            return Ok(());
+        if ctx.may_inject && session.req_header().method != http::Method::HEAD {
+            Self::tag_page(resp, ctx)?;
         }
+        let Some(site) = ctx.site.as_ref().filter(|_| compressible) else {
+            return Ok(());
+        };
         // the copy for one encoding is not the copy for another
         waf_cache::compress::vary_on_encoding(resp)?;
         let req = session.req_header();
@@ -1600,7 +1878,21 @@ impl ProxyHttp for WafProxy {
         Ok(())
     }
 
-    fn upstream_response_body_filter(&self, _session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<Option<Duration>> {
+    fn upstream_response_body_filter(&self, session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Ctx) -> Result<Option<Duration>> {
+        if let Some(injector) = &mut ctx.injector {
+            let already = injector.injected();
+            injector.feed(body, end_of_stream);
+            let (injected, settled) = (injector.injected(), injector.injected() || end_of_stream);
+            if injected && !already && session.subrequest_ctx.is_none() {
+                self.page_tagged(session, ctx);
+            }
+            if let (Some(cache), true, true) = (&self.cache, settled, session.cache.enabled()) {
+                cache.tagged.insert(tagged_key(session), injected);
+            }
+            if settled {
+                ctx.injector = None;
+            }
+        }
         if let Some(encoder) = &mut ctx.encoder {
             encoder.feed(body, end_of_stream)?;
         }
@@ -1619,41 +1911,19 @@ impl ProxyHttp for WafProxy {
                 resp.insert_header(http::header::CACHE_CONTROL, browser)?;
             }
         }
-        if !ctx.may_inject {
+        let tagged = resp.remove_header(TAGGED).is_some();
+        if !ctx.may_inject || !tagged {
             return Ok(());
         }
-        let compress = ctx.site.as_ref().filter(|site| waf_cache::compress::compressible(resp, &site.compression)).map(|site| site.compression.clone());
-        if compress.is_some() {
-            waf_cache::compress::vary_on_encoding(resp)?;
+        if let Some(cookie) = ctx.new_cookie.take() {
+            resp.append_header(http::header::SET_COOKIE, sensor_cookie(&cookie, is_tls(session)))?;
         }
-        self.inject(session, resp, ctx)?;
-        if let Some(settings) = compress.filter(|_| session.req_header().method != http::Method::HEAD) {
-            ctx.page_encoder = waf_cache::compress::Encoder::start(resp, waf_cache::policy::encoding(session.req_header()), &settings, false)?;
+        // from the origin, the page is counted once the script is in it
+        let cached = matches!(session.cache.phase(), CachePhase::Hit | CachePhase::Stale | CachePhase::StaleUpdating | CachePhase::Revalidated | CachePhase::RevalidatedNoCache(_));
+        if cached && self.cache.as_ref().is_some_and(|cache| cache.tagged.get(&tagged_key(session)) == Some(true)) {
+            self.page_tagged(session, ctx);
         }
         Ok(())
-    }
-
-    fn response_body_filter(
-        &self,
-        session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut Ctx,
-    ) -> Result<Option<Duration>> {
-        if let Some(injector) = &mut ctx.injector {
-            let already = injector.injected();
-            injector.feed(body, end_of_stream);
-            if !already && injector.injected() {
-                if let (Some(sensor), Some(sid)) = (&self.sensor, &ctx.sid) {
-                    let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
-                    sensor.page_tagged(sid, client_ip, client_info(session).map_or("", |info| info.ja4.as_str()));
-                }
-            }
-        }
-        if let Some(encoder) = &mut ctx.page_encoder {
-            encoder.feed(body, end_of_stream)?;
-        }
-        Ok(None)
     }
 
     async fn request_body_filter(
@@ -1710,7 +1980,7 @@ impl ProxyHttp for WafProxy {
         };
 
         let mut peer = HttpPeer::new(backend, site.upstream_tls, site.upstream_sni.clone());
-        let up = &self.upstream;
+        let up = &site.upstream;
         let opts = &mut peer.options;
         opts.connection_timeout = Some(Duration::from_millis(up.connect_timeout_ms));
         opts.total_connection_timeout = Some(Duration::from_millis(up.connect_timeout_ms * 2));
@@ -1730,7 +2000,7 @@ impl ProxyHttp for WafProxy {
         ctx: &mut Ctx,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        if ctx.connect_tries < self.upstream.connect_retries {
+        if ctx.connect_tries < ctx.site.as_ref().map_or(self.upstream.connect_retries, |s| s.upstream.connect_retries) {
             ctx.connect_tries += 1;
             e.set_retry(true);
         }
@@ -1755,8 +2025,8 @@ impl ProxyHttp for WafProxy {
         // its connection ended if the body stops arriving. (Later, the origin
         // sets the pace too, and its read timeout ends a body that stalls.)
         if session.is_http2() {
-            if let (Some(upload), Some(connection)) = (&mut ctx.upload, connection(session)) {
-                upload.watch(connection.closer());
+            if let (Some(upload), Some(closer)) = (&mut ctx.upload, closer(session)) {
+                upload.watch(closer.clone());
             }
         }
         if ctx.may_inject {
@@ -1788,9 +2058,14 @@ impl ProxyHttp for WafProxy {
         }
         let proto = if is_tls(session) { "https" } else { "http" };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
+        // which way in the dashboard was reached: confirming a new way needs it
+        upstream_request.remove_header("x-dazy-way");
+        if let Some(way) = ctx.dashboard_way {
+            upstream_request.insert_header("X-Dazy-Way", way)?;
+        }
 
         // Never let a client claim its own fingerprint or score
-        let forward = self.upstream.forward_fingerprints;
+        let forward = ctx.site.as_ref().map_or(self.upstream.forward_fingerprints, |s| s.upstream.forward_fingerprints);
         let info = client_info(session).filter(|_| forward);
         let bot = ctx.bot.filter(|_| forward);
         let score = bot.map(|b| b.score.to_string());
@@ -1830,8 +2105,8 @@ impl ProxyHttp for WafProxy {
             });
             behaviour.answered(observed, status, sets_cookie);
         }
-        if let Some(connection) = connection(session) {
-            connection.request_ended();
+        if let Some(closer) = closer(session) {
+            closer.request_ended();
         }
         // A request that ended with its body still on the way: was it the
         // client that stopped sending? Either the watch ended its connection, or
@@ -1940,5 +2215,14 @@ mod tests {
         for name in ["x-bot-score", "x-forwarded-for", "x_api_key", "sm_user", "x_bot_scores", "xxbot_score", "x_forwarded_host", ""] {
             assert!(!spelled_like_ours(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_agent_is_given_only_so_many_requests_at_once() {
+        let slots = AgentSlots::default();
+        let held: Vec<_> = (0..AGENT_AT_ONCE).map(|_| slots.take().expect("a free slot")).collect();
+        assert!(slots.take().is_none());
+        drop(held);
+        assert!(slots.take().is_some());
     }
 }

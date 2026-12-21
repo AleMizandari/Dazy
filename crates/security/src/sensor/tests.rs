@@ -49,8 +49,9 @@ fn names(report: &Value, view: &ServerView) -> Vec<&'static str> {
 }
 
 /// What the script does: read the config out of the script body.
-fn config_of(script: &str) -> Value {
-    let encoded = script.split('\'').nth(1).unwrap();
+fn config_of(script: &Script) -> Value {
+    let text = script.text();
+    let encoded = text.split('\'').nth(1).unwrap();
     serde_json::from_slice(&B64.decode(encoded).unwrap()).unwrap()
 }
 
@@ -92,6 +93,7 @@ fn cookies_are_signed() {
     assert_eq!(s.visitor(&cookie), Some(sid.as_str()));
     assert_eq!(s.visitor(&format!("{sid}.AAAAAAAAAAAAAAAA")), None);
     assert_eq!(s.visitor("made-up-id"), None);
+    assert_eq!(s.visitor(&cookie[..cookie.len() - 1]), None, "a cut tag is not the tag");
     // another deployment's cookie means nothing here
     let other = Sensor::with(&SensorConfig::default(), &scripts(), [8; 32]).unwrap();
     assert_eq!(other.visitor(&cookie), None);
@@ -244,7 +246,7 @@ fn a_client_that_never_answers_is_noticed_whatever_its_cookies() {
     let ja4 = view().ja4;
     assert_eq!(s.silence(ip, ja4), None);
     // a new visitor id with every page, as a client without a cookie jar gets
-    let page = |ip: IpAddr, ja4: &str| s.page_tagged(&s.new_visitor().0, Some(ip), ja4);
+    let page = |ip: IpAddr, ja4: &str| s.page_tagged(&s.new_visitor().0, Some(ip), ja4, false);
     page(ip, ja4);
     std::thread::sleep(Duration::from_millis(2));
     assert_eq!(s.silence(ip, ja4), Some(Silence::Unproven));
@@ -278,11 +280,17 @@ fn a_client_that_never_answers_is_noticed_whatever_its_cookies() {
 fn a_client_gets_time_to_answer() {
     let patient = Sensor::with(&SensorConfig { grace_secs: 60, ..Default::default() }, &scripts(), [7; 32]).unwrap();
     let ip: IpAddr = "203.0.113.5".parse().unwrap();
-    (0..5).for_each(|_| patient.page_tagged(&patient.new_visitor().0, Some(ip), view().ja4));
+    let page = || patient.page_tagged(&patient.new_visitor().0, Some(ip), view().ja4, false);
+    (0..5).for_each(|_| page());
     assert_eq!(patient.silence(ip, view().ja4), None);
+    // but not for as many pages as it can read in that time
+    (5..15).for_each(|_| page());
+    assert_eq!(patient.silence(ip, view().ja4), None);
+    page();
+    assert_eq!(patient.silence(ip, view().ja4), Some(Silence::Missing));
     // and one that answered on its first page is never unproven
     let s = sensor();
-    s.page_tagged(&s.new_visitor().0, Some(ip), view().ja4);
+    s.page_tagged(&s.new_visitor().0, Some(ip), view().ja4, false);
     s.reported_from(Some(ip), view().ja4);
     std::thread::sleep(Duration::from_millis(2));
     assert_eq!(s.silence(ip, view().ja4), None);
@@ -347,9 +355,9 @@ fn silence_is_noticed() {
 
     // pages loaded, script never even fetched
     let (scraper, _) = s.new_visitor();
-    (0..2).for_each(|_| s.page_tagged(&scraper, None, ""));
+    (0..2).for_each(|_| s.page_tagged(&scraper, None, "", false));
     assert_eq!(s.assess(&scraper, view().addr, view().ja4, CHROME_UA), None);
-    s.page_tagged(&scraper, None, "");
+    s.page_tagged(&scraper, None, "", false);
     assert_eq!(s.assess(&scraper, view().addr, view().ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
 
     // within the grace period nothing is concluded
@@ -677,4 +685,63 @@ fn vouches_only_for_a_person_on_the_browser_it_saw() {
     let (silent, _) = s.new_visitor();
     s.script_for(&silent, &view());
     assert!(!s.runs_in(&silent, view().addr, ja4, CHROME_UA) && !s.runs_in("nobody", view().addr, ja4, CHROME_UA));
+}
+
+/// A page as a browser loads it: tagged, its script fetched, its first report sent.
+fn browse(s: &Sensor, sid: &str) {
+    s.page_tagged(sid, view().addr, view().ja4, false);
+    let cfg = config_of(&s.script_for(sid, &view()));
+    let mut report = chrome_report();
+    report["seq"] = json!(1);
+    report["nonce"] = cfg["nonce"].clone();
+    s.receive(&seal(cfg["key"].as_str().unwrap(), sid, 1, &report), &view()).unwrap();
+}
+
+#[test]
+fn a_cookie_earned_in_a_browser_stops_counting_for_a_program_that_only_reads_pages() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let (addr, ja4) = (view().addr, view().ja4);
+    browse(&s, &sid);
+    assert_eq!(s.assess(&sid, addr, ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    assert!(s.vouches_for(&sid, addr, ja4, CHROME_UA));
+    // the same cookie, TLS stack and User-Agent, from a program that reads
+    // pages and never fetches their script
+    for _ in 0..UNFETCHED - 1 {
+        s.page_tagged(&sid, addr, ja4, false);
+    }
+    s.page_tagged(&sid, addr, ja4, false);
+    assert_eq!(s.assess(&sid, addr, ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
+    assert!(!s.vouches_for(&sid, addr, ja4, CHROME_UA));
+    assert!(!s.runs_in(&sid, addr, ja4, CHROME_UA));
+
+    // fetching the script without running it does not help for long
+    let (sid, _) = s.new_visitor();
+    browse(&s, &sid);
+    for _ in 0..MAX_SILENT_SCRIPTS {
+        s.page_tagged(&sid, addr, ja4, false);
+        drop(s.script_for(&sid, &view()));
+    }
+    assert_eq!(s.assess(&sid, addr, ja4, CHROME_UA).unwrap().outcome, Outcome::Missing);
+}
+
+#[test]
+fn a_browser_that_runs_every_page_and_fetches_others_ahead_keeps_its_standing() {
+    let s = sensor();
+    let (sid, _) = s.new_visitor();
+    let (addr, ja4) = (view().addr, view().ja4);
+    for _ in 0..200 {
+        browse(&s, &sid);
+        // links the site has the browser fetch ahead, never followed
+        for _ in 0..20 {
+            s.page_tagged(&sid, addr, ja4, true);
+        }
+    }
+    // and tabs restored at once, more than can report
+    for _ in 0..12 {
+        s.page_tagged(&sid, addr, ja4, false);
+        drop(s.script_for(&sid, &view()));
+    }
+    assert_eq!(s.assess(&sid, addr, ja4, CHROME_UA).unwrap().outcome, Outcome::Clean);
+    assert!(s.vouches_for(&sid, addr, ja4, CHROME_UA));
 }

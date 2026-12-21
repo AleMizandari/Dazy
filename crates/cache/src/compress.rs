@@ -10,22 +10,30 @@
 //! as it is, and so is anything the origin marks `no-transform`, a partial
 //! response, and a stream of events (compressing would hold events back).
 
+use alloc_stdlib::heap_alloc::WrapBox;
+use brotli::enc::BrotliAlloc;
+use brotli::Allocator;
 use bytes::Bytes;
 use http::header;
 use pingora_cache::cache_control::CacheControl;
 use pingora_error::{ErrorType, OrErr, Result};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Write;
 use pingora_http::ResponseHeader;
 use serde::Deserialize;
 
 /// A site's compression, as configured.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Compression {
+    /// Compress responses for clients that take it.
     pub enabled: bool,
     /// Smaller responses are sent as they are: what they would save does not
     /// pay for the encoding's own header.
     pub min_bytes: u64,
+    /// 1 (fastest) to 9 (smallest).
     pub gzip_level: u32,
     /// For responses compressed on the way through and not kept.
     pub brotli_level: u32,
@@ -137,6 +145,58 @@ pub fn vary_on_encoding(resp: &mut ResponseHeader) -> Result<()> {
 /// response in flight holding more.
 const BROTLI_WINDOW: u32 = 20;
 
+/// What brotli's working memory kept for reuse may come to, per thread.
+const SPARE_BYTES: usize = 16 << 20;
+
+/// Freed buffers of brotli's encoders, by element type and length, and their
+/// size in all.
+type Spare = (HashMap<(TypeId, usize), Vec<Box<dyn Any>>>, usize);
+
+thread_local! {
+    static SPARE: RefCell<Spare> = RefCell::default();
+}
+
+/// Brotli's allocator, giving its encoders the memory earlier ones freed.
+/// Fresh memory costs more than the compressing: an encoder takes more than a
+/// megabyte (window, hash table) and touches all of it, and the kernel hands
+/// those pages out anew for every response, 150 µs for a 5 KB page.
+#[derive(Default)]
+struct Reuse;
+
+impl<T: Clone + Default + 'static> Allocator<T> for Reuse {
+    type AllocatedMemory = WrapBox<T>;
+
+    fn alloc_cell(&mut self, len: usize) -> WrapBox<T> {
+        let spare = SPARE.with_borrow_mut(|(spare, bytes)| {
+            let found = spare.get_mut(&(TypeId::of::<T>(), len))?.pop()?;
+            *bytes -= len * size_of::<T>();
+            found.downcast::<Box<[T]>>().ok()
+        });
+        match spare {
+            Some(mut cells) => {
+                cells.fill(T::default());
+                Vec::from(*cells).into()
+            }
+            None => vec![T::default(); len].into(),
+        }
+    }
+
+    fn free_cell(&mut self, cells: WrapBox<T>) {
+        let cells: Box<[T]> = cells.into();
+        let size = cells.len() * size_of::<T>();
+        SPARE.with_borrow_mut(|(spare, bytes)| {
+            if size > 0 && *bytes + size <= SPARE_BYTES {
+                *bytes += size;
+                spare.entry((TypeId::of::<T>(), cells.len())).or_default().push(Box::new(cells));
+            }
+        });
+    }
+}
+
+impl BrotliAlloc for Reuse {}
+
+type BrotliWriter = brotli::enc::writer::CompressorWriterCustomAlloc<Vec<u8>, WrapBox<u8>, Reuse>;
+
 /// Compresses one response's body as it passes. (Pingora's own encoders are
 /// not used: its brotli one never ends its stream, which strict decoders
 /// refuse.)
@@ -147,7 +207,7 @@ pub struct Encoder {
 enum Inner {
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
     /// Taken at the end, which closes the stream.
-    Brotli(Option<Box<brotli::CompressorWriter<Vec<u8>>>>),
+    Brotli(Option<Box<BrotliWriter>>),
 }
 
 impl Encoder {
@@ -158,7 +218,8 @@ impl Encoder {
         let inner = match encoding {
             "br" => {
                 let level = if cached { settings.brotli_level_cached } else { settings.brotli_level };
-                Inner::Brotli(Some(Box::new(brotli::CompressorWriter::new(Vec::new(), 4096, level, BROTLI_WINDOW))))
+                let buffer = <Reuse as Allocator<u8>>::alloc_cell(&mut Reuse, 4096);
+                Inner::Brotli(Some(Box::new(BrotliWriter::new(Vec::new(), buffer, Reuse, level, BROTLI_WINDOW))))
             }
             "gzip" => Inner::Gzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(settings.gzip_level))),
             _ => return Ok(None),
@@ -249,6 +310,34 @@ mod tests {
         partial.set_status(206).unwrap();
         assert!(!compressible(&partial, &on));
         assert!(!compressible(&response("text/css", Some(5000)), &Compression { enabled: false, ..on }));
+    }
+
+    fn brotli(text: &str, level: u32) -> String {
+        let settings = Compression { brotli_level: level, ..Compression::default() };
+        let mut resp = response("text/html", Some(text.len()));
+        let mut encoder = Encoder::start(&mut resp, "br", &settings, false).unwrap().expect("an encoder");
+        let (mut body, mut end) = (Some(Bytes::copy_from_slice(text.as_bytes())), None);
+        encoder.feed(&mut body, false).unwrap();
+        encoder.feed(&mut end, true).unwrap();
+        let out = [body.unwrap_or_default(), end.unwrap_or_default()].concat();
+        let mut plain = String::new();
+        brotli::Decompressor::new(out.as_slice(), 4096).read_to_string(&mut plain).unwrap();
+        plain
+    }
+
+    #[test]
+    fn brotli_memory_is_used_again_and_bounded() {
+        let pages: Vec<String> = (0..50).map(|i| format!("<p>page {i}: {}</p>", "warm and light ".repeat(i * 40 + 1))).collect();
+        for level in [1, 4, 8, 11] {
+            for page in &pages {
+                assert_eq!(&brotli(page, level), page);
+            }
+        }
+        SPARE.with_borrow(|(spare, bytes)| {
+            assert!(!spare.is_empty() && *bytes <= SPARE_BYTES);
+            let counted: usize = spare.iter().map(|((_, len), kept)| kept.len() * len).sum();
+            assert!(counted > 0);
+        });
     }
 
     #[test]

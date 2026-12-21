@@ -303,7 +303,8 @@ impl Memory {
             if let Some(old) = shard.objects.insert(hash, object) {
                 self.size.fetch_sub(old.weight, Ordering::Relaxed);
             }
-            shard.clock.push_back((hash, id));
+            let MemShard { objects, clock } = &mut *shard;
+            queue(clock, (hash, id), objects.len(), |hash, id| objects.get(hash).is_some_and(|o| o.id == id));
         }
         self.size.fetch_add(weight, Ordering::Relaxed);
         self.make_room();
@@ -567,7 +568,8 @@ impl Disk {
                 index.size -= old.size;
             }
             index.size += size;
-            index.clock.push_back((hash, id));
+            let DiskIndex { entries, clock, .. } = &mut *index;
+            queue(clock, (hash, id), entries.len(), |hash, id| entries.get(hash).is_some_and(|(e, _)| e.id == id));
             self.evict(&mut index)
         };
         for hash in victims {
@@ -654,6 +656,16 @@ impl Disk {
 }
 
 /// The `.meta` file: what the object is kept for and its response head.
+/// Queues a key for the hand. Keys replaced or removed since they were queued
+/// stay until the hand passes, which it only does when the tier is full: when
+/// they outnumber the live ones, they are dropped.
+fn queue(clock: &mut VecDeque<(Hash, u64)>, queued: (Hash, u64), live: usize, current: impl Fn(&Hash, u64) -> bool) {
+    clock.push_back(queued);
+    if clock.len() > live * 2 + 64 {
+        clock.retain(|(hash, id)| current(hash, *id));
+    }
+}
+
 fn meta_file(primary: &Hash, url: &str, meta: &Meta) -> Vec<u8> {
     let mut out = Vec::with_capacity(MAGIC.len() + 16 + 12 + url.len() + meta.0.len() + meta.1.len());
     out.extend_from_slice(MAGIC);
@@ -915,6 +927,21 @@ mod tests {
         again.purge_by(&Purge::Everything).await;
         assert_eq!(get(again, "https://b/z.css").await, None);
         assert_eq!(again.usage().1, (0, 0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rewriting_one_page_does_not_grow_the_queues() {
+        let root = folder("rewrite");
+        let store = leak(StoreConfig { memory_bytes: 1 << 20, max_memory_object: 1 << 16, disk: Some(root.clone()), disk_bytes: 1 << 20, max_disk_object: 1 << 19 });
+        for i in 0..2000 {
+            put(store, "https://a/x.css", format!("v{i}").as_bytes()).await;
+            get(store, "https://a/x.css").await;
+            store.memory.remove(&CacheKey::new("https://a/x.css", "").combined_bin());
+        }
+        let queued = store.memory.shards.iter().map(|s| s.lock().unwrap().clock.len()).max();
+        assert!(queued <= Some(66), "{queued:?}");
+        assert!(store.disk.as_ref().unwrap().index.lock().unwrap().clock.len() <= 66);
         let _ = std::fs::remove_dir_all(root);
     }
 

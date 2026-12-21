@@ -28,10 +28,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
+pub mod query;
+
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventsConfig {
     /// The folder the files are written to. Made if it is not there.
@@ -43,13 +45,18 @@ pub struct EventsConfig {
     /// One in this many ordinary requests is kept (1: all of them). Requests
     /// the WAF acted on are always kept.
     pub sample: u32,
+    /// What the shield refuses in a flood is kept as one event a window for
+    /// each network (IPv4 /24, IPv6 /48), action and reason, standing for the
+    /// others it counts (its weight): a flood would otherwise push out every
+    /// other event. Seconds; 0 keeps every one.
+    pub flood_window_secs: u64,
     /// This server's name in its events. The host's name when empty.
     pub node: String,
 }
 
 impl Default for EventsConfig {
     fn default() -> Self {
-        Self { dir: "/var/lib/waf/events".into(), max_bytes: 1 << 30, file_bytes: 64 << 20, sample: 1, node: String::new() }
+        Self { dir: "/var/lib/waf/events".into(), max_bytes: 1 << 30, file_bytes: 64 << 20, sample: 1, flood_window_secs: 10, node: String::new() }
     }
 }
 
@@ -66,6 +73,9 @@ impl EventsConfig {
         }
         if self.sample == 0 {
             return Err("events: `sample` must be at least 1".into());
+        }
+        if self.flood_window_secs > 3600 {
+            return Err("events: `flood_window_secs` must be at most 3600".into());
         }
         if self.node.len() > MAX_NODE || self.node.bytes().any(|b| b.is_ascii_control()) {
             return Err(format!("events: `node` must be at most {MAX_NODE} bytes, without control characters"));
@@ -106,6 +116,9 @@ pub struct Event<'a> {
     pub visitor: &'a str,
     pub bot_score: Option<u8>,
     pub bot: &'a str,
+    /// The bot the User-Agent names, and its category; empty when it names none.
+    pub bot_name: &'a str,
+    pub bot_category: &'a str,
     /// The layers behind the bot score.
     pub signals: &'a str,
     /// What the WAF did; "passed" for nothing.
@@ -208,6 +221,8 @@ pub struct Record {
     pub visitor: String,
     pub bot_score: Option<u8>,
     pub bot: String,
+    pub bot_name: String,
+    pub bot_category: String,
     pub signals: String,
     pub action: String,
     pub shield: String,
@@ -406,6 +421,8 @@ fn encode(buf: &mut Vec<u8>, e: &Event, time: u64, weight: u32) {
     put_joined(buf, 512, " ", |take| e.waf_keywords.iter().for_each(|k| take(k)));
     put(buf, e.waf_value, 512);
     put(buf, e.response_type, 64);
+    put(buf, e.bot_name, 40);
+    put(buf, e.bot_category, 24);
     let len = (buf.len() - start - 2) as u16;
     buf[start..start + 2].copy_from_slice(&len.to_le_bytes());
 }
@@ -520,6 +537,8 @@ fn decode(body: &[u8], node: &str) -> Record {
         waf_keywords: f.string(),
         waf_value: f.string(),
         response_type: f.string(),
+        bot_name: f.string(),
+        bot_category: f.string(),
     }
 }
 
@@ -565,6 +584,8 @@ pub struct Counts {
     pub recorded: u64,
     /// Ordinary requests left out by sampling.
     pub sampled_out: u64,
+    /// Shield refusals counted into another's weight instead of kept.
+    pub summarised: u64,
     /// Records let go because the writer could not keep up.
     pub dropped: u64,
     /// Records written to a file, and the bytes they took there.
@@ -577,10 +598,12 @@ pub struct Counts {
 #[derive(Default)]
 struct Shared {
     shards: Box<[Mutex<Shard>]>,
+    floods: Floods,
     /// Emptied buffers, to be filled again.
     spare: Mutex<Vec<Vec<u8>>>,
     recorded: AtomicU64,
     sampled_out: AtomicU64,
+    summarised: AtomicU64,
     dropped: AtomicU64,
     written: AtomicU64,
     bytes: AtomicU64,
@@ -612,6 +635,166 @@ pub struct Events {
     queue: SyncSender<Message>,
 }
 
+/// Where each network's refusals are in their window: the first is kept as
+/// itself, the others counted, and when the window ends one record of the
+/// same request stands for them all (its weight). Totals stay exact.
+struct Floods {
+    window_ms: u64,
+    hasher: std::hash::RandomState,
+    shards: Box<[Mutex<std::collections::HashMap<u64, Window>>]>,
+}
+
+impl Default for Floods {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+struct Window {
+    start_ms: u64,
+    /// Refusals since the one kept.
+    counted: u32,
+    /// The one kept, as it was written.
+    record: Vec<u8>,
+}
+
+impl Window {
+    /// The record that stands for what was counted, at the window's end.
+    fn summary(&self, end_ms: u64) -> Option<Vec<u8>> {
+        if self.counted == 0 {
+            return None;
+        }
+        let mut record = self.record.clone();
+        record[2..10].copy_from_slice(&end_ms.to_le_bytes());
+        record[10..14].copy_from_slice(&self.counted.to_le_bytes());
+        Some(record)
+    }
+}
+
+/// What to do with a shield refusal.
+enum Flood {
+    /// Not one: kept as usual.
+    No,
+    /// Counted into its window; not written now.
+    Counted,
+    /// The first of a new window, kept and remembered under this key, after
+    /// the summary of the window before it, if any.
+    Opens(u64, Option<Vec<u8>>),
+}
+
+const FLOOD_SHARDS: usize = 16;
+/// Networks followed at once, in all: each holds one record, so a few MB.
+const FLOOD_NETWORKS: usize = 1 << 14;
+
+impl Floods {
+    fn new(window_secs: u64) -> Self {
+        let shards = (0..FLOOD_SHARDS).map(|_| Mutex::new(std::collections::HashMap::new())).collect();
+        Self { window_ms: window_secs * 1000, hasher: std::hash::RandomState::new(), shards }
+    }
+
+    fn shard(&self, key: u64) -> MutexGuard<'_, std::collections::HashMap<u64, Window>> {
+        lock(&self.shards[key as usize % FLOOD_SHARDS])
+    }
+
+    fn see(&self, e: &Event, now_ms: u64) -> Flood {
+        if self.window_ms == 0 || e.shield.is_empty() {
+            return Flood::No;
+        }
+        use std::hash::BuildHasher;
+        let key = self.hasher.hash_one((e.site, network(e.ip), e.action, e.shield));
+        let mut shard = self.shard(key);
+        let Some(window) = shard.get_mut(&key) else {
+            return Flood::Opens(key, None);
+        };
+        if now_ms < window.start_ms + self.window_ms {
+            window.counted = window.counted.saturating_add(1);
+            return Flood::Counted;
+        }
+        let summary = window.summary(window.start_ms + self.window_ms);
+        shard.remove(&key);
+        Flood::Opens(key, summary)
+    }
+
+    /// Remembers the record that opens a window. A full shard gives up its
+    /// ended windows first, and then all of them, their summaries returned.
+    fn open(&self, key: u64, now_ms: u64, record: Vec<u8>) -> Vec<Vec<u8>> {
+        let mut shard = self.shard(key);
+        let mut summaries = Vec::new();
+        if shard.len() >= FLOOD_NETWORKS / FLOOD_SHARDS {
+            let window_ms = self.window_ms;
+            shard.retain(|_, w| {
+                let open = now_ms < w.start_ms + window_ms;
+                if !open {
+                    summaries.extend(w.summary(w.start_ms + window_ms));
+                }
+                open
+            });
+            if shard.len() >= FLOOD_NETWORKS / FLOOD_SHARDS {
+                summaries.extend(shard.drain().filter_map(|(_, w)| w.summary(now_ms)));
+            }
+        }
+        shard.insert(key, Window { start_ms: now_ms, counted: 0, record });
+        summaries
+    }
+
+    /// The summaries of the windows that have ended, which are forgotten.
+    fn ended(&self, now_ms: u64) -> Vec<Vec<u8>> {
+        let mut summaries = Vec::new();
+        for shard in self.shards.iter() {
+            lock(shard).retain(|_, w| {
+                let open = now_ms < w.start_ms + self.window_ms;
+                if !open {
+                    summaries.extend(w.summary(w.start_ms + self.window_ms));
+                }
+                open
+            });
+        }
+        summaries
+    }
+}
+
+#[cfg(test)]
+impl Floods {
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| lock(s).len()).sum()
+    }
+}
+
+#[cfg(test)]
+impl Events {
+    fn flood_networks(&self) -> usize {
+        self.shared.floods.len()
+    }
+}
+
+/// Records in blocks no larger than a thread's buffer hands over.
+fn blocks(records: Vec<Vec<u8>>) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    for record in records {
+        match blocks.last_mut() {
+            Some(block) if block.bytes.len() + record.len() <= BLOCK => {
+                block.bytes.extend_from_slice(&record);
+                block.records += 1;
+            }
+            _ => blocks.push(Block { bytes: record, records: 1 }),
+        }
+    }
+    blocks
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The network a flood is counted by: an IPv4 /24, an IPv6 /48.
+fn network(ip: Option<IpAddr>) -> u128 {
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(v4)) => u128::from(u32::from(v4) & 0xffff_ff00),
+        Some(IpAddr::V6(v6)) => u128::from(v6) & (!0u128 << 80),
+        None => 0,
+    }
+}
+
 impl std::fmt::Debug for Events {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Events").field("sample", &self.sample).finish_non_exhaustive()
@@ -640,7 +823,7 @@ impl Events {
     fn start_with(cfg: EventsConfig, queue: usize) -> io::Result<Self> {
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         let shards = (0..threads * 2).map(|_| Mutex::new(Shard { buf: empty_buffer(), records: 0, ordinary: 0, sampled_out: 0 })).collect();
-        let shared = Arc::new(Shared { shards, ..Shared::default() });
+        let shared = Arc::new(Shared { shards, floods: Floods::new(cfg.flood_window_secs), ..Shared::default() });
         let node = if cfg.node.is_empty() { host_name() } else { cfg.node.clone() };
         let mut writer = Writer::new(&cfg, node, shared.clone())?;
         let (tx, rx) = mpsc::sync_channel(queue);
@@ -657,6 +840,12 @@ impl Events {
             }
             shard.get()
         });
+        let time = now_ms();
+        let flood = shared.floods.see(e, time);
+        if let Flood::Counted = flood {
+            shared.summarised.fetch_add(1, Relaxed);
+            return;
+        }
         let mut shard = lock(&shared.shards[i % shared.shards.len()]);
         let mut weight = 1;
         if self.sample > 1 && e.ordinary() {
@@ -668,8 +857,24 @@ impl Events {
             shard.ordinary = 0;
             weight = self.sample;
         }
-        let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        encode(&mut shard.buf, e, time, weight);
+        if let Flood::Opens(key, summary) = flood {
+            if let Some(summary) = summary {
+                shard.buf.extend_from_slice(&summary);
+                shard.records += 1;
+            }
+            let start = shard.buf.len();
+            encode(&mut shard.buf, e, time, weight);
+            // a full table gives back many at once: written apart, a block at a time
+            for block in blocks(shared.floods.open(key, time, shard.buf[start..].to_vec())) {
+                let records = u64::from(block.records);
+                if let Err(TrySendError::Full(Message::Block(block)) | TrySendError::Disconnected(Message::Block(block))) = self.queue.try_send(Message::Block(block)) {
+                    shared.dropped.fetch_add(records, Relaxed);
+                    shared.give_back(block.bytes);
+                }
+            }
+        } else {
+            encode(&mut shard.buf, e, time, weight);
+        }
         shard.records += 1;
         if shard.buf.len() < BLOCK {
             return;
@@ -697,6 +902,7 @@ impl Events {
         Counts {
             recorded: s.recorded.load(Relaxed),
             sampled_out: s.sampled_out.load(Relaxed),
+            summarised: s.summarised.load(Relaxed),
             dropped: s.dropped.load(Relaxed),
             written: s.written.load(Relaxed),
             bytes: s.bytes.load(Relaxed),
@@ -839,6 +1045,9 @@ impl Writer {
     /// Writes what the threads' buffers hold, full or not.
     fn sweep(&mut self) {
         let shared = self.shared.clone();
+        for block in blocks(shared.floods.ended(now_ms())) {
+            self.take(block);
+        }
         for shard in shared.shards.iter() {
             let block = {
                 let mut shard = lock(shard);
@@ -865,6 +1074,10 @@ impl Writer {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
+                    // windows still open are summed up as they are
+                    for block in blocks(self.shared.floods.ended(u64::MAX)) {
+                        self.take(block);
+                    }
                     self.sweep();
                     return;
                 }

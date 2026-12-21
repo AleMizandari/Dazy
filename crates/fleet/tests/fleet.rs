@@ -22,7 +22,7 @@ impl Host for FakeHost {
     fn covers(&self, ban: Ban, addr: IpAddr) -> bool {
         ban.addr == addr
     }
-    fn impose(&self, ban: Ban) {
+    fn impose(&self, ban: Ban, _from: &str) {
         self.imposed.lock().unwrap().push(ban);
     }
     fn known(&self, ip: IpAddr) -> Option<String> {
@@ -85,10 +85,22 @@ impl Server {
         let invite = waf_fleet::invite(&inviter.store()).unwrap();
         let invite = Invite::decode(&invite.encode()).unwrap();
         let id = waf_fleet::new_id().unwrap();
+        listening(inviter.address()).await;
         let welcome = waf_fleet::join(inviter.address(), &invite, &id, self.port).await.unwrap();
         waf_fleet::settle(&self.store(), &id, &invite, inviter.address(), &welcome).unwrap();
         self.start();
     }
+}
+
+/// A server is started in the background: it may not be listening yet.
+async fn listening(addr: SocketAddr) {
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nothing listening at {addr} in 10 s");
 }
 
 async fn eventually(what: &str, done: impl Fn() -> bool) {
@@ -160,6 +172,7 @@ async fn an_invitation_works_once_and_only_for_its_fleet() {
     a.start();
     let invite = waf_fleet::invite(&a.store()).unwrap();
     let id = waf_fleet::new_id().unwrap();
+    listening(a.address()).await;
     assert!(waf_fleet::join(a.address(), &invite, &id, 1).await.is_ok());
     let again = waf_fleet::join(a.address(), &invite, &waf_fleet::new_id().unwrap(), 1).await;
     assert!(again.unwrap_err().contains("not valid"));
@@ -169,6 +182,7 @@ async fn an_invitation_works_once_and_only_for_its_fleet() {
     other.start();
     let foreign = waf_fleet::invite(&other.store()).unwrap();
     let wrong_fleet = Invite { secret: foreign.secret, authority: invite.authority };
+    listening(other.address()).await;
     let refused = waf_fleet::join(other.address(), &wrong_fleet, &waf_fleet::new_id().unwrap(), 1).await;
     assert!(refused.unwrap_err().contains("not the fleet"));
 }
@@ -236,6 +250,9 @@ async fn a_removed_server_is_kept_out() {
     eventually("a full mesh", || a.connected() == 2 && b.connected() == 2 && c.connected() == 2).await;
     let c_id = c.store().node().unwrap().id;
     a.fleet().remove(&c_id).unwrap();
+    eventually("a to drop it", || a.connected() == 1).await;
+    assert_eq!(b.connected(), 2, "a's word alone does not take c out of b's fleet");
+    b.fleet().remove(&c_id).unwrap();
     eventually("both others to drop it", || a.connected() == 1 && b.connected() == 1).await;
     eventually("its connections to be closed", || c.connected() == 0).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -244,6 +261,30 @@ async fn a_removed_server_is_kept_out() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!a.host.imposed.lock().unwrap().contains(&ban(11)), "and its bans are not taken");
     assert!(a.fleet().remove("ffffffffffffffff").is_err());
+
+    let forged = waf_fleet::invite(&c.store()).unwrap();
+    let read = |file: &str| std::fs::read_to_string(c.store().dir().join(file)).unwrap();
+    let welcome = waf_fleet::Welcome { inviter: a.store().node().unwrap().id, authority_cert: read("authority.pem"), authority_key: read("authority.key"), members: Vec::new(), env: Vec::new() };
+    let mut rogue = Server::new();
+    waf_fleet::settle(&rogue.store(), "0000000000000001", &forged, a.address(), &welcome).unwrap();
+    rogue.start();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!((rogue.connected(), a.connected()), (0, 1), "a certificate it signs itself for a fresh id does not bring it back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_cannot_take_another_out() {
+    let mut a = Server::new();
+    waf_fleet::found(&a.store()).unwrap();
+    a.start();
+    let (mut b, mut c) = (Server::new(), Server::new());
+    b.join(&a).await;
+    c.join(&a).await;
+    eventually("a full mesh", || a.connected() == 2 && b.connected() == 2 && c.connected() == 2).await;
+    c.fleet().remove(&b.store().node().unwrap().id).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(a.connected(), 2, "c's word does not take b out of a's fleet");
+    assert!(a.fleet().status().members.iter().all(|(m, _)| !m.left));
 }
 
 #[tokio::test(flavor = "multi_thread")]

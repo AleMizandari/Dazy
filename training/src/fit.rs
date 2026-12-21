@@ -333,7 +333,8 @@ fn train(
 /// Marks, for each attack request, the value the table scores highest.
 fn choose_carriers(table: Option<&Table>, examples: &mut [Example], attacks: &[Attack]) {
     examples.iter_mut().for_each(|e| e.attack = 0.0);
-    for attack in attacks {
+    // one a detection outside the table catches anyway needs nothing from it
+    for attack in attacks.iter().filter(|a| a.certain < 6.0) {
         let score = |id: &usize| table.map_or(examples[*id].base_score, |t| t.sum(&examples[*id]));
         if let Some(best) = attack
             .values

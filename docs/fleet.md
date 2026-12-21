@@ -35,9 +35,10 @@ The invitation works once, within an hour. For each further server, run
 | `dazy fleet leave` | leaves the fleet, and tells the others |
 | `dazy fleet remove ID` | takes another server out, such as one that was taken over |
 
-Servers connect on TCP port 7700 (`--port` to change it), which must be open
-between them. `dazy` opens it in `ufw` when that firewall is on; a provider's
-firewall needs it opened there.
+Servers connect on TCP ports 7700 and 7701 (`--port` to change the first; the
+second is always the next one), which must be open between them. `dazy` opens
+them in `ufw` when that firewall is on; a provider's firewall needs them opened
+there.
 
 ## What is shared
 
@@ -50,7 +51,82 @@ firewall needs it opened there.
   passed a challenge on one server is not challenged on another, and
   `IPGEO_API_KEY`, if the inviting server has one.
 
-Configuration is not shared: each server keeps its own `waf.yaml`.
+- **Configuration.** Sites, rules and protection settings, below.
+
+## Shared configuration
+
+The fleet keeps one configuration: its sites with their certificates, the
+rules, and every protection setting. It is changed on any server and put in
+place on all of them. What belongs to one server stays in its own
+`/etc/dazy/waf.yaml`: listeners, the cache's size and folder, the event log,
+stats, the admin and fleet listeners, the firewall table and `ja4_database`.
+
+`dazy fleet init` starts it from the first server's settings. A fleet made
+before it existed starts it with `dazy config init` on one server; the others
+take it within seconds.
+
+| Command | What it does |
+|---|---|
+| `dazy config show` | the current settings (`--rules` for the rules, `--version N` for an earlier one) |
+| `dazy config edit` | changes the settings (`--rules`: the rules) in `$EDITOR`, and saves them for the fleet |
+| `dazy config apply FILE` | saves the settings (or `--rules`) from a file made from what `show` printed: its first line names the version it was made from |
+| `dazy config files` | the shared files, by name, size and checksum |
+| `dazy config set-file NAME PATH` | adds or replaces a file the settings name as `file:NAME`, such as a certificate or its key |
+| `dazy config remove-file NAME` | removes one |
+| `dazy config history` | the versions, newest first: when, who, and why (`-m` on a change) |
+| `dazy config diff A [B]` | what changed between two versions |
+| `dazy config rollback N` | makes version N current again, as a new version |
+| `dazy config status` | the leader, and which version each server runs |
+
+A change is checked before it is saved, by the proxy's own code: settings that
+do not parse, a rule that does not compile or a certificate that does not
+load are refused, and nothing changes anywhere. Each change names the version
+it was made on: if someone saved another meanwhile, it is refused rather than
+written over theirs. While the servers run different releases, changes are
+refused until all are upgraded.
+
+Each server puts a new version in place after checking it again with its own
+local settings. The rules, the sites and the shared files are swapped in the
+running proxy, which keeps everything it holds in memory: bans, counters,
+what it learned, the cache. Anything else (the shield, content inspection's
+model, the dashboard's way in) goes through a reload, which starts a new
+process without dropping connections. A server that cannot take a version
+keeps the one before and says why in `dazy config status`.
+
+Many sites cost little: a site's origins are health-checked by one task for
+all of them, and what content inspection learns of a site is kept from its
+first inspected request on. Five hundred sites take about 100 MB beside what
+the proxy needs anyway, and each site content inspection learns from about
+3 MB more; the shared settings hold the last 100 versions, or
+fewer past 64 MB, each file kept once.
+
+Versions are agreed with Raft: one is saved once more than half of the
+servers have it, so three servers go on with one lost, five with two. With
+fewer than half, the configuration cannot change, but every server goes on
+protecting with the one it has. If more than half are lost for good,
+`dazy config force` on one that is left makes it go on alone; each other
+server, once back, takes the configuration again with `dazy config reset`.
+
+Users, their sessions, API keys and the audit log are kept the same way: see
+[API](api.md).
+
+The configuration is kept by `dazy agent` (`dazy-agent.service`), apart from
+the proxy: a reload or a crash of the proxy does not interrupt it. Its files
+are in `/var/lib/dazy/control`, and the version in place in
+`/var/lib/dazy/shared`, readable by the `dazy` user only. Only root may change
+the configuration on a server: the agent takes `dazy config` from root alone,
+and other servers only over the fleet's connections, where each shows its
+certificate.
+
+## Analytics
+
+Each server counts what goes through it (`stats` in its own settings): the
+last hour in memory, and, with `stats.dir`, every hour once it is over on its
+disk. Its event log stays on its disk too. Nothing of it goes into the shared
+configuration: when the dashboard asks a server for analytics, that server
+asks the others over the fleet's connections, adds their answers to its own
+and says which servers did not answer. A server answers only another member,
+and only with what its proxy counted or logged.
 
 ## Limits
 

@@ -56,13 +56,15 @@ const TOKEN_FLOOR: f64 = 6.0;
 /// How a SQL construct ordinary text does not hold is scored: high, but below
 /// what a scan that finds a whole statement gives.
 const SQL_CONSTRUCT_SCORE: f64 = 7.0;
+/// How a value a signature could not be run to the end on is scored.
+const UNFINISHED_SCAN_SCORE: f64 = 8.0;
 
 /// What the XML parser hands over where a document declares an external entity.
 const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
 
 /// One place where findings are to be ignored, fully or in part. Every condition
 /// that is set has to hold.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Exception {
     /// Request path starts with this.
@@ -76,7 +78,7 @@ pub struct Exception {
 }
 
 /// How detection is adjusted for a deployment.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tuning {
     /// Kinds of attack that are not reported, by the model's names ("SQL Injection", ...).
@@ -228,7 +230,8 @@ pub struct Origin<'a> {
     /// Who the sender is for learning: the client's address, or a user named by
     /// the request (see `source_id`). Empty means the client's address.
     pub sender: &'a str,
-    /// The address of the proxy the request came through, if any.
+    /// The nearest address the request came from that is not a trusted proxy
+    /// (see `SourceIdentifiers::proxy_address`).
     pub proxy_ip: Option<&'a str>,
     /// The `sm_user` header, empty if absent.
     pub sm_user: &'a str,
@@ -305,7 +308,7 @@ pub fn inspect_part<'h>(
     }
 
     let mut inspector = Inspector::new(model, tuning, path);
-    inspector.deadline = origin.deadline;
+    inspector.set_deadline(origin.deadline);
     inspector.cache_context = Some(context);
     inspector.sink.learned = learned.as_ref();
     inspector.sink.scores = learning.map(|l| l.scores.snapshot());
@@ -323,8 +326,15 @@ pub fn inspect_part<'h>(
         }
     }
     let excepted = inspector.skip;
-    let complete = !inspector.out_of_time;
+    let complete = !inspector.out_of_time();
     let mut hit = inspector.into_worst();
+    // Learning counts senders, and an attacker can be several: what it sends
+    // would be learned as ordinary and then pass for everyone
+    if let Some(learned) = &learned {
+        if hit.as_ref().is_some_and(|hit| ThreatLevel::of(hit.finding.score) >= ThreatLevel::High) {
+            learned.discard();
+        }
+    }
 
     // The sender's record: clean requests build it up, attacks run it down, and
     // it weighs on how a finding is finally judged.
@@ -426,6 +436,9 @@ struct Sink<'a> {
     scored: Option<Vec<Scored>>,
     /// The monitoring product the request's path is an address of, if any.
     reporter: Option<Reporter>,
+    /// When scanning has to stop: no value is scanned after it.
+    deadline: Option<Instant>,
+    out_of_time: bool,
 }
 
 /// Products whose browser scripts report to the site they run on, in formats
@@ -502,6 +515,10 @@ impl Sink<'_> {
         let Some(mut scan) = self.model.signatures.apply(value, location, is_binary, split) else {
             return;
         };
+        if scan.unfinished {
+            // made too costly to scan, which nothing but an evasion is
+            self.report_certain(location, named, "unfinished_scan", "Evasion Techniques", UNFINISHED_SCAN_SCORE);
+        }
         self.found += 1;
         let mut ignored: BTreeSet<&str> = self.tuning.disabled_indicators.iter().map(String::as_str).collect();
         for exception in &self.exceptions {
@@ -519,6 +536,35 @@ impl Sink<'_> {
             scan.found_patterns.retain(|group, _| !ignored.contains(group.as_str()));
             if scan.keyword_matches.is_empty() && scan.found_patterns.is_empty() {
                 return;
+            }
+        }
+        // A kind of attack left alone takes its evidence with it, before the
+        // score: otherwise the same score stands, under the names of whatever
+        // weaker kinds the value also touches.
+        if !self.tuning.disabled_attack_types.is_empty() {
+            let disabled = &self.tuning.disabled_attack_types;
+            let left_alone = |group: &str| self.model.signatures.attack_types.get(group).is_some_and(|types| !types.is_empty() && types.iter().all(|t| disabled.contains(t)));
+            let groups: Vec<String> = scan.found_patterns.keys().filter(|g| left_alone(g)).cloned().collect();
+            if !groups.is_empty() {
+                // what the kind matched goes from every group, a general one too
+                let mut gone: BTreeSet<String> = BTreeSet::new();
+                for group in groups {
+                    gone.extend(scan.found_patterns.remove(&group).unwrap_or_default());
+                    gone.insert(group);
+                }
+                for texts in scan.found_patterns.values_mut() {
+                    texts.retain(|text| !gone.contains(text));
+                }
+                scan.found_patterns.retain(|_, texts| !texts.is_empty());
+                scan.keyword_matches.retain(|kw| !gone.contains(kw));
+                scan.regex_matches.retain(|name| !gone.contains(name));
+                if scan.found_patterns.is_empty() {
+                    return;
+                }
+                // and from the value the trees read, which they take apart themselves
+                for text in gone.iter().filter(|text| !text.is_empty()) {
+                    blank(&mut scan.unescaped_line, text.as_bytes());
+                }
             }
         }
 
@@ -602,7 +648,7 @@ impl Sink<'_> {
             let text = decoded.unwrap_or(value);
             let in_path = || extra::addresses_in_path(text).find_map(extra::construct).filter(|_| location == "url");
             let decoded = decoded.filter(|decoded| *decoded != value);
-            let found = extra::construct(value).or_else(|| decoded.and_then(extra::construct)).or_else(in_path);
+            let found = extra::construct_or_command(value).or_else(|| decoded.and_then(extra::construct_or_command)).or_else(in_path);
             if let Some((name, kind, score)) = found.filter(|(name, _, _)| location != "url" || !extra::ONLY_IN_PARAMETERS.contains(name)) {
                 self.report_certain(location, named, name, kind, score);
             }
@@ -655,8 +701,30 @@ impl Sink<'_> {
     }
 }
 
+/// Every occurrence of `text` in `line` turned to spaces.
+fn blank(line: &mut [u8], text: &[u8]) {
+    let mut at = 0;
+    while let Some(found) = line[at..].windows(text.len()).position(|w| w == text) {
+        let start = at + found;
+        line[start..start + text.len()].fill(b' ');
+        at = start + text.len();
+    }
+}
+
+impl Sink<'_> {
+    /// Checked before each value, so that a part made of many values cannot
+    /// run on: a header of a thousand list items is a thousand scans.
+    fn past_deadline(&mut self) -> bool {
+        self.out_of_time |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        self.out_of_time
+    }
+}
+
 impl ValueReceiver for Sink<'_> {
     fn on_markup(&mut self, markup: &[u8], context: &ValueContext) {
+        if self.past_deadline() {
+            return;
+        }
         let location = String::from_utf8_lossy(context.location);
         let param = String::from_utf8_lossy(context.param_name);
         if extra::xml_declarations(markup) {
@@ -670,13 +738,28 @@ impl ValueReceiver for Sink<'_> {
         }
     }
 
+    fn on_list(&mut self, list: &[u8], context: &ValueContext) {
+        if self.past_deadline() {
+            return;
+        }
+        let location = String::from_utf8_lossy(context.location);
+        let param = String::from_utf8_lossy(context.param_name);
+        let decoded = list.iter().any(|c| matches!(c, b'%' | b'&' | b'\\' | b'+')).then(|| unescape(list));
+        self.constructs(list, decoded.as_deref(), &location, &param);
+    }
+
     fn on_value(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize, context: &ValueContext) -> i32 {
+        if self.past_deadline() {
+            return 0;
+        }
         let location = String::from_utf8_lossy(context.location);
         let param = String::from_utf8_lossy(context.param_name);
         let is = |part: &str| location == part;
 
         // Cookies set by analytics scripts: random-looking, and on every site
-        if is("cookie") && ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].iter().any(|name| param.contains(name)) {
+        let analytics = ["_ga", "_gid", "_gat", "fnserr", "__fn1522082288", "_fn_nsess"].contains(&param.as_ref())
+            || ["_ga_", "_gac_", "_gat_"].iter().any(|prefix| param.starts_with(prefix));
+        if is("cookie") && analytics {
             return 0;
         }
         if is("cookie") && extra::client_side_cookie(&param) {
@@ -735,7 +818,7 @@ impl ValueReceiver for Sink<'_> {
         let split_url = context.key_depth == 2 && is("url") && !param.is_empty() && key != b"url.id";
         let odd_name = context.depth == 0
             && (is("cookie") || is("referer_param") || is("url_param") || is("body"))
-            && !self.model.signatures.good_header_name.has_match(key);
+            && !self.model.signatures.good_header_name.has_sure_match(key);
         if bad_encoding || split_url || odd_name {
             self.judge(key, &location, &param, false, None);
         }
@@ -884,6 +967,24 @@ fn wide_text(start: &[u8]) -> bool {
     start.starts_with(&[0xff, 0xfe]) || start.starts_with(&[0xfe, 0xff]) || start.len() >= 4 && start.iter().filter(|c| **c == 0).count() * 3 >= start.len()
 }
 
+/// The `charset` a Content-Type declares, without punctuation and in lower case.
+fn declared_charset(content_type: &[u8]) -> Option<Vec<u8>> {
+    content_type.split(|c| *c == b';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_at(parameter.iter().position(|c| *c == b'=')?);
+        same_name(name.trim_ascii(), "charset").then(|| value.iter().filter(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect())
+    })
+}
+
+/// Whether a charset writes ASCII characters as their ASCII bytes, which is
+/// what the signatures read.
+fn ascii_compatible(charset: &[u8]) -> bool {
+    const FAMILIES: [&[u8]; 20] = [
+        b"utf8", b"usascii", b"ascii", b"ansix341968", b"iso8859", b"latin", b"l1", b"windows125", b"cp125", b"ibm819", b"cp819",
+        b"koi8", b"shiftjis", b"sjis", b"windows31j", b"eucjp", b"euckr", b"gb2312", b"gbk", b"big5",
+    ];
+    FAMILIES.iter().any(|family| charset.starts_with(family)) || charset == b"gb18030"
+}
+
 fn decode_percent(text: &[u8]) -> Vec<u8> {
     if !check_url_encoded(text) {
         return text.to_vec();
@@ -924,10 +1025,10 @@ pub struct Inspector<'a> {
     cache_context: Option<Vec<u8>>,
     /// The Content-Type header's value: it decides how some values are read.
     content_type_value: Vec<u8>,
-    /// When reading the body has to stop.
-    pub deadline: Option<Instant>,
+    /// When reading has to stop.
+    deadline: Option<Instant>,
     /// The deadline passed before the body was read through.
-    pub out_of_time: bool,
+    out_of_time: bool,
 }
 
 impl<'a> Inspector<'a> {
@@ -939,7 +1040,7 @@ impl<'a> Inspector<'a> {
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(path).filter(|reporter| tuning.monitoring.contains(reporter.name())) },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(path).filter(|reporter| tuning.monitoring.contains(reporter.name())), deadline: None, out_of_time: false },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -950,6 +1051,17 @@ impl<'a> Inspector<'a> {
             deadline: None,
             out_of_time: false,
         }
+    }
+
+    /// When reading and scanning have to stop.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+        self.sink.deadline = deadline;
+    }
+
+    /// The deadline passed before everything was read and scanned.
+    pub fn out_of_time(&self) -> bool {
+        self.out_of_time || self.sink.out_of_time
     }
 
     fn feed(&mut self, parser: &mut dyn Parser, data: &[u8]) {
@@ -1082,7 +1194,7 @@ impl<'a> Inspector<'a> {
 
     /// A value of the shape its header normally has is not worth scanning.
     fn is_clean(&self, name: &[u8], value: &[u8]) -> bool {
-        self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_match(value))
+        self.model.signatures.headers.iter().find(|(known, _)| same_name(name, known)).is_some_and(|(_, shape)| shape.has_sure_match(value))
     }
 
     fn header(&mut self, name: &[u8], value: &[u8]) {
@@ -1112,7 +1224,7 @@ impl<'a> Inspector<'a> {
         } else if same_name(name, "content-type") {
             self.header_value(name, value);
         } else {
-            if !name.is_empty() && !self.model.signatures.good_header_name.has_match(name) {
+            if !name.is_empty() && !self.model.signatures.good_header_name.has_sure_match(name) {
                 self.deep.key.push(b"header", true);
                 self.feed(&mut ParserRaw::new(0, name), name);
                 self.deep.key.pop(true);
@@ -1171,7 +1283,7 @@ impl<'a> Inspector<'a> {
         let before = self.sink.found;
         inspect(self);
         // a part not read to the end is not known to be clean
-        if self.sink.found == before && !self.out_of_time {
+        if self.sink.found == before && !self.out_of_time() {
             self.model.clean.mark_clean(key);
         }
     }
@@ -1195,11 +1307,11 @@ impl<'a> Inspector<'a> {
     /// Whether the deadline has passed; notes it when it has.
     fn past_deadline(&mut self) -> bool {
         self.out_of_time |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        self.out_of_time
+        self.out_of_time()
     }
 
     fn body_piece(&mut self, data: &[u8]) {
-        if self.skip || self.out_of_time || data.is_empty() {
+        if self.skip || self.out_of_time() || data.is_empty() {
             return;
         }
         if self.body_len == 0 && matches!(self.content_type, ContentType::Xml | ContentType::Html | ContentType::Unknown) && hides_as_xml(data) {
@@ -1210,6 +1322,12 @@ impl<'a> Inspector<'a> {
         // text to a backend that honours the charset or the byte order mark.
         if self.body_len == 0 && matches!(self.content_type, ContentType::Json | ContentType::UrlEncoded) && wide_text(data) {
             self.sink.report_certain("body", "", "body_encoding", "Evasion Techniques", 9.0);
+        }
+        // Declared in a charset like EBCDIC, the body reads as noise here and
+        // as text to a backend that honours the declaration
+        let parsed = matches!(self.content_type, ContentType::Json | ContentType::UrlEncoded | ContentType::MultipartForm | ContentType::Xml | ContentType::Gql);
+        if self.body_len == 0 && parsed && declared_charset(&self.content_type_value).is_some_and(|charset| !ascii_compatible(&charset)) {
+            self.sink.report_certain("body", "", "body_charset", "Evasion Techniques", 9.0);
         }
         if self.content_type == ContentType::UrlEncoded && self.body.is_none() {
             self.form.extend_from_slice(data);
@@ -1233,7 +1351,7 @@ impl<'a> Inspector<'a> {
         // `name=value` alone is scanned whole, as in the original; only its
         // name is noted for exceptions and the report
         let name = form.iter().position(|c| *c == b'=').map(|at| &form[..at]);
-        let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_match(name));
+        let one_field = !form.contains(&b'&') && name.is_some_and(|name| !name.is_empty() && self.model.signatures.good_header_name.has_sure_match(name));
         if one_field {
             self.sink.form_field = name.map(|name| String::from_utf8_lossy(name).into_owned());
         }
@@ -1325,6 +1443,32 @@ mod tests {
     fn default_tuning() -> &'static Tuning {
         static TUNING: OnceLock<Tuning> = OnceLock::new();
         TUNING.get_or_init(Tuning::default)
+    }
+
+    #[test]
+    fn sql_shaped_like_an_element_path_is_still_found() {
+        let Some(m) = model() else { return };
+        for uri in [
+            "/item?id=1+union+select+password+from+users%23a",
+            "/item?id=-1+union+select+authentication_string+from+mysql.user",
+            "/item?id=1+union+select+column_name+from+information_schema.key_column_usage%23a",
+            "/item?id=1+or+2>1%23a",
+            "/item?id=1+and+password>0x61%23a",
+        ] {
+            assert!(inspect(m, default_tuning(), uri, &[], None).is_some(), "{uri}");
+        }
+        let path = "/item?s=div%23main+ul.menu+li:nth-child(2)+a";
+        assert!(inspect(m, default_tuning(), path, &[], None).is_none());
+    }
+
+    #[test]
+    fn only_analytics_cookies_by_name_are_skipped() {
+        let Some(m) = model() else { return };
+        for cookie in ["user_game=1' union select password from users--", "is_gateway=<script>alert(1)</script>"] {
+            assert!(inspect(m, default_tuning(), "/", &[("Cookie", cookie)], None).is_some(), "{cookie}");
+        }
+        let analytics = "_ga_ABC123=1' union select password from users--; _gat_UA-1=<script>alert(1)</script>";
+        assert!(inspect(m, default_tuning(), "/", &[("Cookie", analytics)], None).is_none());
     }
 
     #[test]
@@ -1542,6 +1686,23 @@ mod tests {
         assert_eq!(inspect(m, no_sqli, attack, &[], None), None);
         // other kinds are still caught
         assert!(inspect(m, no_sqli, "/?q=<script>alert(document.cookie)</script>", &[], None).is_some());
+        // a kind left alone is let through, not refused under the names of
+        // the weaker kinds the same value touches
+        let no_xss = leak(r#"{"disabled_attack_types":["Cross Site Scripting"]}"#);
+        let script = "/search.html?q=%3Cscript%3Ealert(document.cookie)%3C%2Fscript%3E";
+        assert!(inspect(m, default_tuning(), script, &[], None).is_some_and(|hit| hit.threat == ThreatLevel::High));
+        let left = inspect(m, no_xss, script, &[], None);
+        assert!(left.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&left));
+        // what the value matches besides is judged on its own, without the
+        // evidence of the kind left alone
+        let iframe = "/search.html?q=%3Ciframe%20src%3D%27javascript%3Aalert(1)%27%3E%3C%2Fiframe%3E";
+        let on = inspect(m, default_tuning(), iframe, &[], None).unwrap();
+        let off = inspect(m, no_xss, iframe, &[], None);
+        assert!(on.finding.attack_types.contains("Cross Site Scripting"));
+        assert!(off.as_ref().is_none_or(|hit| !hit.finding.attack_types.contains("Cross Site Scripting") && hit.finding.score < on.finding.score), "{}", describe(&off));
+        assert!(inspect(m, no_xss, attack, &[], None).is_some_and(|hit| hit.threat >= ThreatLevel::Medium));
+        let both = "/search.html?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E%27%20UNION%20SELECT%20password%20FROM%20users--";
+        assert!(inspect(m, no_xss, both, &[], None).is_some_and(|hit| hit.threat >= ThreatLevel::Medium && hit.finding.attack_types.contains("SQL Injection")));
 
         for exception in [
             r#"{"path":"/products"}"#,
@@ -1612,6 +1773,53 @@ mod tests {
     }
 
     #[test]
+    fn a_body_in_a_charset_that_hides_ascii_is_refused() {
+        let Some(m) = model() else { return };
+        // `q=1' union select password from users--` in IBM037
+        let ebcdic = b"\x98\x7e\xf1\x7d\x40\xa4\x95\x89\x96\x95\x40\xa2\x85\x93\x85\x83\xa3\x40\x97\x81\xa2\xa2\xa6\x96\x99\x84\x40\x86\x99\x96\x94\x40\xa4\xa2\x85\x99\xa2\x60\x60";
+        for content_type in ["application/x-www-form-urlencoded; charset=ibm037", "application/json;charset=\"cp500\"", "multipart/form-data; boundary=x; charset=utf-7"] {
+            let hit = inspect(m, default_tuning(), "/x", &[("Content-Type", content_type)], Some(ebcdic));
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat == ThreatLevel::High && hit.finding.keywords == ["body_charset"]), "{content_type}: {}", describe(&hit));
+        }
+        for charset in ["utf-8", "UTF-8", "iso-8859-1", "windows-1252", "Shift_JIS", "us-ascii"] {
+            let content_type = format!("application/x-www-form-urlencoded; charset={charset}");
+            assert!(inspect(m, default_tuning(), "/x", &[("Content-Type", &content_type)], Some(b"q=shoes&page=2")).is_none(), "{charset}");
+        }
+        assert_eq!(declared_charset(b"text/html; Charset = \"ISO-8859-1\""), Some(b"iso88591".to_vec()));
+        assert_eq!(declared_charset(b"application/json"), None);
+    }
+
+    #[test]
+    fn padding_that_exhausts_the_signatures_does_not_hide_a_value() {
+        let Some(m) = model() else { return };
+        let form = [("Content-Type", "application/x-www-form-urlencoded")];
+        for attack in ["1%3Bdrop%20table%20users", "admin'--"] {
+            let body = format!("q={}{attack}", "'".repeat(20_000));
+            let hit = inspect(m, default_tuning(), "/x", &form, Some(body.as_bytes()));
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat >= ThreatLevel::Medium), "{attack}: {}", describe(&hit));
+        }
+    }
+
+    #[test]
+    fn attacks_are_not_learned_as_ordinary() {
+        let Some(m) = model() else { return };
+        let learning = Learning::new(m, LearningConfig::default()).unwrap();
+        let attack = "/api/items?id=1'%20union%20select%20password%20from%20users--";
+        let window = std::time::Duration::from_secs(120 * 60);
+        learning.tick(std::time::Duration::ZERO);
+        for round in 1..=6u32 {
+            for sender in ["198.51.100.1", "198.51.100.2", "198.51.100.3"] {
+                learning_inspect(m, &learning, sender, attack);
+            }
+            assert!(learning.tick(window * round));
+        }
+        for uri in [attack, "/api/items?id=2'%20union%20select%20password%20from%20users--"] {
+            let hit = learning_inspect(m, &learning, "203.0.113.9", uri);
+            assert!(hit.as_ref().is_some_and(|hit| hit.threat == ThreatLevel::High), "{uri}: {}", describe(&hit));
+        }
+    }
+
+    #[test]
     fn a_senders_record_weighs_on_the_verdict() {
         let Some(m) = model() else { return };
         let learning = Learning::new(m, LearningConfig::default()).unwrap();
@@ -1653,8 +1861,12 @@ mod tests {
         let after = learning_inspect(m, &learning, "198.51.100.2", search);
         assert!(after.as_ref().is_none_or(|hit| hit.threat < ThreatLevel::Medium), "{}", describe(&after));
 
-        // a sender named by a header counts as one sender, whatever its address
-        let ids = crate::source_id::SourceIdentifiers::new(&[crate::source_id::IdentifierConfig { source: "header".into(), values: vec!["x-user".into()] }]).unwrap();
+        // a sender named by a header its proxy sets counts as one sender, whatever its address
+        let ids = crate::source_id::SourceIdentifiers::new(&[
+            crate::source_id::IdentifierConfig { source: "header".into(), values: vec!["x-user".into()] },
+            crate::source_id::IdentifierConfig { source: "x_forwarded_for".into(), values: vec!["198.51.100.0/24".into()] },
+        ])
+        .unwrap();
         let headers = [("x-user", &b"alice"[..])];
         assert_eq!(ids.identify("198.51.100.3", headers.iter().copied()), "alice");
     }
@@ -1715,13 +1927,14 @@ mod tests {
         // and a part not read through is not remembered as clean
         let mut inspector = Inspector::new(m, default_tuning(), "/");
         inspector.cache_context = Some(b"deadline".to_vec());
-        inspector.deadline = Some(Instant::now());
+        inspector.set_deadline(Some(Instant::now()));
         inspector.cached(&[b"body", &body], |inspector| inspector.body(&body));
-        assert!(inspector.out_of_time && !m.clean.is_clean(m.clean.key(b"deadline", &[b"body", &body])));
+        assert!(inspector.out_of_time() && !m.clean.is_clean(m.clean.key(b"deadline", &[b"body", &body])));
         // `inspect` itself reads everything, whatever the origin says
         let origin = Origin { uri: "/api", deadline: Some(Instant::now()), ..Default::default() };
         let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type: Some(b"application/json"), data: &body };
         assert!(super::inspect(m, default_tuning(), None, &origin, part).is_some());
     }
 }
+
 

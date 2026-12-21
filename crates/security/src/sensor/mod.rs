@@ -12,6 +12,7 @@ pub(crate) mod probes;
 pub use analysis::{Finding, Kind, ServerView, Severity};
 
 use crate::challenge::{Challenge, ChallengeConfig, Gate, GateRequest, Step, PUZZLES};
+use crate::packed::Packed;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -34,10 +35,23 @@ const MAX_PAGES: usize = 4;
 /// Clients one visitor's reports are remembered from: a browser, and the same
 /// browser after an update changed its User-Agent.
 const MAX_CLIENTS: usize = 4;
+/// Pages without their script fetched that are remembered per visitor. All of
+/// them unfetched at once is no browser: one fetches the script as soon as it
+/// reads the page.
+const UNFETCHED: usize = 16;
+/// Pages left without their script past the grace period after which the
+/// visitor's reports no longer speak for whoever shows its cookie.
+const UNFETCHED_LATE: usize = 5;
+/// Scripts fetched and never run, net of the pages that did report. Tabs
+/// closed early and pages past `MAX_PAGES` add to it, so it is generous.
+const MAX_SILENT_SCRIPTS: u16 = 32;
+/// Pages fetched ahead of a navigation (`Sec-Purpose: prefetch`) since the
+/// script was last fetched. Browsers fetch those without running them.
+const MAX_AHEAD: u16 = 64;
 /// Reports are a few kilobytes; anything much larger is not from the script.
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorConfig {
     /// Folder with the built script variants and their `manifest.json`: `sensor/dist`.
@@ -165,6 +179,13 @@ struct Session {
     /// whose own pages reported: what the reports say holds for them, not for
     /// whoever else shows the cookie.
     clients: Vec<(u64, u128)>,
+    /// When the pages whose script was not fetched yet went out, in
+    /// milliseconds after `created`, oldest first: what a client that reads
+    /// pages without running them leaves behind, cookie or not.
+    unfetched: [u32; UNFETCHED],
+    unfetched_len: u8,
+    silent_scripts: u16,
+    ahead: u16,
 }
 
 impl Session {
@@ -180,7 +201,59 @@ impl Session {
             reports: 0,
             last_report: None,
             clients: Vec::new(),
+            unfetched: [0; UNFETCHED],
+            unfetched_len: 0,
+            silent_scripts: 0,
+            ahead: 0,
         }
+    }
+
+    fn now_ms(&self) -> u32 {
+        self.created.elapsed().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// A page went out with the script tag in it; `ahead`: fetched ahead of
+    /// a navigation that may never come.
+    fn tagged(&mut self, ahead: bool) {
+        self.pages_tagged += 1;
+        if ahead {
+            self.ahead = self.ahead.saturating_add(1);
+            return;
+        }
+        let now = self.now_ms();
+        let len = usize::from(self.unfetched_len);
+        if len == UNFETCHED {
+            self.unfetched.copy_within(1.., 0);
+            self.unfetched[UNFETCHED - 1] = now;
+        } else {
+            self.unfetched[len] = now;
+            self.unfetched_len += 1;
+        }
+    }
+
+    /// The script was fetched: for the page waiting longest for it.
+    fn script_fetched(&mut self) {
+        if self.unfetched_len > 0 {
+            self.unfetched.copy_within(1.., 0);
+            self.unfetched_len -= 1;
+        }
+        self.silent_scripts = self.silent_scripts.saturating_add(1);
+        self.ahead = 0;
+    }
+
+    /// A page's first report arrived.
+    fn first_report(&mut self) {
+        self.silent_scripts = self.silent_scripts.saturating_sub(1);
+    }
+
+    /// Whether pages keep going to this visitor that never run the script:
+    /// then what its reports found holds for none of them. A cookie a real
+    /// browser earned, used by a program that only reads pages, ends here.
+    fn lapsed(&self, grace: Duration) -> bool {
+        let len = usize::from(self.unfetched_len);
+        let (now, grace) = (self.now_ms(), grace.as_millis().min(u32::MAX as u128) as u32);
+        let late = self.unfetched[..len].iter().filter(|&&t| now.saturating_sub(t) > grace).count();
+        len == UNFETCHED || late >= UNFETCHED_LATE || self.silent_scripts >= MAX_SILENT_SCRIPTS || self.ahead > MAX_AHEAD
     }
 
     /// Forgets reports older than `ttl`: the visitor starts over.
@@ -207,6 +280,10 @@ struct Audience {
 const AUDIENCE_WINDOW: Duration = Duration::from_secs(3600);
 /// Tagged pages without one report after which a client is not running the script.
 const SILENT_PAGES: u32 = 3;
+/// Pages without one report that end the grace period early. Browsers report
+/// within seconds of their first page, however many they open at once; a
+/// program that drops its cookies reads as many as it likes in that time.
+const SILENT_PAGES_IN_GRACE: u32 = 16;
 /// With reports among them: pages after which fewer than one report in
 /// `SILENT_RATIO` pages means the same. People behind one address all report;
 /// a program among them that loads far more pages than all of them does not.
@@ -260,15 +337,34 @@ struct Variant {
     /// The script, split around the config marker.
     before: String,
     after: String,
+    /// The same, compressed once.
+    packed: Packed,
     key: [u8; 32],
 }
 
-#[derive(Deserialize)]
+/// A script handed out: one of the builds, with its visitor's config.
+pub struct Script<'a> {
+    variant: &'a Variant,
+    config: String,
+}
+
+impl Script<'_> {
+    pub fn text(&self) -> String {
+        let Variant { before, after, .. } = self.variant;
+        format!("{before}{}{after}", self.config)
+    }
+
+    pub fn gzip(&self) -> Vec<u8> {
+        self.variant.packed.gzip(&[&self.config])
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct Manifest {
     variants: Vec<ManifestVariant>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ManifestVariant {
     file: String,
     key: String,
@@ -319,7 +415,7 @@ impl Sensor {
             if script.to_ascii_lowercase().contains("</script") {
                 return Err("sensor script must not contain a closing script tag".into());
             }
-            variants.push(Variant { before: before.to_string(), after: after.to_string(), key: *key });
+            variants.push(Variant { before: before.to_string(), after: after.to_string(), packed: Packed::new(&[before, after]), key: *key });
         }
         // its own key, so a pass can never be mistaken for anything else we sign
         let mut challenge_key = <Hmac<Sha256> as Mac>::new_from_slice(&secret).expect("any key length");
@@ -372,14 +468,13 @@ impl Sensor {
     pub fn visitor<'a>(&self, cookie: &'a str) -> Option<&'a str> {
         let (sid, tag) = cookie.split_once('.')?;
         let expected = B64.encode(&self.mac("cookie", &[sid.as_bytes()])[..12]);
-        // not secret-dependent timing: both sides are public to the holder
-        (tag == expected).then_some(sid)
+        crate::same(tag.as_bytes(), expected.as_bytes()).then_some(sid)
     }
 
     /// An HTML page went out with the script tag in it, to this visitor at
     /// this address and TLS fingerprint.
-    pub fn page_tagged(&self, sid: &str, ip: Option<IpAddr>, ja4: &str) {
-        self.session(sid).lock().unwrap().pages_tagged += 1;
+    pub fn page_tagged(&self, sid: &str, ip: Option<IpAddr>, ja4: &str, ahead: bool) {
+        self.session(sid).lock().unwrap().tagged(ahead);
         self.audience(ip, ja4, |a| a.tagged += 1);
     }
 
@@ -413,7 +508,7 @@ impl Sensor {
     pub fn silence(&self, ip: IpAddr, ja4: &str) -> Option<Silence> {
         let a = self.audiences.get(&self.audience_key(ip, ja4))?;
         if a.reports == 0 {
-            if a.since.elapsed() <= self.grace {
+            if a.since.elapsed() <= self.grace && a.tagged < SILENT_PAGES_IN_GRACE {
                 return None;
             }
             return match a.tagged {
@@ -458,7 +553,7 @@ impl Sensor {
         };
         let mut s = session.lock().unwrap();
         s.expire(self.session_ttl);
-        if s.reports == 0 || (person && !s.human_input) || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
+        if s.reports == 0 || (person && !s.human_input) || s.lapsed(self.grace) || !s.findings.iter().all(|f| f.severity < Severity::Medium) {
             return false;
         }
         // From the same network too: what spares a client an attack's measures
@@ -473,19 +568,19 @@ impl Sensor {
     }
 
     /// The script for one page load, with its own key, nonce and challenge inside.
-    pub fn script_for(&self, sid: &str, view: &ServerView) -> String {
+    pub fn script_for(&self, sid: &str, view: &ServerView) -> Script<'_> {
         self.issue(sid, view, None)
     }
 
     /// The script for a challenge page: it also does the proof of work, drives the
     /// page, and reports back for a verdict.
-    pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> String {
+    pub fn challenge_script(&self, sid: &str, view: &ServerView, request: GateRequest) -> Script<'_> {
         let claimed = crate::ua::parse(view.user_agent);
         let mobile = claimed.mobile || matches!(claimed.os, crate::ua::Os::Android | crate::ua::Os::Ios);
         self.issue(sid, view, Some((request, mobile)))
     }
 
-    fn issue(&self, sid: &str, view: &ServerView, gate: Option<(GateRequest, bool)>) -> String {
+    fn issue(&self, sid: &str, view: &ServerView, gate: Option<(GateRequest, bool)>) -> Script<'_> {
         let nonce = B64.encode(random::<9>());
         let challenge_text = B64.encode(random::<6>());
         let seed = u32::from_le_bytes(random());
@@ -511,6 +606,7 @@ impl Sensor {
         let mut s = session.lock().unwrap();
         s.expire(self.session_ttl);
         s.scripts_served += 1;
+        s.script_fetched();
         s.first_script.get_or_insert_with(Instant::now);
         if s.pages.len() >= MAX_PAGES {
             s.pages.remove(0);
@@ -527,8 +623,7 @@ impl Sensor {
         });
         drop(s);
 
-        let Variant { before, after, .. } = &self.variants[variant];
-        format!("{before}{}{after}", B64.encode(config.to_string()))
+        Script { variant: &self.variants[variant], config: B64.encode(config.to_string()) }
     }
 
     /// Opens and judges a report. On success returns the JSON to answer with, which
@@ -582,6 +677,9 @@ impl Sensor {
         let next_key = self.report_key(sid, &page.nonce, seq + 1);
 
         s.reports += 1;
+        if first {
+            s.first_report();
+        }
         s.last_report = Some(Instant::now());
         s.human_input |= result.human_input;
         // the client this page was served to and reported from is now measured
@@ -657,9 +755,14 @@ impl Sensor {
         let session = self.sessions.get(sid)?;
         let mut s = session.lock().unwrap();
         s.expire(self.session_ttl);
+        let missing = || Assessment { outcome: Outcome::Missing, findings: Vec::new(), human_input: false };
+        let lapsed = s.lapsed(self.grace);
         if s.reports > 0 {
             let measured = s.clients.contains(&(self.client(ja4, user_agent), network(ip)));
             let assessment = Assessment::from_findings(s.findings.clone(), measured && s.human_input);
+            if lapsed && matches!(assessment.outcome, Outcome::Clean | Outcome::Odd) {
+                return Some(missing());
+            }
             return (measured || assessment.outcome != Outcome::Clean).then_some(assessment);
         }
         // Fetching the script twice without ever running it, or loading page after page
@@ -667,11 +770,7 @@ impl Sensor {
         // people do close a tab before it finishes loading.
         let held_script = s.scripts_served >= 2 && s.first_script.is_some_and(|t| t.elapsed() > self.grace);
         let ignored_tag = s.scripts_served == 0 && s.pages_tagged >= 3 && s.created.elapsed() > self.grace;
-        (held_script || ignored_tag).then(|| Assessment {
-            outcome: Outcome::Missing,
-            findings: Vec::new(),
-            human_input: false,
-        })
+        (held_script || ignored_tag || lapsed).then(missing)
     }
 }
 

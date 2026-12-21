@@ -3,15 +3,17 @@
 
 use crate::config::{LoadBalancing, UpstreamConfig};
 use pingora::lb::discovery::Static;
-use pingora::lb::health_check::TcpHealthCheck;
+use async_trait::async_trait;
+use pingora::connectors::TransportConnector;
+use pingora::lb::health_check::HealthCheck;
+use pingora::upstreams::peer::BasicPeer;
+use std::sync::OnceLock;
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backend, Backends, LoadBalancer};
-use pingora::server::Server;
-use pingora::services::background::background_service;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs};
+use futures_util::FutureExt;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Above this a weight stops being a ratio and starts being a typo.
 const MAX_WEIGHT: usize = 1000;
@@ -24,26 +26,24 @@ pub enum Balancer {
     IpHash(Arc<LoadBalancer<Consistent>>),
 }
 
-pub struct HealthCheck {
-    pub check: Box<TcpHealthCheck>,
-    pub interval: Duration,
-}
-
 impl Balancer {
-    /// Builds the balancer and registers its health checker with the server.
-    pub fn start(
-        method: LoadBalancing,
-        upstreams: &[UpstreamConfig],
-        health: HealthCheck,
-        name: &str,
-        server: &mut Server,
-    ) -> Result<Self, String> {
+    /// The balancer of a site's origins, which `check` keeps health-checked.
+    pub fn new(method: LoadBalancing, upstreams: &[UpstreamConfig], check: Probe) -> Result<Arc<Self>, String> {
         let backends = resolve(upstreams)?;
-        Ok(match method {
-            LoadBalancing::RoundRobin => Self::RoundRobin(start(backends, health, name, server)),
-            LoadBalancing::Random => Self::Random(start(backends, health, name, server)),
-            LoadBalancing::IpHash => Self::IpHash(start(backends, health, name, server)),
-        })
+        Ok(Arc::new(match method {
+            LoadBalancing::RoundRobin => Self::RoundRobin(with_check(backends, check)),
+            LoadBalancing::Random => Self::Random(with_check(backends, check)),
+            LoadBalancing::IpHash => Self::IpHash(with_check(backends, check)),
+        }))
+    }
+
+    /// Checks every origin once.
+    pub async fn check(&self) {
+        match self {
+            Self::RoundRobin(lb) => lb.backends().run_health_check(true).await,
+            Self::Random(lb) => lb.backends().run_health_check(true).await,
+            Self::IpHash(lb) => lb.backends().run_health_check(true).await,
+        }
     }
 
     /// A healthy backend if there is one, else any backend. Health checks fail
@@ -60,6 +60,24 @@ impl Balancer {
                 Some(IpAddr::V6(ip)) => pick(lb, &ip.octets()),
                 None => pick(lb, b""),
             },
+        }
+    }
+}
+
+impl Balancer {
+    /// Each backend, its weight, and whether its health check passes.
+    pub fn health(&self) -> Vec<(String, usize, bool)> {
+        fn of<S: BackendSelection + 'static>(lb: &LoadBalancer<S>) -> Vec<(String, usize, bool)>
+        where
+            S::Iter: BackendIter,
+        {
+            let backends = lb.backends();
+            backends.get_backend().iter().map(|b| (b.addr.to_string(), b.weight, backends.ready(b))).collect()
+        }
+        match self {
+            Self::RoundRobin(lb) => of(lb),
+            Self::Random(lb) => of(lb),
+            Self::IpHash(lb) => of(lb),
         }
     }
 }
@@ -108,26 +126,44 @@ where
 {
     let lb = LoadBalancer::from_backends(Backends::new(Static::new(backends)));
     // A static list has nothing to wait for; this only moves it into the selector
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("build runtime")
-        .block_on(lb.update())
-        .expect("static discovery cannot fail");
+    lb.update().now_or_never().expect("a static list does not wait").expect("static discovery cannot fail");
     lb
 }
 
-fn start<S>(backends: BTreeSet<Backend>, health: HealthCheck, name: &str, server: &mut Server) -> Arc<LoadBalancer<S>>
+fn with_check<S>(backends: BTreeSet<Backend>, check: Probe) -> Arc<LoadBalancer<S>>
 where
     S: BackendSelection + Send + Sync + 'static,
     S::Iter: BackendIter,
 {
     let mut lb = build::<S>(backends);
-    lb.set_health_check(health.check);
-    lb.health_check_frequency = Some(health.interval);
-    let service = background_service(name, lb);
-    let lb = service.task();
-    server.add_service(service);
-    lb
+    lb.set_health_check(Box::new(check));
+    Arc::new(lb)
+}
+
+/// Whether an origin takes a TCP connection, and a TLS one when `peer` has a
+/// name to ask for: the check Pingora's `TcpHealthCheck` makes, but through
+/// one connector for every site, where each of those holds a TLS context of
+/// its own (most of a megabyte).
+pub struct Probe {
+    pub peer: BasicPeer,
+}
+
+fn connector() -> &'static TransportConnector {
+    static SHARED: OnceLock<TransportConnector> = OnceLock::new();
+    SHARED.get_or_init(|| TransportConnector::new(None))
+}
+
+#[async_trait]
+impl HealthCheck for Probe {
+    fn health_threshold(&self, _success: bool) -> usize {
+        1
+    }
+
+    async fn check(&self, target: &Backend) -> pingora::Result<()> {
+        let mut peer = self.peer.clone();
+        peer._address = target.addr.clone();
+        connector().get_stream(&peer).await.map(drop)
+    }
 }
 
 #[cfg(test)]

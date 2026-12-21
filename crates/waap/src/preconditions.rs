@@ -10,14 +10,45 @@
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// The word of signatures that have no precondition: always present.
 pub const EMPTY_WORD: usize = 0;
 /// Occurrences of one literal that are looked at; the last one stands for all the rest.
-const MAX_OCCURRENCES: u32 = 3;
+const MAX_OCCURRENCES: u8 = 3;
 
-pub type WordSet = BTreeSet<usize>;
+/// The words found in a value: one bit per word, walked in the words' order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordSet {
+    bits: Vec<u64>,
+}
+
+impl WordSet {
+    fn new(words: usize) -> Self {
+        Self { bits: vec![0; words.div_ceil(64)] }
+    }
+
+    fn insert(&mut self, word: usize) {
+        self.bits[word / 64] |= 1 << (word % 64);
+    }
+
+    pub fn contains(&self, word: &usize) -> bool {
+        self.bits.get(word / 64).is_some_and(|bits| bits & (1 << (word % 64)) != 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits.iter().enumerate().flat_map(|(i, &bits)| {
+            let mut left = bits;
+            std::iter::from_fn(move || {
+                (left != 0).then(|| {
+                    let bit = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    i * 64 + bit
+                })
+            })
+        })
+    }
+}
 
 #[derive(Default)]
 struct Word {
@@ -42,16 +73,20 @@ pub struct Preconditions {
     words: Vec<Word>,
     regex_to_word: HashMap<String, usize>,
     literal_regexes: HashSet<String>,
-    /// Words that are implied by another word.
-    implied: HashMap<usize, Vec<usize>>,
-    /// Words implied once enough different words of a group were seen: (group, how many).
-    groups: HashMap<usize, Vec<(usize, usize)>>,
+    /// Per word, the words it implies.
+    implied: Vec<Vec<usize>>,
+    /// Per word, the groups it is in: (group, how many different words it needs).
+    groups: Vec<Vec<(usize, usize)>>,
     matcher: AhoCorasick,
     literals: Vec<Literal>,
 }
 
 fn is_word_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
+}
+
+fn per_word<T>(mut map: HashMap<usize, Vec<T>>, words: usize) -> Vec<Vec<T>> {
+    (0..words).map(|word| map.remove(&word).unwrap_or_default()).collect()
 }
 
 impl Preconditions {
@@ -151,6 +186,7 @@ impl Preconditions {
             .build(&patterns)
             .map_err(|e| format!("precondition matcher: {e}"))?;
 
+        let (implied, groups) = (per_word(implied, words.len()), per_word(groups, words.len()));
         Ok(Self { words, regex_to_word, literal_regexes, implied, groups, matcher, literals })
     }
 
@@ -172,17 +208,20 @@ impl Preconditions {
         self.words.iter().position(|w| w.text == text).unwrap()
     }
 
+    /// How many words there are, variants included.
+    pub fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
     fn add(&self, set: &mut WordSet, word: usize) {
-        if let Some(implied) = self.implied.get(&word) {
-            set.extend(implied);
-        }
+        self.implied[word].iter().for_each(|implied| set.insert(*implied));
         set.insert(word);
     }
 
     /// The words present in a value, including everything they imply.
     pub fn scan(&self, value: &[u8]) -> WordSet {
-        let mut set = WordSet::new();
-        let mut seen = vec![0u32; self.literals.len()];
+        let mut set = WordSet::new(self.words.len());
+        let mut seen = vec![0u8; self.literals.len()];
 
         for found in self.matcher.find_overlapping_iter(value) {
             let id = found.pattern().as_usize();
@@ -217,18 +256,25 @@ impl Preconditions {
         }
 
         // Groups: implied once enough of their different words were found
-        let mut members: HashMap<usize, HashSet<usize>> = HashMap::new();
+        // a word is in a group at most once, so counting words counts different ones
+        let mut members: Vec<(usize, usize)> = Vec::new();
         let mut complete = Vec::new();
-        for word in &set {
-            for (group, needed) in self.groups.get(word).into_iter().flatten() {
-                let found = members.entry(*group).or_default();
-                found.insert(*word);
-                if found.len() == *needed {
+        for word in set.iter() {
+            for (group, needed) in &self.groups[word] {
+                let found = match members.iter().position(|(g, _)| g == group) {
+                    Some(at) => at,
+                    None => {
+                        members.push((*group, 0));
+                        members.len() - 1
+                    }
+                };
+                members[found].1 += 1;
+                if members[found].1 == *needed {
                     complete.push(*group);
                 }
             }
         }
-        set.extend(complete);
+        complete.into_iter().for_each(|group| set.insert(group));
         set.insert(EMPTY_WORD);
         set
     }
@@ -257,7 +303,7 @@ mod tests {
     }
 
     fn found(p: &Preconditions, value: &str) -> Vec<String> {
-        p.scan(value.as_bytes()).into_iter().map(|w| p.words[w].text.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+        p.scan(value.as_bytes()).iter().map(|w| p.words[w].text.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
     }
 
     #[test]

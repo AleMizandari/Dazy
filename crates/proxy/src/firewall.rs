@@ -9,6 +9,11 @@
 //! shutdown, unless a newer instance has made it again by then; only its listening ports are filtered, so a ban never reaches
 //! anything else on the machine (SSH included). Needs the `nft` command and
 //! CAP_NET_ADMIN.
+//!
+//! With `xdp`, bans are dropped earlier still, at the network card (see
+//! `waf_xdp`), and the table is not made. Until the program can be attached
+//! (an instance being upgraded still holds the card) bans go to the table,
+//! and the program is tried again.
 
 use async_trait::async_trait;
 use log::{info, warn};
@@ -22,19 +27,27 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use waf_shield::{BanChange, Shield};
+use waf_xdp::Dropper;
 
-#[derive(Debug, Deserialize, Clone)]
+/// How often attaching the XDP program is tried again after it failed.
+const XDP_RETRY: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FirewallConfig {
     /// The nft command.
     pub nft: String,
     /// The proxy's table, in the inet family. Replaced at start.
     pub table: String,
+    /// Network interfaces to drop banned clients at with XDP, before the
+    /// kernel spends anything on their packets, instead of in the table.
+    /// Empty: the table only.
+    pub xdp: Vec<String>,
 }
 
 impl Default for FirewallConfig {
     fn default() -> Self {
-        Self { nft: "nft".into(), table: "waf".into() }
+        Self { nft: "nft".into(), table: "waf".into(), xdp: Vec::new() }
     }
 }
 
@@ -43,6 +56,9 @@ impl FirewallConfig {
         let name_ok = !self.table.is_empty() && self.table.len() <= 32 && self.table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !name_ok {
             return Err("firewall: `table` must be 1 to 32 letters, digits or _".into());
+        }
+        if let Some(bad) = self.xdp.iter().find(|name| name.is_empty() || name.len() > 15 || name.contains(['/', '\0']) || name.chars().any(char::is_whitespace)) {
+            return Err(format!("firewall: `xdp` names a network interface, not {bad:?}"));
         }
         Ok(())
     }
@@ -113,7 +129,7 @@ fn run(nft: &str, script: &str) -> Result<(), String> {
     }
 }
 
-/// Keeps the firewall's table in step with the shield's bans, once a second.
+/// Keeps the kernel's drop list in step with the shield's bans, once a second.
 pub struct Firewall {
     pub cfg: FirewallConfig,
     pub shield: Arc<Shield>,
@@ -121,27 +137,90 @@ pub struct Firewall {
     pub ports: Vec<u16>,
 }
 
+/// Where banned clients' packets are dropped.
+enum Kernel {
+    Xdp(Box<Dropper>),
+    Table,
+    /// Neither: the shield refuses banned clients itself.
+    Off,
+}
+
 impl Firewall {
     async fn apply(&self, script: String) -> Result<(), String> {
         let nft = self.cfg.nft.clone();
         tokio::task::spawn_blocking(move || run(&nft, &script)).await.map_err(|e| e.to_string())?
+    }
+
+    /// The XDP program on the configured interfaces, with every ban in force.
+    fn attach_xdp(&self) -> Result<Dropper, String> {
+        let mut dropper = Dropper::attach(&self.cfg.xdp, &self.ports, self.shield.config().capacity.bans)?;
+        for ban in self.shield.active_bans(Instant::now()).into_iter().filter(|ban| !ban.network) {
+            dropper.ban(ban.addr, if ban.addr.is_ipv4() { 32 } else { 64 }, u64::from(ban.secs))?;
+        }
+        if !dropper.generic.is_empty() {
+            warn!("firewall: the drivers of {:?} cannot run XDP; the kernel runs it, at a higher cost per packet", dropper.generic);
+        }
+        info!("firewall: banned clients are dropped by XDP on {:?}, ports {:?}", self.cfg.xdp, self.ports);
+        Ok(dropper)
+    }
+
+    async fn make_table(&self, chain: &str) -> Kernel {
+        let table = &self.cfg.table;
+        match self.apply(setup_script(table, chain, &self.ports)).await {
+            Ok(()) => {
+                info!("firewall: banned clients are dropped in table inet {table}, ports {:?}", self.ports);
+                Kernel::Table
+            }
+            Err(e) => {
+                warn!("firewall: the table could not be made ({e}); the shield refuses banned clients itself");
+                Kernel::Off
+            }
+        }
+    }
+
+    async fn remove_table(&self, chain: &str) {
+        let table = &self.cfg.table;
+        // one transaction: it fails, and removes nothing, when the chain is another instance's
+        if let Err(e) = self.apply(format!("flush chain inet {table} {chain}\ndelete table inet {table}\n")).await {
+            info!("firewall: table inet {table} left in place: {e}");
+        }
+    }
+
+    async fn apply_changes(&self, kernel: &mut Kernel, changes: &[BanChange]) -> Result<(), String> {
+        match kernel {
+            Kernel::Xdp(dropper) => changes.iter().try_for_each(|change| match *change {
+                BanChange::Imposed { addr, prefix, secs } => dropper.ban(addr, prefix, secs),
+                BanChange::Lifted { addr, prefix } => {
+                    dropper.lift(addr, prefix);
+                    Ok(())
+                }
+            }),
+            Kernel::Table => self.apply(changes_script(&self.cfg.table, changes)).await,
+            Kernel::Off => Ok(()),
+        }
     }
 }
 
 #[async_trait]
 impl BackgroundService for Firewall {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let table = &self.cfg.table;
         let chain = format!("banned_{}", std::process::id());
-        if let Err(e) = self.apply(setup_script(table, &chain, &self.ports)).await {
-            warn!("firewall: off, the table could not be made ({e}); the shield refuses banned clients itself");
-            return;
-        }
-        info!("firewall: banned clients are dropped in table inet {table}, ports {:?}", self.ports);
         // starts the shield's record of its bans
         self.shield.take_ban_changes();
+        let wants_xdp = !self.cfg.xdp.is_empty();
+        let mut kernel = match wants_xdp.then(|| self.attach_xdp()) {
+            Some(Ok(dropper)) => Kernel::Xdp(Box::new(dropper)),
+            Some(Err(e)) => {
+                warn!("firewall: XDP could not be attached ({e}); tried again every {}s, the table meanwhile", XDP_RETRY.as_secs());
+                self.make_table(&chain).await
+            }
+            None => match self.make_table(&chain).await {
+                Kernel::Off => return,
+                made => made,
+            },
+        };
         let (mut added, mut lifted, mut failed) = (0usize, 0usize, 0usize);
-        let mut summed = Instant::now();
+        let (mut summed, mut tried, mut dropped) = (Instant::now(), Instant::now(), 0u64);
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -150,7 +229,7 @@ impl BackgroundService for Firewall {
             let changes = self.shield.take_ban_changes();
             if !changes.is_empty() {
                 let imposed = changes.iter().filter(|c| matches!(c, BanChange::Imposed { .. })).count();
-                match self.apply(changes_script(table, &changes)).await {
+                match self.apply_changes(&mut kernel, &changes).await {
                     Ok(()) => {
                         added += imposed;
                         lifted += changes.len() - imposed;
@@ -164,17 +243,33 @@ impl BackgroundService for Firewall {
                     }
                 }
             }
-            if summed.elapsed() >= Duration::from_secs(60) {
-                if added + lifted + failed > 0 {
-                    info!("firewall: {added} bans added, {lifted} lifted, {failed} not applied in the last {}s", summed.elapsed().as_secs());
+            if wants_xdp && !matches!(kernel, Kernel::Xdp(_)) && tried.elapsed() >= XDP_RETRY {
+                tried = Instant::now();
+                if let Ok(dropper) = self.attach_xdp() {
+                    if matches!(kernel, Kernel::Table) {
+                        self.remove_table(&chain).await;
+                    }
+                    kernel = Kernel::Xdp(Box::new(dropper));
                 }
-                (added, lifted, failed) = (0, 0, 0);
+            }
+            if summed.elapsed() >= Duration::from_secs(60) {
+                let now_dropped = match &kernel {
+                    Kernel::Xdp(dropper) => dropper.dropped(),
+                    _ => dropped,
+                };
+                if added + lifted + failed > 0 || now_dropped > dropped {
+                    info!(
+                        "firewall: {added} bans added, {lifted} lifted, {failed} not applied, {} packets dropped by XDP in the last {}s",
+                        now_dropped - dropped,
+                        summed.elapsed().as_secs()
+                    );
+                }
+                (added, lifted, failed, dropped) = (0, 0, 0, now_dropped);
                 summed = Instant::now();
             }
         }
-        // one transaction: it fails, and removes nothing, when the chain is another instance's
-        if let Err(e) = self.apply(format!("flush chain inet {table} {chain}\ndelete table inet {table}\n")).await {
-            info!("firewall: table inet {table} left in place: {e}");
+        if matches!(kernel, Kernel::Table) {
+            self.remove_table(&chain).await;
         }
     }
 }

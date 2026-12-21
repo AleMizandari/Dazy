@@ -15,6 +15,11 @@ off. Every field is explained in `config/waf.example.yaml` and
   handshakes from all addresses together.
 - **Requests:** per address and per network. Over the limit is a 429, and
   repeated offences become bans that grow longer each time.
+- **Connections that come to nothing:** what is sent is not TLS, the
+  handshake stalls, or the client goes away in the middle of it. Each counts
+  against the address like going over a limit, so a flood of them ends in
+  bans. A handshake costs the server far more than the client, and cannot be
+  made cheap: the address has to be kept from starting more.
 - **IPv6** clients count per /64, whatever address in their block they take.
 - `allow` lists networks that are never limited: your monitoring, your own
   services.
@@ -32,13 +37,25 @@ past a floor), or past a fixed ceiling. Then:
   under guard, and unproven clients are challenged there;
 - a page's own calls (fetch, XHR) from a browser the sensor ran in still go
   through, so an open tab keeps working;
+- an address that is refused again and again and never passes the check is
+  banned (`attack.patience`, 30 refusals): a botnet whose members each stay
+  under every limit, or each send a short burst and move on, is then dropped
+  in the kernel instead of being answered one request at a time;
+- a program that carries what the flood is throttled by (its TLS fingerprint,
+  User-Agent or path) and asks for something the check cannot be shown on is
+  banned sooner, at its fifth refusal (`attack.flagged_cost`); a page, which a
+  person may yet answer, keeps the full patience;
 - requests from banned clients don't count towards the attack, so it ends once
   what is left of the flood is banned.
 
 ## Keeping a flood cheap
 
 - `firewall` in the config puts bans in nftables, so a banned client's packets
-  are dropped in the kernel before any connection is made.
+  are dropped in the kernel before any connection is made. With
+  `firewall.xdp: [eth0]`, an XDP program drops them at the network card
+  instead, before the kernel allocates anything for them; each ban carries its
+  own end, checked there, so one never outlasts its time. It needs a build made
+  where clang was installed, and CAP_BPF.
 - An HTTP/2 connection is closed when the shield drops a request on it, so a
   banned client can't go on using a connection it already has.
 - The challenge page is about 2.5 KB compressed. Its script, the large part,

@@ -25,6 +25,7 @@ mod config;
 mod detect;
 mod heavy;
 mod net;
+pub use net::{AllowList, Prefixes};
 
 pub use config::{
     AttackConfig, BanConfig, CapacityConfig, ConnectionConfig, HandshakeConfig, HeavyHitterConfig, Rate, RequestConfig,
@@ -36,7 +37,6 @@ use arc_swap::ArcSwap;
 use bucket::{Bucket, Strikes};
 use detect::{Change, Detector, Thresholds};
 use heavy::{Analysis, Flag, Label, Sample, Tracker};
-use net::{AllowList, Prefixes};
 use quick_cache::sync::Cache;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -83,6 +83,13 @@ pub enum Reason {
     CacheBusting,
     /// The address sent a request body too slowly, or stopped sending it.
     SlowBody,
+    /// The address opened a connection and did not finish its TLS handshake.
+    Handshake,
+    /// During a flood, the address opened a connection and sent no request on it.
+    EmptyConnection,
+    /// The address tried to send more request bodies at once, or have more of
+    /// them held, than one address may.
+    Uploads,
 }
 
 impl Reason {
@@ -107,6 +114,9 @@ impl Reason {
             Self::CacheMissRate => "cache-miss-rate",
             Self::CacheBusting => "cache-busting",
             Self::SlowBody => "slow-body",
+            Self::Handshake => "handshake",
+            Self::EmptyConnection => "empty-connection",
+            Self::Uploads => "uploads",
         }
     }
 
@@ -172,6 +182,10 @@ pub struct Request<'a> {
     /// crawler). Never challenged and never throttled as a heavy hitter; per-address
     /// limits still apply.
     pub verified: bool,
+    /// A page a browser asks for, where a person can be shown the challenge.
+    /// What cannot be shown it runs out of patience sooner when it carries
+    /// what the flood is throttled by (`attack.flagged_cost`).
+    pub page: bool,
 }
 
 /// A TLS handshake, as far as the shield cares, when its ClientHello arrives.
@@ -317,6 +331,8 @@ struct Entry {
     /// Requests the cache should have answered and did not.
     miss: Bucket,
     strikes: Strikes,
+    /// Refusals during an attack that the client may still take without a strike.
+    unproven: Bucket,
     open: AtomicU32,
 }
 
@@ -325,6 +341,32 @@ struct Ban {
     until_ms: u64,
     /// Bans before this one, within the memory period.
     level: u32,
+    why: Why,
+}
+
+/// Why an address or network is banned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// Strikes: it kept going over a limit, the last time this one.
+    Strikes(Reason),
+    /// During an attack it kept being refused without proving itself.
+    Unproven,
+    /// Another server of the fleet banned it: the one of this id.
+    Fleet(u64),
+    /// Someone banned it by hand.
+    Manual,
+}
+
+/// A ban in force, as [`Shield::bans`] lists it.
+#[derive(Debug, Clone, Copy)]
+pub struct BanInfo {
+    pub addr: IpAddr,
+    pub prefix: u8,
+    pub network: bool,
+    pub why: Why,
+    pub left: Duration,
+    /// Bans before this one, within the memory period.
+    pub level: u32,
 }
 
 /// An address, or a network (`true`) at the configured prefix length.
@@ -476,6 +518,7 @@ pub struct Shield {
     prefixes: Prefixes,
     site_thresholds: Thresholds,
     global_thresholds: Thresholds,
+    connection_thresholds: Thresholds,
     epoch: Instant,
     clients: Cache<u128, Arc<Entry>>,
     networks: Cache<u128, Arc<Entry>>,
@@ -493,6 +536,11 @@ pub struct Shield {
     shared_bans: Mutex<Option<Vec<SharedBan>>>,
     accepts: Bucket,
     global: Scope,
+    /// New connections from everyone: a flood of them, or of handshakes,
+    /// needs no requests to cost the proxy.
+    connections: Scope,
+    /// When the ban table was last cleared of expired bans to make room.
+    bans_purged_ms: AtomicU64,
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
     adding_site: Mutex<()>,
     any_attack: AtomicBool,
@@ -523,12 +571,10 @@ impl Shield {
         let cap = &cfg.capacity;
         Ok(Self {
             allow: AllowList::parse(&cfg.allow)?,
-            prefixes: Prefixes {
-                v4: cfg.ipv4_prefix,
-                v6: cfg.ipv6_prefix,
-            },
+            prefixes: cfg.prefixes(),
             site_thresholds: Thresholds::site(&cfg.attack),
             global_thresholds: Thresholds::global(&cfg.attack),
+            connection_thresholds: Thresholds::connections(&cfg.attack),
             epoch: now,
             clients: Cache::new(cap.clients),
             networks: Cache::new(cap.networks),
@@ -540,6 +586,8 @@ impl Shield {
             shared_bans: Mutex::new(None),
             accepts: Bucket::default(),
             global: Scope::new(0, calm_sample),
+            connections: Scope::new(0, 0),
+            bans_purged_ms: AtomicU64::new(0),
             sites: ArcSwap::from_pointee(HashMap::new()),
             adding_site: Mutex::new(()),
             any_attack: AtomicBool::new(false),
@@ -589,7 +637,11 @@ impl Shield {
             return self.refuse(&client, (addr, false), now_ms, Duration::ZERO, Reason::ConnectionRate).dropped();
         }
         let network = self.network(net);
-        if banned.is_none() && network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
+        if network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
+            // banned already: what it may open together still holds
+            if banned.is_some() {
+                return Decision::Drop { reason: Reason::NetworkConnectionRate };
+            }
             return self
                 .refuse(&network, (net, true), now_ms, Duration::ZERO, Reason::NetworkConnectionRate)
                 .dropped();
@@ -601,7 +653,19 @@ impl Shield {
                 };
             }
         }
+        self.connections.hits.add();
         Decision::Allow
+    }
+
+    /// A connection closed without a request on it. Browsers open one ahead
+    /// of time now and then, so this counts only during an attack: then it
+    /// is a strike, and an address that floods handshakes is banned after a
+    /// few, whichever browser's TLS stack it copies.
+    pub fn empty_connection(&self, ip: IpAddr, now: Instant) -> Decision {
+        if !self.any_attack.load(Relaxed) {
+            return Decision::Allow;
+        }
+        self.strike(ip, Reason::EmptyConnection, now)
     }
 
     /// Counts a connection as open for as long as the guard lives; `None` when the
@@ -678,6 +742,10 @@ impl Shield {
         };
         let client = self.client(addr);
         if let Err(wait) = client.req.take(now_ms, r.per_ip.per_sec / f, r.per_ip.burst / f, cost) {
+            if attack && !req.verified {
+                let throttle = Decision::Throttle { retry_after: wait, reason: Reason::IpRate };
+                return self.unproven(&client, addr, now_ms, throttle, 1.0);
+            }
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::IpRate);
         }
         // What one address sends over its own limit is dealt with above, and
@@ -700,7 +768,7 @@ impl Shield {
                 if let Err(retry_after) = network.req.take(now_ms, r.per_network.per_sec / f, r.per_network.burst / f, cost) {
                     return Decision::Throttle { retry_after, reason: Reason::NetworkRate };
                 }
-                return Decision::Challenge { reason: Reason::NetworkBanned };
+                return self.unproven(&client, addr, now_ms, Decision::Challenge { reason: Reason::NetworkBanned }, 1.0);
             }
         } else {
             let network = self.network(net);
@@ -717,16 +785,37 @@ impl Shield {
             let flags = scope.flags.load();
             for flag in flags.iter() {
                 if self.key(flag.dim, req, addr, net) == flag.key && random() > flag.admit {
-                    return Decision::Throttle {
+                    let throttle = Decision::Throttle {
                         retry_after: Duration::from_secs_f64(self.cfg.heavy_hitters.window_secs),
                         reason: Reason::of(flag.dim),
                     };
+                    let cost = if req.page { 1.0 } else { self.cfg.attack.flagged_cost };
+                    return self.unproven(&client, addr, now_ms, throttle, cost);
                 }
             }
         }
-        Decision::Challenge {
-            reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
+        if !self.cfg.attack.challenge {
+            return Decision::Allow;
         }
+        let challenge = Decision::Challenge {
+            reason: if site_attack { Reason::Attack } else { Reason::GlobalAttack },
+        };
+        self.unproven(&client, addr, now_ms, challenge, 1.0)
+    }
+
+    /// What a client that has not proven itself is told during an attack. One
+    /// that goes on being told, more often than someone who means to pass the
+    /// check, is banned at once: a botnet moves on to new addresses within
+    /// seconds, before strikes would add up, and a ban drops its packets in
+    /// the kernel, where answering each request costs a response.
+    fn unproven(&self, client: &Entry, addr: u128, now_ms: u64, refusal: Decision, cost: f64) -> Decision {
+        let patience = self.cfg.attack.patience;
+        if client.unproven.take(now_ms, patience.per_sec, patience.burst, cost).is_ok() {
+            return refusal;
+        }
+        self.impose((addr, false), now_ms, None, Why::Unproven);
+        self.share((addr, false), now_ms);
+        Decision::Drop { reason: Reason::Banned }
     }
 
     /// A TLS handshake, when its ClientHello arrives. `Drop` means abort it: the
@@ -768,11 +857,11 @@ impl Shield {
     pub fn check_miss(&self, miss: &Miss, now: Instant) -> Decision {
         let now_ms = self.ms(now);
         let addr = net::canonical(miss.ip);
-        if self.allow.contains(addr) {
+        let m = &self.cfg.cache_misses;
+        if !m.enabled || self.allow.contains(addr) {
             return Decision::Allow;
         }
         let addr = net::client(addr);
-        let m = &self.cfg.cache_misses;
         let client = self.client(addr);
         if let Err(wait) = client.miss.take(now_ms, m.per_ip.per_sec, m.per_ip.burst, 1.0) {
             return self.refuse(&client, (addr, false), now_ms, wait, Reason::CacheMissRate);
@@ -859,7 +948,7 @@ impl Shield {
             let now_s = (now_ms / 1000) as u32;
             if entry.strikes.strike(now_s, b.strike_window_secs).is_some_and(|n| n >= b.strikes) {
                 entry.strikes.clear();
-                self.impose(key, now_ms, None);
+                self.impose(key, now_ms, None, Why::Strikes(reason));
                 self.share(key, now_ms);
                 let reason = if key.1 { Reason::NetworkBanned } else { Reason::Banned };
                 return Decision::Drop { reason };
@@ -869,13 +958,22 @@ impl Shield {
     }
 
     /// Bans `key`, for `duration` or else for the base time doubled per earlier offence.
-    fn impose(&self, key: BanKey, now_ms: u64, duration: Option<Duration>) {
+    fn impose(&self, key: BanKey, now_ms: u64, duration: Option<Duration>, why: Why) {
         let _lock = self.ban_lock.lock().unwrap_or_else(|e| e.into_inner());
         let b = &self.cfg.bans;
         let level = match self.bans.get(&key) {
             Some(prev) if now_ms < prev.until_ms + b.memory_secs * 1000 => prev.level + 1,
             _ => 0,
         };
+        // A full table makes room by evicting whatever it uses least, which
+        // can be a ban in force; expired ones, kept only as a record of
+        // earlier offences, go first. At most once a second: in a flood of
+        // live bans there is nothing to gain from more.
+        let purged = self.bans_purged_ms.load(Relaxed);
+        if self.bans.len() >= self.cfg.capacity.bans * 9 / 10 && now_ms >= purged + 1000 {
+            self.bans_purged_ms.store(now_ms, Relaxed);
+            self.bans.retain(|_, b| now_ms < b.until_ms);
+        }
         let ms = match duration {
             Some(d) => d.as_millis() as u64,
             None => (b.base_secs * 1000).saturating_mul(1 << level.min(32)).min(b.max_secs * 1000),
@@ -885,6 +983,7 @@ impl Shield {
             Ban {
                 until_ms: now_ms + ms,
                 level,
+                why,
             },
         );
         self.ban_filter.set(key);
@@ -949,7 +1048,7 @@ impl Shield {
     /// A ban another server imposed. Never one of the allow list, never longer
     /// than this shield's longest, and never shortening a ban already here.
     /// Returns whether it was imposed.
-    pub fn impose_shared(&self, ban: SharedBan, now: Instant) -> bool {
+    pub fn impose_shared(&self, ban: SharedBan, now: Instant, from: u64) -> bool {
         let addr = net::canonical(ban.addr);
         if self.allow.contains(addr) || ban.secs == 0 || (ban.network && !self.cfg.bans.ban_networks) {
             return false;
@@ -960,8 +1059,24 @@ impl Shield {
         if self.bans.get(&key).is_some_and(|held| held.until_ms >= now_ms + ms) {
             return false;
         }
-        self.impose(key, now_ms, Some(Duration::from_millis(ms)));
+        self.impose(key, now_ms, Some(Duration::from_millis(ms)), Why::Fleet(from));
         true
+    }
+
+    /// The bans in force, longest left first.
+    pub fn bans(&self, now: Instant) -> Vec<BanInfo> {
+        let now_ms = self.ms(now);
+        let mut bans: Vec<BanInfo> = self
+            .bans
+            .iter()
+            .filter(|(_, ban)| now_ms < ban.until_ms)
+            .map(|(key, ban)| {
+                let (addr, prefix) = self.ban_target(key);
+                BanInfo { addr, prefix, network: key.1, why: ban.why, left: Duration::from_millis(ban.until_ms - now_ms), level: ban.level }
+            })
+            .collect();
+        bans.sort_by_key(|b| std::cmp::Reverse(b.left));
+        bans
     }
 
     /// Whether `ban` takes in `ip`, at this shield's network size.
@@ -981,7 +1096,7 @@ impl Shield {
     pub fn ban(&self, ip: IpAddr, network: bool, duration: Option<Duration>, now: Instant) {
         let key = self.key_of(net::canonical(ip), network);
         let now_ms = self.ms(now);
-        self.impose(key, now_ms, duration);
+        self.impose(key, now_ms, duration, Why::Manual);
         self.share(key, now_ms);
     }
 
@@ -1061,6 +1176,7 @@ impl Shield {
         clock.last_ms = now_ms;
 
         let mut any = self.tick_scope(&self.global, &self.global_thresholds, dt, now_ms);
+        any |= self.measure(&self.connections, &self.connection_thresholds, dt, now_ms).0;
         for scope in self.sites.load().values() {
             any |= self.tick_scope(scope, &self.site_thresholds, dt, now_ms);
         }
@@ -1077,8 +1193,8 @@ impl Shield {
         }
     }
 
-    /// Returns whether the scope is under attack.
-    fn tick_scope(&self, scope: &Scope, th: &Thresholds, dt: f64, now_ms: u64) -> bool {
+    /// Moves the scope's rates and attack state on; returns whether it is under attack.
+    fn measure<'a>(&self, scope: &'a Scope, th: &Thresholds, dt: f64, now_ms: u64) -> (bool, Change, MutexGuard<'a, ScopeState>) {
         let count = scope.hits.take();
         let mut st = scope.state();
         let change = st.detector.update(count, dt, now_ms, th);
@@ -1089,7 +1205,13 @@ impl Shield {
         scope.fast.store(d.fast.to_bits(), Relaxed);
         scope.baseline.store(d.baseline.to_bits(), Relaxed);
         scope.threshold.store(d.threshold(th).to_bits(), Relaxed);
+        (attacking, change, st)
+    }
 
+    /// Returns whether the scope is under attack.
+    fn tick_scope(&self, scope: &Scope, th: &Thresholds, dt: f64, now_ms: u64) -> bool {
+        let (attacking, change, mut st) = self.measure(scope, th, dt, now_ms);
+        let d = &st.detector;
         let hh = &self.cfg.heavy_hitters;
         if !hh.enabled {
             return attacking;
@@ -1129,29 +1251,36 @@ impl Shield {
     /// Rates and attack state of a site (`None`: all together), as of the last tick.
     /// `None` for a site the shield has not seen.
     pub fn status(&self, site: Option<&str>) -> Option<ScopeStatus> {
-        self.scope(site, |s| {
-            let since = s.since_ms.load(Relaxed);
-            let under_attack = s.attacking.load(Relaxed);
-            ScopeStatus {
-                under_attack,
-                attack_since: under_attack.then(|| self.epoch + Duration::from_millis(since)),
-                rate: f64::from_bits(s.fast.load(Relaxed)),
-                baseline: f64::from_bits(s.baseline.load(Relaxed)),
-                threshold: f64::from_bits(s.threshold.load(Relaxed)),
-                throttled: s
-                    .flags
-                    .load()
-                    .iter()
-                    .map(|f| HeavyHitter {
-                        dimension: f.dim,
-                        value: self.describe(f.dim, &f.label),
-                        rate: f.rate,
-                        share: f.share,
-                        throttled: true,
-                    })
-                    .collect(),
-            }
-        })
+        self.scope(site, |s| self.status_of(s))
+    }
+
+    /// New connections per second and whether they are a flood, as of the last tick.
+    pub fn connection_status(&self) -> ScopeStatus {
+        self.status_of(&self.connections)
+    }
+
+    fn status_of(&self, s: &Scope) -> ScopeStatus {
+        let since = s.since_ms.load(Relaxed);
+        let under_attack = s.attacking.load(Relaxed);
+        ScopeStatus {
+            under_attack,
+            attack_since: under_attack.then(|| self.epoch + Duration::from_millis(since)),
+            rate: f64::from_bits(s.fast.load(Relaxed)),
+            baseline: f64::from_bits(s.baseline.load(Relaxed)),
+            threshold: f64::from_bits(s.threshold.load(Relaxed)),
+            throttled: s
+                .flags
+                .load()
+                .iter()
+                .map(|f| HeavyHitter {
+                    dimension: f.dim,
+                    value: self.describe(f.dim, &f.label),
+                    rate: f.rate,
+                    share: f.share,
+                    throttled: true,
+                })
+                .collect(),
+        }
     }
 
     /// The largest values per dimension in the last heavy-hitter window.

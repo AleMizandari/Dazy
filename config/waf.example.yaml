@@ -38,9 +38,12 @@ limits:
   body_min_rate: 500               # bytes a second on average, after the grace: a body
   body_grace_secs: 20              # of N bytes may take 20 s + N/500 s. 0 = no minimum
   uploads_per_ip: 64               # under way at once, per address (an IPv6 /64)...
+  uploads_per_network: 256         # ...per network (shield prefixes: /24, /48)...
   uploads_total: 4096              # ...and in all; past that, 429 and 503
   body_hold_per_ip_bytes: 16777216     # held for inspection, per address...
+  body_hold_per_network_bytes: 67108864  # ...per network...
   body_hold_total_bytes: 536870912     # ...and in all
+  # Going over an address's own cap counts as a strike against it.
   # On HTTP/2, where Pingora has no timeout for reading a body, a body that has
   # not begun to arrive, or is held and stops arriving, for client_read_timeout_secs
   # ends its connection. Each of these counts as a strike against the address.
@@ -104,9 +107,9 @@ sensor:
 # open-appsec's basic one. Remove this section to turn inspection off.
 waap:
   model: training/models/waap.data
-  engine: scores                      # scores = the model's score table
-                                      # trees  = gradient-boosted trees: about half the false
-                                      #          alarms, as many attacks caught (training/trees)
+  engine: trees                       # trees  = gradient-boosted trees: fewer false alarms,
+                                      #          as many attacks caught (training/trees)
+                                      # scores = the model's score table
   trees: training/models/waap-trees.json
   mode: prevent                       # off | detect (log only) | prevent (refuse with 403)
   sensitivity: medium                 # low: refuse only near-certain attacks
@@ -137,7 +140,8 @@ waap:
     window_minutes: 120
     # How senders are told apart, in order of preference; the first one a request
     # carries wins. Without this list every client address is one sender, which
-    # is right unless the site sits behind a CDN or a proxy.
+    # is right unless the site sits behind a CDN or a proxy. Headers and the
+    # forwarded address count only in requests from the x_forwarded_for proxies.
     # source_identifiers:
     #   - { source: header, values: [X-User-Id] }        # a header naming the user
     #   - { source: cookie, values: [session] }          # a cookie naming the user
@@ -163,7 +167,10 @@ waap:
   # time:
   #   per_request_ms: 250
   #   per_megabyte_ms: 100
-  #   when_exceeded: refuse          # refuse (413), or pass the rest unread
+  #   per_head_ms: 50                # the URL, headers and cookies, which take
+  #                                  # microseconds unless built to be slow
+  #   when_exceeded: refuse          # refuse (413 for a body, 431 for a head),
+  #                                  # or pass the rest unread
   # Kinds of attack to leave alone, by the names the log shows:
   # disabled_attack_types: ["Vulnerability Scanning"]
   # Single indicators that never count, as listed in "waf blocked" log lines:
@@ -200,20 +207,38 @@ shield:
     per_ip: { per_sec: 50, burst: 250 }  # over this: 429, and repeated offences ban
     per_network: { per_sec: 500, burst: 2500 }
   bans: { strikes: 5, strike_window_secs: 60, base_secs: 60, max_secs: 21600 }
+                                      # a strike is a second in which the address went over a
+                                      # limit, held a request body back, or opened a connection
+                                      # that never finished its TLS handshake
   attack:                             # "under attack": the rate jumps past
     multiple: 4                       #   4x its usual level and past `floor`
     floor: 100                        #   requests per second, per site
     ceiling: 5000                     #   or past this, whatever the usual level
     tighten_factor: 4                 # limits divided by this during an attack, and
                                       # visitors without a challenge pass are challenged
+    challenge: true                   # false: no challenge during an attack, only the
+                                      # tightened limits and the heavy hitters' throttling
+    patience: { per_sec: 0.5, burst: 30 }   # refusals an address may be given during an
+                                      # attack without passing the check; past that,
+                                      # it is banned
+    flagged_cost: 6                   # what one refusal costs of it when the request
+                                      # carries what the flood is throttled by and is
+                                      # not a page the check could be shown on: such a
+                                      # program is banned at its fifth refusal
   heavy_hitters:                      # during an attack, a TLS fingerprint, User-Agent,
     enabled: true                     # path or network carrying most of the surge is
                                       # throttled by itself: botnets on many addresses
   cache_misses:                       # cache busting: `?x=<random>` so nothing is a hit
+    enabled: true
     per_ip: { per_sec: 10, burst: 100 }   # misses on what should be cached, per address
     path_misses: 300                  # misses with a query on one path, all addresses
     window_secs: 10                   # together, that put the path under guard: then
     guard_secs: 120                   # unproven clients get the challenge there
+  capacity:                           # what the shield keeps track of at once. Size it to
+    clients: 500000                   # the largest botnet expected: a full table forgets the
+    networks: 100000                  # oldest, and a forgotten ban lets its client back in.
+    bans: 100000                      # ~100 bytes a client; bans also size the XDP maps,
+                                      # ~80 bytes an entry, for IPv4 and IPv6 each
 
 # Response cache: memory in front of disk. Static files (css, js, images,
 # fonts, media) are kept even without cache headers; everything else only when
@@ -256,23 +281,33 @@ cache:
 
 # Traffic counters per site: requests, bytes, unique addresses, response times,
 # and the largest values by host, path (ids as {id}), country, ASN, IP, JA4, TLS
-# client, user agent, person or program, bot class, what the WAF did and why
+# client, user agent, person or program, bot class, bot name and category
+# (Googlebot, ai-crawler, ...), what the WAF did and why
 # (shield, rules, attacks, behaviour, sensor), cache, status, and refused
 # connections and handshakes. Per second for the last two minutes, per minute
 # for `minutes`. Fixed memory: at most `top` values per breakdown and minute,
 # the rest counted as "(other)"; about 10 MB per busy site for an hour.
-# `file` gets what they hold every second, as JSON. Off unless set.
+# `file` gets what they hold every second, as JSON. With `dir`, each hour is
+# written there once it is over, so the dashboard's analytics reach back
+# `days`; the oldest hours go first when they take more than `max_bytes`.
+# Off unless set.
 # stats:
 #   file: /run/waf/stats.json
 #   minutes: 60
 #   top: 100
+#   dir: /var/lib/waf/stats
+#   days: 14
+#   max_bytes: 2147483648             # 2 GiB
 
 # The event log: a record of each request as it ended (client, fingerprints,
 # scores, what the WAF did and why), written to compressed files by a thread of
 # its own. A request never waits for the disk: if the writer cannot keep up,
 # events are let go and counted. A new file is begun at `file_bytes`, the
 # oldest are removed at `max_bytes`. With `sample: N` one in N ordinary
-# requests is kept; requests the WAF acted on always are. `node` names this
+# requests is kept; requests the WAF acted on always are. What the shield
+# refuses in a flood is kept as one event per network, action and reason every
+# `flood_window_secs`, standing for the others (0 keeps every one), so a flood
+# cannot push out the rest. `node` names this
 # server in its events (the host's name if left out). Read with
 # `waf-events DIR`. Off unless set.
 # events:
@@ -280,6 +315,7 @@ cache:
 #   max_bytes: 1073741824             # 1 GiB
 #   file_bytes: 67108864              # 64 MiB
 #   sample: 1
+#   flood_window_secs: 10
 
 # The shield's bans applied in the kernel's firewall (nftables): a banned
 # client's packets to the proxy's listening ports are dropped on arrival, before
@@ -289,10 +325,17 @@ cache:
 # (nftables 1.0.8 or later) and CAP_NET_ADMIN, e.g. in the systemd unit:
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 # If the table cannot be made, the shield refuses banned clients by itself.
+# With `xdp`, bans are dropped at the network card instead, by an XDP program,
+# before the kernel spends anything on the packets; no table is made. It needs
+# CAP_BPF as well, and a build made where clang was installed. If it cannot be
+# attached (an older instance still holds the card while it is upgraded), the
+# table is used until it can. A driver without XDP gets the kernel's own,
+# slower generic mode.
 # Off unless set.
 # firewall:
 #   nft: nft
 #   table: waf
+#   xdp: [eth0]                     # the interfaces clients come in on
 
 # Working with the other Dazy servers of a fleet: bans and IP lookups are
 # shared. Written by `dazy fleet init` and `dazy fleet join` (docs/fleet.md);
@@ -300,6 +343,32 @@ cache:
 # fleet:
 #   dir: /var/lib/dazy/fleet           # the fleet's certificates and members
 #   listen: "0.0.0.0:7700"             # other servers connect here
+
+# The fleet's shared settings, kept by `dazy agent` (docs/fleet.md): every
+# section but server, listeners, rules, cache, admin, fleet, stats, events,
+# firewall and ja4_database comes from `config`, and `file:NAME` in it names a
+# file in `files`. Written by `dazy config init`; off unless set.
+# shared:
+#   config: /var/lib/dazy/shared/settings.yaml
+#   files: /var/lib/dazy/shared/files
+
+# The dashboard and its API (docs/api.md): `public`, served by every server's
+# proxy at `host`, outside the rules; or `private`, served by each server's
+# proxy on a listener of its own at `dashboard_listen`, and nowhere else. Shared, and changed with the API's
+# PUT /dashboard, which undoes a change not confirmed within two minutes.
+# dashboard:
+#   mode: public
+#   host: dash.example.com
+#   tls: { cert: "file:dash-fullchain.pem", key: "file:dash-privkey.pem" }
+#   allow: []                          # addresses and networks; empty: anyone
+# This server's own address for the private mode (not shared):
+# dashboard_listen: "10.0.0.5:8443"
+
+# Certificates from Let's Encrypt with certbot's webroot method: the proxy
+# answers /.well-known/acme-challenge/ from this folder itself, for every host
+# and ahead of the redirect to HTTPS, so the dashboard's host renews as the
+# sites do:  certbot certonly --webroot -w /var/www/acme -d dash.example.com
+# acme_webroot: /var/www/acme
 
 # How each client behaves over many requests: an address (an IPv6 /64) with its
 # TLS stack, per site. Findings: scanning (most pages it asks for do not exist),
@@ -312,6 +381,28 @@ cache:
 behaviour:
   clients: 100000                    # remembered at once, ~250 bytes each
   idle_secs: 1800                    # unseen this long: starts over
+
+# Bots that name themselves in their User-Agent (search engines, AI crawlers,
+# SEO tools, link previews, monitoring, ...): which one a request names, its
+# category, and whether its address is really that bot's. Checked against the
+# address lists the operators publish (Google, Bing, OpenAI, Perplexity, Apple,
+# DuckDuckGo, Ahrefs, UptimeRobot, Pingdom, Stripe, ...),
+# fetched in the background, or by reverse DNS confirmed forward (Yandex, Baidu,
+# Ahrefs, ...), looked up once per address and kept. A verified bot scores 50
+# (`verified-bot`) and is spared the challenge during an attack; per-address
+# limits still apply. One whose address is not its own scores 1 (`spoofed-bot`).
+# Rules see bot.name, bot.category and bot.verified. The list of bots is
+# crates/security/data/bots.txt. On with these defaults when left out;
+# `verified_bots: null` turns it off.
+verified_bots:
+  # file: /etc/waf/bots.txt           # your own entries, in the same format; they win
+  lists_file: /var/lib/waf/bot-lists.json   # the fetched lists, kept across restarts
+  refresh_hours: 24
+  dns_per_sec: 20                     # reverse lookups at most, per second...
+  dns_at_once: 32                     # ...and under way at once; past either, a
+                                      # claim stays unverified, and nothing waits
+  dns_timeout_ms: 2000
+  dns_cache: 100000                   # addresses whose name is kept
 
 # Memory bound for `rate_limit` rules (one counter per client per rule).
 rate_limit:

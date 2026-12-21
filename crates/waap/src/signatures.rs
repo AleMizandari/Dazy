@@ -230,7 +230,7 @@ mod tests {
             let words = s.preconditions.scan(value);
             let mut names: Vec<String> = [&s.specific_accuracy, &s.words]
                 .iter()
-                .flat_map(|set| set.find_all(value, &words, 5))
+                .flat_map(|set| set.find_all(value, &words, 5).0)
                 .filter_map(|m| m.groups.get(1).map(|g| g.name.clone()))
                 .collect();
             names.sort();
@@ -252,7 +252,7 @@ mod tests {
         }
         let wildcard = |value: &[u8]| {
             let words = s.preconditions.scan(value);
-            s.patterns.find_all(value, &words, 5).iter().any(|m| m.groups[1].name.starts_with("evasion_wildcard"))
+            s.patterns.find_all(value, &words, 5).0.iter().any(|m| m.groups[1].name.starts_with("evasion_wildcard"))
         };
         assert!(!wildcard(b"cat /etc/passwd"));
         assert!(wildcard(b"cat /e?c/p?sswd"));

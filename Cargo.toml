@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/cache", "crates/dazy", "crates/events", "crates/fleet", "crates/proxy", "crates/ratelimit", "crates/rules", "crates/security", "crates/shield", "crates/stats", "crates/waap", "training"]
+members = ["crates/api", "crates/cache", "crates/control", "crates/dazy", "crates/events", "crates/fleet", "crates/proxy", "crates/ratelimit", "crates/rules", "crates/security", "crates/shield", "crates/stats", "crates/waap", "crates/xdp", "training"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 

@@ -1,57 +1,11 @@
 //! Background jobs that run beside the proxy.
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use log::{info, warn};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use crate::actions::Policy;
-
-pub fn modified(path: &str) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Picks up edits to the rules file without a restart.
-pub struct RulesReloader {
-    pub path: String,
-    pub interval: Duration,
-    pub policy: Arc<ArcSwap<Policy>>,
-    /// Modification time of the version currently loaded.
-    pub loaded: Option<SystemTime>,
-    /// The challenge action cannot work without the sensor.
-    pub sensor_enabled: bool,
-}
-
-#[async_trait]
-impl BackgroundService for RulesReloader {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut loaded = self.loaded;
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(self.interval) => {}
-                _ = shutdown.changed() => return,
-            }
-            let now = modified(&self.path);
-            if now == loaded {
-                continue;
-            }
-            // Remember the attempt either way, so a broken file is reported once, not every tick
-            loaded = now;
-            match Policy::load(&self.path) {
-                Ok(policy) => {
-                    if policy.uses_challenge() && !self.sensor_enabled {
-                        warn!("rules use the challenge action but the sensor is off: those requests are refused");
-                    }
-                    info!("rules reloaded: {} active", policy.rules.len());
-                    self.policy.store(Arc::new(policy));
-                }
-                Err(e) => warn!("rules not reloaded, keeping the previous set: {e}"),
-            }
-        }
-    }
-}
 
 /// Keeps content inspection's learning going: closes its time windows and
 /// writes what was learned to disk.
@@ -91,8 +45,8 @@ impl BackgroundService for WaapLearning {
 /// attack ends.
 pub struct ShieldTicker {
     pub shield: Arc<waf_shield::Shield>,
-    /// Site names, to report on each.
-    pub sites: Vec<String>,
+    /// The sites, to report on each.
+    pub routes: crate::routes::Live,
 }
 
 impl ShieldTicker {
@@ -118,13 +72,28 @@ impl ShieldTicker {
             _ => {}
         }
     }
+
+    fn report_connections(&self, was: &mut Option<std::time::Instant>) {
+        let status = self.shield.connection_status();
+        match (status.under_attack, *was) {
+            (true, None) => {
+                warn!("connection flood: {:.0} new connections/s against a usual {:.0}/s (threshold {:.0}/s)", status.rate, status.baseline, status.threshold);
+                *was = Some(std::time::Instant::now());
+            }
+            (false, Some(since)) => {
+                info!("connection flood over after {}s; now {:.0} new connections/s", since.elapsed().as_secs(), status.rate);
+                *was = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[async_trait]
 impl BackgroundService for ShieldTicker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut all = None;
-        let mut sites = vec![None; self.sites.len()];
+        let (mut all, mut connections) = (None, None);
+        let mut sites: std::collections::HashMap<String, Option<std::time::Instant>> = Default::default();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -132,8 +101,11 @@ impl BackgroundService for ShieldTicker {
             }
             self.shield.tick(std::time::Instant::now());
             self.report(None, &mut all);
-            for (site, was) in self.sites.iter().zip(sites.iter_mut()) {
-                self.report(Some(site), was);
+            self.report_connections(&mut connections);
+            let routes = self.routes.load();
+            sites.retain(|name, _| routes.named.iter().any(|s| &s.name == name));
+            for site in &routes.named {
+                self.report(Some(&site.name), sites.entry(site.name.clone()).or_default());
             }
         }
     }
@@ -177,6 +149,15 @@ impl BackgroundService for UploadWatch {
 }
 
 /// Drains the IP lookup queue.
+pub struct VerifiedBotsLists(pub &'static waf_security::verified_bots::VerifiedBots);
+
+#[async_trait]
+impl BackgroundService for VerifiedBotsLists {
+    async fn start(&self, shutdown: ShutdownWatch) {
+        self.0.run(shutdown).await
+    }
+}
+
 pub struct IpIntelService(pub waf_security::ipintel::Worker);
 
 #[async_trait]
@@ -263,8 +244,8 @@ impl BackgroundService for EventsWatch {
 pub struct StatsWriter {
     pub stats: Arc<waf_stats::Stats>,
     pub shield: Option<Arc<waf_shield::Shield>>,
-    /// Site names, for the shield's state of each.
-    pub sites: Vec<String>,
+    /// The sites, for the shield's state of each.
+    pub routes: crate::routes::Live,
 }
 
 /// Values per breakdown in the file.
@@ -295,9 +276,9 @@ impl StatsWriter {
             if let Some(all) = shield_state(s, None) {
                 shield.insert("(all)".into(), all);
             }
-            for site in &self.sites {
-                if let Some(state) = shield_state(s, Some(site)) {
-                    shield.insert(site.clone(), state);
+            for site in &self.routes.load().named {
+                if let Some(state) = shield_state(s, Some(&site.name)) {
+                    shield.insert(site.name.clone(), state);
                 }
             }
         }
@@ -320,6 +301,16 @@ impl BackgroundService for StatsWriter {
             }
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             self.stats.tick(now);
+            let hours = self.stats.take_hours();
+            if !hours.is_empty() {
+                let cfg = self.stats.config().clone();
+                // the hours are compressed and written off the async threads
+                match tokio::task::spawn_blocking(move || waf_stats::hours::write(&cfg, hours, now)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!("stats: the hour not written to {}: {e}", self.stats.config().dir.as_deref().unwrap_or("")),
+                    Err(e) => warn!("stats: {e}"),
+                }
+            }
             let Some(path) = &self.stats.config().file else { continue };
             match self.write(path) {
                 // said once, not every second

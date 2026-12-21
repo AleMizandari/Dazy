@@ -2,11 +2,12 @@
 //! version and the proxy binary's checksum.
 
 use crate::{cmd, paths};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const REQUIRED: [&str; 3] = ["waf-proxy", "dazy", "model"];
-const OPTIONAL: [&str; 1] = ["sensor"];
+const OPTIONAL: [&str; 2] = ["sensor", "dashboard"];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Release {
@@ -27,7 +28,7 @@ impl Release {
         if let Some(missing) = REQUIRED.iter().find(|entry| !source.join(entry).exists()) {
             return Err(format!("{} is not a Dazy release: no {missing}", source.display()));
         }
-        let release = Self { id: format!("{}-{}", env!("CARGO_PKG_VERSION"), checksum(&source.join("waf-proxy"))?) };
+        let release = Self { id: format!("{}-{}", env!("CARGO_PKG_VERSION"), checksum(source)?) };
         if release.dir().exists() {
             return Ok(release);
         }
@@ -58,9 +59,32 @@ impl Release {
     }
 }
 
-fn checksum(file: &Path) -> Result<String, String> {
-    let sum = cmd::output("sha256sum", &[&file.to_string_lossy()])?;
-    Ok(sum.chars().take(12).collect())
+/// Of everything a release holds, so that a change to any part is a new release.
+fn checksum(source: &Path) -> Result<String, String> {
+    let mut files = Vec::new();
+    for entry in REQUIRED.iter().chain(&OPTIONAL) {
+        collect(&source.join(entry), &mut files)?;
+    }
+    files.sort();
+    let mut sum = Sha256::new();
+    for file in files {
+        let body = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        sum.update(file.strip_prefix(source).unwrap_or(&file).to_string_lossy().as_bytes());
+        sum.update((body.len() as u64).to_le_bytes());
+        sum.update(&body);
+    }
+    Ok(format!("{:x}", sum.finalize()).chars().take(12).collect())
+}
+
+fn collect(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+            collect(&entry.map_err(|e| e.to_string())?.path(), files)?;
+        }
+    } else if path.exists() {
+        files.push(path.to_path_buf());
+    }
+    Ok(())
 }
 
 /// Removes every release but those given.
@@ -70,5 +94,30 @@ pub fn prune(keep: &[Release]) {
         if !keep.iter().any(|release| release.dir() == entry.path()) {
             let _ = fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_to_any_part_is_another_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        put("waf-proxy", "proxy");
+        put("dazy", "dazy 1");
+        put("model/waap.data", "model");
+        let first = checksum(dir.path()).unwrap();
+        put("dazy", "dazy 2");
+        let second = checksum(dir.path()).unwrap();
+        put("sensor/manifest.json", "{}");
+        let third = checksum(dir.path()).unwrap();
+        assert!(first != second && second != third);
+        assert_eq!(third, checksum(dir.path()).unwrap());
     }
 }

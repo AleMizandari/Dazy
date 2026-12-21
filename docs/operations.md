@@ -59,16 +59,17 @@ Read it with `waf-events`:
 waf-events /var/lib/dazy/events --since 10m --acted
 waf-events /var/lib/dazy/events --ip 203.0.113.9 --follow
 waf-events /var/lib/dazy/events --action blocked --count
+waf-events /var/lib/dazy/events --bot-category ai-crawler --since 1d --count
 ```
 
-Options: `--site`, `--ip`, `--action`, `--status`, `--path`, `--acted`,
+Options: `--site`, `--ip`, `--action`, `--bot`, `--bot-category`, `--status`, `--path`, `--acted`,
 `--since`, `--limit`, `--count`, `--follow`. Output is one JSON object per line.
 
 ## Traffic counters
 
 `stats` in the config counts every request, plus connections and handshakes
 refused before any request: per site, per second and per minute, broken down
-by host, path, country, ASN, address, JA4, client, person or program, and what
-Dazy did. Memory stays fixed under any flood: each breakdown keeps its largest
+by host, path, country, ASN, address, JA4, client, person or program, the bot
+named and its category (`bot_name`, `bot_category`), and what Dazy did. Memory stays fixed under any flood: each breakdown keeps its largest
 values and counts the rest as "(other)". `stats.file` gets a JSON snapshot
 every second.

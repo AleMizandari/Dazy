@@ -4,7 +4,8 @@
 
 - Rust (stable) and a C toolchain, to build the proxy.
 - Node.js 20 or newer, to build the browser sensor.
-- Linux for production. The DDoS shield's firewall uses nftables.
+- Linux for production. The DDoS shield's firewall uses nftables, or XDP at
+  the network card, for which clang has to be installed when the proxy is built.
 - Optional: Redis, as a shared cache for IP reputation.
 
 ## Build
@@ -30,7 +31,9 @@ In `config/waf.yaml`, at least:
 
 - `sites`: your domains and the origin servers behind them;
 - `listeners`: the addresses and ports to serve on;
-- TLS certificates for your domains;
+- TLS certificates for your domains, ECDSA (P-256) rather than RSA: a new
+  connection costs the proxy about 2.5 times as much with RSA. certbot issues
+  ECDSA by default since 2.0 (`--key-type ecdsa`);
 - `waap.model`: `training/models/waap.data`, Dazy's own detection model.
 
 Every option is explained in the file itself. Sections you remove are turned

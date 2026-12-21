@@ -8,6 +8,10 @@ use std::time::Duration;
 const TOKEN: &str = "WAF_ADMIN_TOKEN";
 
 fn token() -> Result<String, String> {
+    // the agent is given it by systemd, from the file only root reads
+    if let Some(token) = std::env::var(TOKEN).ok().filter(|t| !t.is_empty()) {
+        return Ok(token);
+    }
     let secrets = crate::setup::secrets()?;
     secrets.into_iter().find(|(name, _)| name == TOKEN).map(|(_, value)| value).ok_or(format!("no {TOKEN} in {}", paths::ENV))
 }

@@ -51,6 +51,19 @@ pub const GENERATE_FALSE_POSITIVES_LIST_THRESHOLD: u32 = 100;
 /// new snapshot is taken.
 pub const SCORE_CALCULATION_THRESHOLD: u32 = 5000;
 
+/// Senders, and User-Agents, the false positive store holds at most. Both are
+/// whatever a client sends, so a flood of new ones evicts old ones.
+const MAX_FALSE_POSITIVE_SENDERS: usize = 4096;
+/// Keywords recorded per sender or User-Agent.
+const MAX_FALSE_POSITIVE_KEYWORDS: usize = 64;
+/// Bytes of a User-Agent the store keys by.
+const MAX_USER_AGENT_KEY: usize = 256;
+/// False positives that may wait for the next recalculation.
+const MAX_QUEUED_FALSE_POSITIVES: usize = 65_536;
+/// Keywords a pool holds at most, the model's included: findings bring in
+/// keywords of their own.
+const MAX_POOL_KEYWORDS: usize = 50_000;
+
 /// One finding to learn from, as the original's `ScoreBuilderData`.
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreData<'a> {
@@ -99,8 +112,13 @@ struct FalsePositiveStore {
 impl FalsePositiveStore {
     fn put_false_positive(&mut self, ip: &str, user_agent: &str, keyword: &str) {
         self.count = 1;
-        self.ip_items.entry(ip.to_owned()).or_default().insert(keyword.to_owned());
-        self.ua_items.entry(user_agent.to_owned()).or_default().insert(keyword.to_owned());
+        record_false_positive(&mut self.ip_items, ip, keyword);
+        record_false_positive(&mut self.ua_items, user_agent_key(user_agent), keyword);
+    }
+
+    fn remove(&mut self, ip: &str, user_agent: &str) {
+        self.ua_items.remove(user_agent_key(user_agent));
+        self.ip_items.remove(ip);
     }
 
     /// Appends each keyword of each address that some User-Agent also has: a
@@ -108,9 +126,28 @@ impl FalsePositiveStore {
     fn append_keywords_sets_intersection_to_list(&self, list: &mut Vec<String>) {
         let ua_keywords: HashSet<&String> = self.ua_items.values().flatten().collect();
         for keywords in self.ip_items.values() {
-            list.extend(keywords.iter().filter(|k| ua_keywords.contains(k)).cloned());
+            let room = MAX_QUEUED_FALSE_POSITIVES.saturating_sub(list.len());
+            list.extend(keywords.iter().filter(|k| ua_keywords.contains(k)).take(room).cloned());
         }
     }
+}
+
+fn record_false_positive(items: &mut BTreeMap<String, BTreeSet<String>>, sender: &str, keyword: &str) {
+    if !items.contains_key(sender) && items.len() >= MAX_FALSE_POSITIVE_SENDERS {
+        items.pop_first();
+    }
+    let keywords = items.entry(sender.to_owned()).or_default();
+    if keywords.len() < MAX_FALSE_POSITIVE_KEYWORDS {
+        keywords.insert(keyword.to_owned());
+    }
+}
+
+fn user_agent_key(user_agent: &str) -> &str {
+    let mut end = user_agent.len().min(MAX_USER_AGENT_KEY);
+    while !user_agent.is_char_boundary(end) {
+        end -= 1;
+    }
+    &user_agent[..end]
 }
 
 /// Everything that moves while learning.
@@ -126,14 +163,14 @@ struct Learner {
 
 impl Learner {
     /// Returns true when the scores were recalculated, which calls for a snapshot.
-    fn analyze_false_true_positive(&mut self, data: &ScoreData, pool_name: &str, do_backup: bool) -> bool {
+    fn analyze_false_true_positive(&mut self, data: &ScoreData, pool_name: &str, do_backup: bool, base: &LivePools) -> bool {
         if data.fp_classification == PolicyCounterType::Unknown {
             return false;
         }
-        self.pump_keyword_score(data, pool_name, do_backup)
+        self.pump_keyword_score(data, pool_name, do_backup, base)
     }
 
-    fn pump_keyword_score(&mut self, data: &ScoreData, pool_name: &str, do_backup: bool) -> bool {
+    fn pump_keyword_score(&mut self, data: &ScoreData, pool_name: &str, do_backup: bool, base: &LivePools) -> bool {
         let pool = self.pools.entry(pool_name.to_owned()).or_default();
         if is_html_content(data.sample) {
             return false;
@@ -147,13 +184,19 @@ impl Learner {
         }
 
         if do_backup && self.score_trigger >= SCORE_CALCULATION_THRESHOLD {
-            self.calc_score(pool_name);
+            self.calc_score(pool_name, base);
             return true;
         }
         false
     }
 
-    fn calc_score(&mut self, pool_name: &str) {
+    /// Unlike the original, a keyword the model scores keeps the model's score
+    /// until the site shows evidence about it: true positives may raise it, false
+    /// positives lower it. The original rebuilds every score from counters that
+    /// start at zero for a site, so one recalculation takes most of the model's
+    /// knowledge away.
+    fn calc_score(&mut self, pool_name: &str, base: &LivePools) {
+        let modelled = base.get(pool_name);
         let LivePool { keywords, stats } = self.pools.entry(pool_name.to_owned()).or_default();
         self.score_trigger = 0;
 
@@ -166,12 +209,17 @@ impl Learner {
         // Integer division, as between the original's unsigned counters.
         let size = keywords.len().max(1) as u64;
         let tp_average_log = ((u64::from(stats.true_positives) / size + 101) as f64).ln();
-        keywords.retain(|_, kw| {
+        let fp_share = |false_positives: u32| 3.0 / (3.0 + 5.0 * f64::from(false_positives));
+        keywords.retain(|key, kw| {
             let tp_log = f64::from(kw.true_positives.wrapping_add(1)).ln();
-            let tp_score = tp_log / (tp_log + tp_average_log / 4.0 + 1.0);
-            let fp_avg: u32 = 1;
-            let divisor = fp_avg.wrapping_add(kw.false_positives.wrapping_mul(5)).wrapping_add(2);
-            kw.score = 10.0 * tp_score * f64::from(fp_avg + 1) / f64::from(divisor);
+            let tp_score = 10.0 * tp_log / (tp_log + tp_average_log / 4.0 + 1.0) * 2.0 / 3.0;
+            kw.score = match modelled.and_then(|pool| pool.keywords.get(key)) {
+                Some(model) => {
+                    let supported = if kw.true_positives > model.true_positives { tp_score.max(model.score) } else { model.score };
+                    supported * fp_share(kw.false_positives.saturating_sub(model.false_positives))
+                }
+                None => tp_score * fp_share(kw.false_positives),
+            };
             kw.score > 1.0 || kw.false_positives < 10 || kw.kind == KeywordType::Keyword
         });
     }
@@ -184,8 +232,7 @@ impl Learner {
         store.count = store.count.wrapping_add(1);
 
         if reputation < 2.0 {
-            store.ua_items.remove(user_agent);
-            store.ip_items.remove(source);
+            store.remove(source, user_agent);
         }
 
         if store.count >= GENERATE_FALSE_POSITIVES_LIST_THRESHOLD {
@@ -228,6 +275,9 @@ fn pump_keyword_score_per_keyword(
 
     let key = keyword.as_bytes();
     if !pool.keywords.contains_key(key) {
+        if pool.keywords.len() >= MAX_POOL_KEYWORDS {
+            return;
+        }
         pool.keywords.insert(key.to_vec(), LiveKeyword::default());
     }
     let Some(entry) = pool.keywords.get_mut(key) else { return };
@@ -330,7 +380,7 @@ impl ScoreLearning {
     /// when set, nothing is recalculated and the sender counts as trusted.
     pub fn learn_score(&self, data: &ScoreData, pool_name: &str, ignore_score: bool) {
         let mut learner = self.lock();
-        if learner.analyze_false_true_positive(data, pool_name, !ignore_score) {
+        if learner.analyze_false_true_positive(data, pool_name, !ignore_score, &self.base.pools) {
             self.snap_locked(&learner);
         }
         let reputation = if ignore_score { MAX_RELATIVE_REPUTATION } else { data.relative_reputation };
@@ -342,7 +392,7 @@ impl ScoreLearning {
     /// recalculation and a snapshot follow once enough keywords were learned.
     pub fn analyze_false_true_positive(&self, data: &ScoreData, pool_name: &str, do_backup: bool) {
         let mut learner = self.lock();
-        if learner.analyze_false_true_positive(data, pool_name, do_backup) {
+        if learner.analyze_false_true_positive(data, pool_name, do_backup, &self.base.pools) {
             self.snap_locked(&learner);
         }
     }
@@ -357,7 +407,7 @@ impl ScoreLearning {
     /// The original's `calcScore`: recalculates the scores of one pool from its
     /// counters. Takes no snapshot.
     pub fn calc_score(&self, pool_name: &str) {
-        self.lock().calc_score(pool_name);
+        self.lock().calc_score(pool_name, &self.base.pools);
     }
 
     /// The original's `snap`: copies every live pool into a new snapshot.
@@ -384,7 +434,7 @@ impl ScoreLearning {
 
     /// Keywords recorded as false positives from `user_agent` (`getUaItemKeywordsSet`).
     pub fn ua_item_keywords(&self, user_agent: &str) -> BTreeSet<String> {
-        self.lock().fp_store.ua_items.get(user_agent).cloned().unwrap_or_default()
+        self.lock().fp_store.ua_items.get(user_agent_key(user_agent)).cloned().unwrap_or_default()
     }
 
     /// Everything learned: the live pools in the layout of the model's
@@ -625,7 +675,8 @@ mod tests {
         let want = expected_score(5000, 0, 5000, 3);
         assert_eq!(after.get_snapshot_keyword_score("a", 2.0, BASE), want);
         assert!((want - 4.98677).abs() < 1e-5, "{want}");
-        assert_eq!(after.get_snapshot_keyword_score("b", 2.0, BASE), expected_score(3, 0, 5000, 3));
+        // b showed nothing here: it keeps the model's score
+        assert_eq!(after.get_snapshot_keyword_score("b", 2.0, BASE), 9.0);
         // a request that took the old snapshot keeps it
         assert_eq!(before.get_snapshot_keyword_score("a", 2.0, BASE), 4.0);
     }
@@ -671,7 +722,9 @@ mod tests {
 
         s.calc_score(BASE);
         assert_eq!(live(&s, BASE, "a").unwrap().false_positives, 2);
-        assert_eq!(live(&s, BASE, "a").unwrap().score, expected_score(0, 2, 0, 3));
+        // the model's score, lowered by the two false positives
+        let lowered = 4.0 * 3.0 / 13.0;
+        assert_eq!(live(&s, BASE, "a").unwrap().score, lowered);
         // the pair reached 11 false positives with a score of at most 1: dropped
         assert!(live(&s, BASE, "a b").is_none());
         assert_eq!(s.lock().pools[BASE].stats.false_positives, 4);
@@ -679,7 +732,7 @@ mod tests {
         // nothing reaches the snapshot before a snap, and the snap keeps the pair
         assert_eq!(s.snapshot().get_snapshot_keyword_score("a", 2.0, BASE), 4.0);
         s.snap();
-        assert_eq!(s.snapshot().get_snapshot_keyword_score("a", 2.0, BASE), expected_score(0, 2, 0, 3));
+        assert_eq!(s.snapshot().get_snapshot_keyword_score("a", 2.0, BASE), lowered);
         assert_eq!(s.snapshot().get_snapshot_keyword_score("a b", 2.0, BASE), 0.5);
     }
 
@@ -764,14 +817,59 @@ mod tests {
     }
 
     #[test]
-    fn basic_model_recalculation_rewrites_every_score() {
-        let Some(model) = test_basic_model() else { return };
-        let s = ScoreLearning::for_asset(Arc::new(ScorePools::from_model(&model).unwrap()));
-        assert_eq!(s.snapshot().get_snapshot_keyword_score("union", 2.0, BASE), 10.0);
+    fn a_recalculation_without_evidence_keeps_the_models_scores() {
+        for model in [test_basic_model(), test_model()].into_iter().flatten() {
+            let base = Arc::new(ScorePools::from_model(&model).unwrap());
+            let s = ScoreLearning::for_asset(base.clone());
+            let before = s.snapshot();
+            for name in base.pools.keys() {
+                s.calc_score(name);
+            }
+            s.snap();
+            let after = s.snapshot();
+            for (name, pool) in &base.pools {
+                for key in pool.keywords.keys().filter_map(|key| std::str::from_utf8(key).ok()) {
+                    assert_eq!(after.get_snapshot_keyword_score(key, -1.0, name), before.get_snapshot_keyword_score(key, -1.0, name), "{name} {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_moves_a_models_score_only_its_way() {
+        let s = ScoreLearning::for_asset(tiny());
+        // a few true positives do not pull a confident keyword down to what they alone say
+        learn(&s, PolicyCounterType::TruePositive, "1.1.1.1", 0.5, &["a"], &[]);
         s.calc_score(BASE);
-        s.snap();
-        // the number the compiled original gives
-        assert_eq!(s.snapshot().get_snapshot_keyword_score("union", 2.0, BASE), 4.704733961216746);
+        assert_eq!(live(&s, BASE, "a").unwrap().score, 4.0);
+        assert_eq!(live(&s, BASE, "b").unwrap().score, 9.0);
+    }
+
+    #[test]
+    fn a_flood_of_senders_stays_within_the_false_positive_store() {
+        let s = ScoreLearning::for_asset(tiny());
+        let long = "x".repeat(10_000);
+        for i in 0..MAX_FALSE_POSITIVE_SENDERS * 3 {
+            let (source, user_agent) = (format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255), format!("{long}{i}"));
+            let keywords: Vec<String> = (0..4).map(|k| format!("kw{}", i * 4 + k)).collect();
+            let data = ScoreData {
+                source_identifier: &source,
+                user_agent: &user_agent,
+                sample: b"x",
+                relative_reputation: 9.0,
+                fp_classification: PolicyCounterType::FalsePositive,
+                keywords_matches: &keywords,
+                keywords_combinations: &[],
+            };
+            s.learn_score(&data, BASE, true);
+        }
+        let learner = s.lock();
+        let store = &learner.fp_store;
+        assert_eq!(store.ip_items.len(), MAX_FALSE_POSITIVE_SENDERS);
+        assert!(store.ua_items.len() <= MAX_FALSE_POSITIVE_SENDERS);
+        assert!(store.ua_items.keys().all(|ua| ua.len() <= MAX_USER_AGENT_KEY));
+        assert!(store.ip_items.values().chain(store.ua_items.values()).all(|keywords| keywords.len() <= MAX_FALSE_POSITIVE_KEYWORDS));
+        assert!(learner.pools[BASE].keywords.len() <= MAX_POOL_KEYWORDS);
     }
 
     #[test]

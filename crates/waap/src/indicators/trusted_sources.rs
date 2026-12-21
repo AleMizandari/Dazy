@@ -70,7 +70,8 @@ pub struct Sender<'a> {
     pub source_id: &'a str,
     /// The address the connection comes from.
     pub remote_addr: &'a str,
-    /// The address of the proxy the request came through, if any.
+    /// The nearest address the request came from that is not a trusted proxy
+    /// (see `SourceIdentifiers::proxy_address`).
     pub proxy_ip: Option<&'a str>,
     /// The `X-Forwarded-For` header, empty if absent.
     pub x_forwarded_for: &'a str,
@@ -129,7 +130,7 @@ impl TrustedSources {
                 self.cidrs.get(&kind).is_some_and(|cidrs| cidrs.iter().any(|cidr| cidr.contains(source)))
             }
             TrustedSourceType::CookieOauth2Proxy | TrustedSourceType::SmUser => {
-                self.patterns.get(&kind).is_some_and(|patterns| patterns.iter().any(|pattern| pattern.has_match(source)))
+                self.patterns.get(&kind).is_some_and(|patterns| patterns.iter().any(|pattern| pattern.has_sure_match(source)))
             }
         }
     }

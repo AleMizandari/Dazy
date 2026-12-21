@@ -94,8 +94,8 @@ pub struct Config {
     pub keywords: FilterConfig,
     /// Thresholds for learning the kind of content of a parameter.
     pub types: FilterConfig,
-    /// Distinct sources learned from. Sources beyond the limit are ignored
-    /// until the process restarts, unless they are trusted.
+    /// Distinct sources learned from in one window. Sources beyond the limit
+    /// are ignored until the window closes, unless they are trusted.
     pub sources_limit: usize,
     /// Sources watched at a time for scanner-like behaviour.
     pub scanner_max_sources: usize,
@@ -131,6 +131,15 @@ impl Source {
     /// A source nobody vouches for.
     pub fn untrusted(id: &str) -> Self {
         Self { id: id.to_string(), trusted: None }
+    }
+}
+
+/// The identity a source is counted by. One IPv6 host commonly holds a whole
+/// /64, so every address in it is one source.
+fn counted_as(id: &str) -> String {
+    match id.parse::<std::net::Ipv6Addr>() {
+        Ok(address) if address.to_ipv4_mapped().is_none() => format!("{}/64", std::net::Ipv6Addr::from(u128::from(address) & u128::MAX << 64)),
+        _ => id.to_string(),
     }
 }
 
@@ -286,7 +295,7 @@ impl Indicators {
     /// the trusted sources policy vouches for it.
     pub fn source(&self, sender: &Sender) -> Source {
         let trusted_sources = self.learned().trusted_sources.clone();
-        Source { id: sender.source_id.to_string(), trusted: trusted_sources.and_then(|trusted| trusted.trusted_source(sender)) }
+        Source { id: counted_as(sender.source_id), trusted: trusted_sources.and_then(|trusted| trusted.trusted_source(sender)) }
     }
 
     /// Starts the work on one request.
@@ -505,6 +514,7 @@ impl Indicators {
     fn close_window(&self, st: &mut Learning, now: Duration) {
         // a new window: nothing in it is a repeat yet
         self.window.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        st.unique_sources.clear();
         // Scanners first: the keyword filter leaves out what they sent. The
         // type filter does not, as in the original.
         st.scanners.process();
@@ -634,6 +644,12 @@ impl Transaction<'_> {
         } else {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(observation);
         }
+    }
+
+    /// Forgets what the request showed so far: a request that is surely an
+    /// attack must not teach that anything in it is ordinary.
+    pub fn discard(&self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Records what the request showed. Also done when the transaction is dropped.
@@ -862,6 +878,38 @@ mod tests {
             indicators.process_window(at(window));
         }
         assert_eq!(filtered(&indicators, "k", &["select"]), ["select"]);
+    }
+
+    #[test]
+    fn the_sources_limit_starts_over_with_each_window() {
+        let indicators = Indicators::new(Config { sources_limit: 3, ..Config::default() }).unwrap();
+        hits(&indicators, "k", &["union"], &["9.9.9.1", "9.9.9.2", "9.9.9.3"]);
+        indicators.process_window(at(0));
+        for window in 1..=10 {
+            hits(&indicators, "k", &["select"], &THREE);
+            indicators.process_window(at(window));
+        }
+        assert_eq!(filtered(&indicators, "k", &["select"]), ["select"]);
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_source() {
+        let learn = |addresses: [&str; 3]| {
+            let indicators = indicators();
+            for window in 0..10 {
+                for address in addresses {
+                    let source = indicators.source(&Sender { source_id: address, remote_addr: address, ..Sender::default() });
+                    indicators.register_keywords("k", &BTreeSet::new(), &keywords(&["unknown"]), &source);
+                    indicators.register_keywords("k", &keywords(&["select"]), &keywords(&["unknown"]), &source);
+                }
+                indicators.process_window(at(window));
+            }
+            filtered(&indicators, "k", &["select"])
+        };
+        assert!(learn(["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::3"]).is_empty());
+        assert_eq!(learn(["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:1:3::1"]), ["select"]);
+        assert_eq!(counted_as("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(counted_as("192.0.2.1"), "192.0.2.1");
     }
 
     fn trusting(networks: &[&str], num_of_sources: usize) -> Config {
