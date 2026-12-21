@@ -79,14 +79,20 @@ impl ScannerDetector {
     }
 
     /// Records that `source` sent `keywords` in `key`.
+    /// Keys past [`SCANNER_KEY_THRESHOLD`] change no verdict and are not kept.
     pub fn log(&mut self, source: &str, key: &str, keywords: &BTreeSet<String>) {
-        self.current.entry(source.to_string()).or_default().entry(key.to_string()).or_default().extend(keywords.iter().cloned());
+        let keys = self.current.entry(source.to_string()).or_default();
+        if keys.len() < SCANNER_KEY_THRESHOLD || keys.contains_key(key) {
+            keys.entry(key.to_string()).or_default().extend(keywords.iter().cloned());
+        }
 
         if let Some((_, stamp)) = self.cache.get(source) {
             self.recency.remove(stamp);
             let stamp = self.touch(source);
             if let Some(entry) = self.cache.get_mut(source) {
-                entry.0.insert(key.to_string());
+                if entry.0.len() < SCANNER_KEY_THRESHOLD {
+                    entry.0.insert(key.to_string());
+                }
                 entry.1 = stamp;
             }
             return;
@@ -235,6 +241,19 @@ mod tests {
             detector.log(&format!("10.0.{}.{}", i / 250, i % 250), "a", &keywords(&["x"]));
         }
         assert_eq!(detector.watched(), 4);
+    }
+
+    #[test]
+    fn a_source_spraying_keys_keeps_only_enough_to_judge_it() {
+        let mut detector = ScannerDetector::new(DEFAULT_MAX_SOURCES);
+        for i in 0..10_000 {
+            detector.log("6.6.6.6", &format!("url_param#{i}"), &keywords(&["select"]));
+        }
+        let saved = detector.save();
+        assert_eq!(saved["current"]["6.6.6.6"].as_object().unwrap().len(), SCANNER_KEY_THRESHOLD);
+        assert_eq!(saved["cache"][0][1].as_array().unwrap().len(), SCANNER_KEY_THRESHOLD);
+        detector.process();
+        assert_eq!(detector.sources_to_ignore(), ["6.6.6.6"]);
     }
 
     #[test]

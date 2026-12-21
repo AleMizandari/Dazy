@@ -253,6 +253,11 @@ pub struct AttackConfig {
     pub global_floor: f64,
     /// `ceiling` for all sites together.
     pub global_ceiling: f64,
+    /// `floor` for new connections per second, all sites together: a flood
+    /// of connections or TLS handshakes that carry few requests, or none.
+    pub connection_floor: f64,
+    /// `ceiling` for new connections per second.
+    pub connection_ceiling: f64,
     /// The rate must stay above the threshold this long before the attack is declared.
     pub trigger_secs: f64,
     /// Hysteresis: the attack ends only below this fraction of the threshold it started at.
@@ -291,6 +296,8 @@ impl Default for AttackConfig {
             ceiling: 5000.0,
             global_floor: 500.0,
             global_ceiling: 20000.0,
+            connection_floor: 300.0,
+            connection_ceiling: 5000.0,
             trigger_secs: 3.0,
             exit_fraction: 0.7,
             calm_secs: 30.0,
@@ -438,6 +445,7 @@ impl ShieldConfig {
             ("fast_secs", a.fast_secs),
             ("floor", a.floor),
             ("global_floor", a.global_floor),
+            ("connection_floor", a.connection_floor),
         ];
         for (name, v) in positive {
             if !(v > 0.0 && v.is_finite()) {
@@ -447,6 +455,7 @@ impl ShieldConfig {
         let non_negative = [
             ("ceiling", a.ceiling),
             ("global_ceiling", a.global_ceiling),
+            ("connection_ceiling", a.connection_ceiling),
             ("trigger_secs", a.trigger_secs),
             ("calm_secs", a.calm_secs),
             ("min_duration_secs", a.min_duration_secs),
@@ -463,7 +472,9 @@ impl ShieldConfig {
         if a.multiple.is_nan() || a.multiple <= 1.0 {
             return Err("attack.multiple must be above 1".into());
         }
-        if (a.ceiling > 0.0 && a.ceiling < a.floor) || (a.global_ceiling > 0.0 && a.global_ceiling < a.global_floor) {
+        if (a.ceiling > 0.0 && a.ceiling < a.floor) || (a.global_ceiling > 0.0 && a.global_ceiling < a.global_floor)
+            || (a.connection_ceiling > 0.0 && a.connection_ceiling < a.connection_floor)
+        {
             return Err("attack: a ceiling must not be below its floor".into());
         }
         if !(a.exit_fraction > 0.0 && a.exit_fraction < 1.0) {

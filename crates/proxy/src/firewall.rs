@@ -139,7 +139,7 @@ pub struct Firewall {
 
 /// Where banned clients' packets are dropped.
 enum Kernel {
-    Xdp(Dropper),
+    Xdp(Box<Dropper>),
     Table,
     /// Neither: the shield refuses banned clients itself.
     Off,
@@ -209,7 +209,7 @@ impl BackgroundService for Firewall {
         self.shield.take_ban_changes();
         let wants_xdp = !self.cfg.xdp.is_empty();
         let mut kernel = match wants_xdp.then(|| self.attach_xdp()) {
-            Some(Ok(dropper)) => Kernel::Xdp(dropper),
+            Some(Ok(dropper)) => Kernel::Xdp(Box::new(dropper)),
             Some(Err(e)) => {
                 warn!("firewall: XDP could not be attached ({e}); tried again every {}s, the table meanwhile", XDP_RETRY.as_secs());
                 self.make_table(&chain).await
@@ -249,7 +249,7 @@ impl BackgroundService for Firewall {
                     if matches!(kernel, Kernel::Table) {
                         self.remove_table(&chain).await;
                     }
-                    kernel = Kernel::Xdp(dropper);
+                    kernel = Kernel::Xdp(Box::new(dropper));
                 }
             }
             if summed.elapsed() >= Duration::from_secs(60) {

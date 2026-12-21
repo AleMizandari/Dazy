@@ -51,6 +51,10 @@ pub const MAX_PLACES: usize = 50_000;
 /// What was counted once, per asset. Kept in two halves: when the newer is
 /// full, the older is forgotten, and something forgotten can be counted again.
 pub const MAX_HISTORY: usize = 100_000;
+/// Bytes kept of each name the client chooses (User-Agent, source, URL,
+/// parameter): with the limits above, what one site can hold. A client that
+/// collides with another by a shared prefix could have sent the same value.
+pub const MAX_KEY: usize = 160;
 /// The senders are cleaned up whenever the number of reputation observations is
 /// a multiple of this.
 pub const COUNTER_BACKUP_THRESHOLD: u64 = 200_000;
@@ -148,6 +152,13 @@ impl Reputation {
     /// Scores one request and learns from it. Requests without findings must be
     /// passed too, with no keywords and a score of 0.
     pub fn analyze(&self, input: &Input) -> Output {
+        let input = &Input {
+            source_identifier: bounded(input.source_identifier),
+            user_agent: bounded(input.user_agent),
+            uri: bounded(input.uri),
+            param: bounded(input.param),
+            ..*input
+        };
         let mut sites = self.lock();
         // Looked up first so that the common case does not copy the site id.
         if !sites.contains_key(input.site_id) {
@@ -721,6 +732,15 @@ impl FpMitigationScore {
     }
 }
 
+/// At most [`MAX_KEY`] bytes of `name`, cut at a character boundary.
+fn bounded(name: &str) -> &str {
+    let mut end = name.len().min(MAX_KEY);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// Keeps the `keep` entries of `map` that weigh most.
 fn keep_heaviest<V>(map: &mut HashMap<String, V>, keep: usize, weight: impl Fn(&V) -> f64) {
     if map.len() <= keep {
@@ -1104,6 +1124,28 @@ mod tests {
         }
         assert_eq!(site.fp_mitigation.policy_data_url["/search"].false_positive, 1);
         assert_eq!(site.fp_mitigation.policy_data_param["q"].false_positive, 1);
+    }
+
+    #[test]
+    fn long_names_are_kept_short() {
+        let rep = Reputation::new();
+        let ua = "é".repeat(5_000);
+        let uri = format!("/{}", "a".repeat(10_000));
+        for i in 0..100 {
+            let ip = format!("{i}{}", "1".repeat(10_000));
+            send(&rep, &Request { ip: &ip, ua: &ua, uri: &uri, param: &uri, ..attack(8.0) });
+            send(&rep, &Request { ip: &ip, ua: &ua, ..CLEAN });
+        }
+        let sites = rep.snapshot();
+        let site = &sites["s"];
+        let bucket = &site.behavior_analyzer.buckets["s"];
+        let keys = [&bucket.ips, &bucket.user_agents, &bucket.ip_user_agents].into_iter().flat_map(|s| s.sources.keys());
+        let fp = &site.fp_mitigation;
+        let places = fp.policy_data_url.keys().chain(fp.policy_data_param.keys()).chain(&fp.history).chain(&fp.history_before);
+        for key in keys.chain(places) {
+            assert!(key.len() <= 2 * MAX_KEY + 1, "{}", key.len());
+        }
+        assert_eq!(bucket.user_agents.sources.len(), 1);
     }
 
     #[test]

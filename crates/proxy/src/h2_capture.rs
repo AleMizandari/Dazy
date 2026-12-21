@@ -271,19 +271,29 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for FingerprintApp<A> {
             stream
         };
         let app = self.app.process_new(stream, shutdown);
-        let (Some(closer), Some(first_request)) = (closer, self.first_request) else {
+        let Some(closer) = closer else {
             return app.await;
         };
-        tokio::pin!(app);
-        tokio::select! {
-            biased;
-            done = &mut app => return done,
-            _ = tokio::time::sleep(first_request) => {}
+        let done = match self.first_request {
+            None => app.await,
+            Some(first_request) => {
+                tokio::pin!(app);
+                tokio::select! {
+                    biased;
+                    done = &mut app => done,
+                    _ = tokio::time::sleep(first_request) => {
+                        if !closer.served() {
+                            closer.close();
+                        }
+                        app.await
+                    }
+                }
+            }
+        };
+        if let (false, Some(shield), Some(ip)) = (closer.served(), &self.shield, peer) {
+            shield.empty_connection(ip, std::time::Instant::now());
         }
-        if !closer.served() {
-            closer.close();
-        }
-        app.await
+        done
     }
 
     async fn cleanup(&self) {

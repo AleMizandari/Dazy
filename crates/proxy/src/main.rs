@@ -109,19 +109,21 @@ fn server_conf(cfg: &Config) -> ServerConf {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
     };
-    let mut conf = ServerConf::default();
-    conf.threads = threads;
-    conf.work_stealing = s.work_stealing;
-    conf.listener_tasks_per_fd = match s.listener_tasks_per_fd {
-        0 => threads,
-        n => n,
+    let mut conf = ServerConf {
+        threads,
+        work_stealing: s.work_stealing,
+        listener_tasks_per_fd: match s.listener_tasks_per_fd {
+            0 => threads,
+            n => n,
+        },
+        upstream_keepalive_pool_size: s.upstream_keepalive_pool_size,
+        grace_period_seconds: Some(s.grace_period_seconds),
+        graceful_shutdown_timeout_seconds: Some(s.graceful_shutdown_timeout_seconds),
+        error_log: s.error_log.clone(),
+        user: s.user.clone(),
+        group: s.group.clone(),
+        ..ServerConf::default()
     };
-    conf.upstream_keepalive_pool_size = s.upstream_keepalive_pool_size;
-    conf.grace_period_seconds = Some(s.grace_period_seconds);
-    conf.graceful_shutdown_timeout_seconds = Some(s.graceful_shutdown_timeout_seconds);
-    conf.error_log = s.error_log.clone();
-    conf.user = s.user.clone();
-    conf.group = s.group.clone();
     if let Some(pid_file) = &s.pid_file {
         conf.pid_file = pid_file.clone();
     }

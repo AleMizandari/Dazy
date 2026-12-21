@@ -72,12 +72,27 @@ impl ShieldTicker {
             _ => {}
         }
     }
+
+    fn report_connections(&self, was: &mut Option<std::time::Instant>) {
+        let status = self.shield.connection_status();
+        match (status.under_attack, *was) {
+            (true, None) => {
+                warn!("connection flood: {:.0} new connections/s against a usual {:.0}/s (threshold {:.0}/s)", status.rate, status.baseline, status.threshold);
+                *was = Some(std::time::Instant::now());
+            }
+            (false, Some(since)) => {
+                info!("connection flood over after {}s; now {:.0} new connections/s", since.elapsed().as_secs(), status.rate);
+                *was = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[async_trait]
 impl BackgroundService for ShieldTicker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut all = None;
+        let (mut all, mut connections) = (None, None);
         let mut sites: std::collections::HashMap<String, Option<std::time::Instant>> = Default::default();
         loop {
             tokio::select! {
@@ -86,6 +101,7 @@ impl BackgroundService for ShieldTicker {
             }
             self.shield.tick(std::time::Instant::now());
             self.report(None, &mut all);
+            self.report_connections(&mut connections);
             let routes = self.routes.load();
             sites.retain(|name, _| routes.named.iter().any(|s| &s.name == name));
             for site in &routes.named {

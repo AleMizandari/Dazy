@@ -85,6 +85,8 @@ pub enum Reason {
     SlowBody,
     /// The address opened a connection and did not finish its TLS handshake.
     Handshake,
+    /// During a flood, the address opened a connection and sent no request on it.
+    EmptyConnection,
     /// The address tried to send more request bodies at once, or have more of
     /// them held, than one address may.
     Uploads,
@@ -113,6 +115,7 @@ impl Reason {
             Self::CacheBusting => "cache-busting",
             Self::SlowBody => "slow-body",
             Self::Handshake => "handshake",
+            Self::EmptyConnection => "empty-connection",
             Self::Uploads => "uploads",
         }
     }
@@ -515,6 +518,7 @@ pub struct Shield {
     prefixes: Prefixes,
     site_thresholds: Thresholds,
     global_thresholds: Thresholds,
+    connection_thresholds: Thresholds,
     epoch: Instant,
     clients: Cache<u128, Arc<Entry>>,
     networks: Cache<u128, Arc<Entry>>,
@@ -532,6 +536,11 @@ pub struct Shield {
     shared_bans: Mutex<Option<Vec<SharedBan>>>,
     accepts: Bucket,
     global: Scope,
+    /// New connections from everyone: a flood of them, or of handshakes,
+    /// needs no requests to cost the proxy.
+    connections: Scope,
+    /// When the ban table was last cleared of expired bans to make room.
+    bans_purged_ms: AtomicU64,
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
     adding_site: Mutex<()>,
     any_attack: AtomicBool,
@@ -565,6 +574,7 @@ impl Shield {
             prefixes: cfg.prefixes(),
             site_thresholds: Thresholds::site(&cfg.attack),
             global_thresholds: Thresholds::global(&cfg.attack),
+            connection_thresholds: Thresholds::connections(&cfg.attack),
             epoch: now,
             clients: Cache::new(cap.clients),
             networks: Cache::new(cap.networks),
@@ -576,6 +586,8 @@ impl Shield {
             shared_bans: Mutex::new(None),
             accepts: Bucket::default(),
             global: Scope::new(0, calm_sample),
+            connections: Scope::new(0, 0),
+            bans_purged_ms: AtomicU64::new(0),
             sites: ArcSwap::from_pointee(HashMap::new()),
             adding_site: Mutex::new(()),
             any_attack: AtomicBool::new(false),
@@ -625,7 +637,11 @@ impl Shield {
             return self.refuse(&client, (addr, false), now_ms, Duration::ZERO, Reason::ConnectionRate).dropped();
         }
         let network = self.network(net);
-        if banned.is_none() && network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
+        if network.conn.take(now_ms, c.per_network.per_sec / f, c.per_network.burst / f, 1.0).is_err() {
+            // banned already: what it may open together still holds
+            if banned.is_some() {
+                return Decision::Drop { reason: Reason::NetworkConnectionRate };
+            }
             return self
                 .refuse(&network, (net, true), now_ms, Duration::ZERO, Reason::NetworkConnectionRate)
                 .dropped();
@@ -637,7 +653,19 @@ impl Shield {
                 };
             }
         }
+        self.connections.hits.add();
         Decision::Allow
+    }
+
+    /// A connection closed without a request on it. Browsers open one ahead
+    /// of time now and then, so this counts only during an attack: then it
+    /// is a strike, and an address that floods handshakes is banned after a
+    /// few, whichever browser's TLS stack it copies.
+    pub fn empty_connection(&self, ip: IpAddr, now: Instant) -> Decision {
+        if !self.any_attack.load(Relaxed) {
+            return Decision::Allow;
+        }
+        self.strike(ip, Reason::EmptyConnection, now)
     }
 
     /// Counts a connection as open for as long as the guard lives; `None` when the
@@ -937,6 +965,15 @@ impl Shield {
             Some(prev) if now_ms < prev.until_ms + b.memory_secs * 1000 => prev.level + 1,
             _ => 0,
         };
+        // A full table makes room by evicting whatever it uses least, which
+        // can be a ban in force; expired ones, kept only as a record of
+        // earlier offences, go first. At most once a second: in a flood of
+        // live bans there is nothing to gain from more.
+        let purged = self.bans_purged_ms.load(Relaxed);
+        if self.bans.len() >= self.cfg.capacity.bans * 9 / 10 && now_ms >= purged + 1000 {
+            self.bans_purged_ms.store(now_ms, Relaxed);
+            self.bans.retain(|_, b| now_ms < b.until_ms);
+        }
         let ms = match duration {
             Some(d) => d.as_millis() as u64,
             None => (b.base_secs * 1000).saturating_mul(1 << level.min(32)).min(b.max_secs * 1000),
@@ -1139,6 +1176,7 @@ impl Shield {
         clock.last_ms = now_ms;
 
         let mut any = self.tick_scope(&self.global, &self.global_thresholds, dt, now_ms);
+        any |= self.measure(&self.connections, &self.connection_thresholds, dt, now_ms).0;
         for scope in self.sites.load().values() {
             any |= self.tick_scope(scope, &self.site_thresholds, dt, now_ms);
         }
@@ -1155,8 +1193,8 @@ impl Shield {
         }
     }
 
-    /// Returns whether the scope is under attack.
-    fn tick_scope(&self, scope: &Scope, th: &Thresholds, dt: f64, now_ms: u64) -> bool {
+    /// Moves the scope's rates and attack state on; returns whether it is under attack.
+    fn measure<'a>(&self, scope: &'a Scope, th: &Thresholds, dt: f64, now_ms: u64) -> (bool, Change, MutexGuard<'a, ScopeState>) {
         let count = scope.hits.take();
         let mut st = scope.state();
         let change = st.detector.update(count, dt, now_ms, th);
@@ -1167,7 +1205,13 @@ impl Shield {
         scope.fast.store(d.fast.to_bits(), Relaxed);
         scope.baseline.store(d.baseline.to_bits(), Relaxed);
         scope.threshold.store(d.threshold(th).to_bits(), Relaxed);
+        (attacking, change, st)
+    }
 
+    /// Returns whether the scope is under attack.
+    fn tick_scope(&self, scope: &Scope, th: &Thresholds, dt: f64, now_ms: u64) -> bool {
+        let (attacking, change, mut st) = self.measure(scope, th, dt, now_ms);
+        let d = &st.detector;
         let hh = &self.cfg.heavy_hitters;
         if !hh.enabled {
             return attacking;
@@ -1207,29 +1251,36 @@ impl Shield {
     /// Rates and attack state of a site (`None`: all together), as of the last tick.
     /// `None` for a site the shield has not seen.
     pub fn status(&self, site: Option<&str>) -> Option<ScopeStatus> {
-        self.scope(site, |s| {
-            let since = s.since_ms.load(Relaxed);
-            let under_attack = s.attacking.load(Relaxed);
-            ScopeStatus {
-                under_attack,
-                attack_since: under_attack.then(|| self.epoch + Duration::from_millis(since)),
-                rate: f64::from_bits(s.fast.load(Relaxed)),
-                baseline: f64::from_bits(s.baseline.load(Relaxed)),
-                threshold: f64::from_bits(s.threshold.load(Relaxed)),
-                throttled: s
-                    .flags
-                    .load()
-                    .iter()
-                    .map(|f| HeavyHitter {
-                        dimension: f.dim,
-                        value: self.describe(f.dim, &f.label),
-                        rate: f.rate,
-                        share: f.share,
-                        throttled: true,
-                    })
-                    .collect(),
-            }
-        })
+        self.scope(site, |s| self.status_of(s))
+    }
+
+    /// New connections per second and whether they are a flood, as of the last tick.
+    pub fn connection_status(&self) -> ScopeStatus {
+        self.status_of(&self.connections)
+    }
+
+    fn status_of(&self, s: &Scope) -> ScopeStatus {
+        let since = s.since_ms.load(Relaxed);
+        let under_attack = s.attacking.load(Relaxed);
+        ScopeStatus {
+            under_attack,
+            attack_since: under_attack.then(|| self.epoch + Duration::from_millis(since)),
+            rate: f64::from_bits(s.fast.load(Relaxed)),
+            baseline: f64::from_bits(s.baseline.load(Relaxed)),
+            threshold: f64::from_bits(s.threshold.load(Relaxed)),
+            throttled: s
+                .flags
+                .load()
+                .iter()
+                .map(|f| HeavyHitter {
+                    dimension: f.dim,
+                    value: self.describe(f.dim, &f.label),
+                    rate: f.rate,
+                    share: f.share,
+                    throttled: true,
+                })
+                .collect(),
+        }
     }
 
     /// The largest values per dimension in the last heavy-hitter window.

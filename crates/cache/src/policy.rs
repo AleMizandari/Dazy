@@ -328,7 +328,10 @@ pub fn response_cacheable(resp: &ResponseHeader, path: &str, had_credentials: bo
     // what the origin says, without defaults of our own
     let says = cache_control.as_ref().and_then(|cc| cc.fresh_duration()).is_some() || resp.headers.contains_key(header::EXPIRES);
     if says {
-        let defaults = CacheMetaDefaults::new(|_| None, site.stale_while_revalidate_secs, site.stale_if_error_secs);
+        // no-cache: asked again before every use, stale only where the origin allows it
+        let no_cache = cache_control.as_ref().is_some_and(|cc| cc.no_cache());
+        let stale = |secs: u32| if no_cache { 0 } else { secs };
+        let defaults = CacheMetaDefaults::new(|_| None, stale(site.stale_while_revalidate_secs), stale(site.stale_if_error_secs));
         return resp_cacheable(cache_control.as_ref(), resp.clone(), had_credentials, &defaults);
     }
     let content_type = resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -562,6 +565,14 @@ mod tests {
         assert_eq!(kept_for(response_cacheable(&page, "/about", false, &s)), None);
         let public_page = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "public, max-age=300")]);
         assert_eq!(kept_for(response_cacheable(&public_page, "/about", false, &s)), Some(300));
+        // no-cache: kept, but never served without asking the origin first
+        let no_cache = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "no-cache")]);
+        let RespCacheable::Cacheable(meta) = response_cacheable(&no_cache, "/about", false, &s) else { panic!("no-cache is kept") };
+        assert!(!meta.is_fresh(SystemTime::now()));
+        assert!(!meta.serve_stale_while_revalidate(SystemTime::now()) && !meta.serve_stale_if_error(SystemTime::now()));
+        let allowed = response(200, &[("Content-Type", "text/html"), ("Cache-Control", "no-cache, stale-if-error=30")]);
+        let RespCacheable::Cacheable(meta) = response_cacheable(&allowed, "/about", false, &s) else { panic!("no-cache is kept") };
+        assert!(meta.serve_stale_if_error(SystemTime::now()));
         // what the origin says wins over our default
         let short = response(200, &[("Content-Type", "text/css"), ("Cache-Control", "max-age=60")]);
         assert_eq!(kept_for(response_cacheable(&short, "/a.css", false, &s)), Some(60));
