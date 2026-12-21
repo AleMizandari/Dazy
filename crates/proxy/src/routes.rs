@@ -158,6 +158,12 @@ fn modified(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// When the rules file, the shared settings and the shared files last changed.
+pub fn watched(rules: Option<&str>, cfg: Option<&Config>) -> Vec<Option<SystemTime>> {
+    let shared = cfg.and_then(|c| c.shared.as_ref());
+    [rules, shared.map(|s| s.config.as_str()), shared.map(|s| s.files.as_str())].into_iter().map(|p| p.and_then(modified)).collect()
+}
+
 /// What the proxy reads while it runs: the rules file, the shared settings and
 /// the shared files. A change of the sites (or of a certificate) is taken here;
 /// one of anything else the shared settings hold needs a new process, which
@@ -172,14 +178,12 @@ pub struct Reloader {
     pub sensor_enabled: bool,
     /// The settings this process started with, but for their sites.
     pub fixed: serde_yaml::Mapping,
+    /// `watched` as the process read its settings: a version written while it
+    /// was starting is one it does not run yet.
+    pub seen: Vec<Option<SystemTime>>,
 }
 
 impl Reloader {
-    fn watched(&self, cfg: Option<&Config>) -> Vec<Option<SystemTime>> {
-        let shared = cfg.and_then(|c| c.shared.as_ref());
-        [self.rules.clone(), shared.map(|s| s.config.clone()), shared.map(|s| s.files.clone())].into_iter().map(|p| p.and_then(|p| modified(&p))).collect()
-    }
-
     /// The settings as they are now, if only their sites differ from the ones this process runs.
     fn load(&self) -> Result<Option<Config>, String> {
         let cfg = Config::load(&self.config)?;
@@ -220,15 +224,14 @@ impl Reloader {
 #[async_trait]
 impl BackgroundService for Reloader {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let cfg = Config::load(&self.config).ok();
-        let mut seen = self.watched(cfg.as_ref());
+        let mut seen = self.seen.clone();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(self.interval) => {}
                 _ = shutdown.changed() => return,
             }
             let cfg = Config::load(&self.config).ok();
-            let now = self.watched(cfg.as_ref());
+            let now = watched(self.rules.as_deref(), cfg.as_ref());
             if now == seen {
                 continue;
             }
