@@ -153,7 +153,7 @@ impl Firewall {
 
     /// The XDP program on the configured interfaces, with every ban in force.
     fn attach_xdp(&self) -> Result<Dropper, String> {
-        let mut dropper = Dropper::attach(&self.cfg.xdp, &self.ports)?;
+        let mut dropper = Dropper::attach(&self.cfg.xdp, &self.ports, self.shield.config().capacity.bans)?;
         for ban in self.shield.active_bans(Instant::now()).into_iter().filter(|ban| !ban.network) {
             dropper.ban(ban.addr, if ban.addr.is_ipv4() { 32 } else { 64 }, u64::from(ban.secs))?;
         }

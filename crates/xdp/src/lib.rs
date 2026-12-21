@@ -33,7 +33,7 @@ mod attached {
     use aya::maps::{HashMap, MapData, PerCpuArray};
     use aya::programs::{Xdp, XdpMode};
     use std::ffi::CString;
-    use aya::Ebpf;
+    use aya::{Ebpf, EbpfLoader};
 
     static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/drop.o"));
 
@@ -48,8 +48,14 @@ mod attached {
     }
 
     impl Dropper {
-        pub fn attach(interfaces: &[String], ports: &[u16]) -> Result<Self, String> {
-            let mut ebpf = Ebpf::load(OBJECT).map_err(|e| format!("load: {e}"))?;
+        /// `capacity`: bans held of each address family, like the shield's own.
+        pub fn attach(interfaces: &[String], ports: &[u16], capacity: usize) -> Result<Self, String> {
+            let entries = u32::try_from(capacity.max(1024)).unwrap_or(u32::MAX);
+            let mut ebpf = EbpfLoader::new()
+                .map_max_entries("banned_v4", entries)
+                .map_max_entries("banned_v6", entries)
+                .load(OBJECT)
+                .map_err(|e| format!("load: {e}"))?;
             let program: &mut Xdp = ebpf.program_mut("drop_banned").ok_or("no program in the object")?.try_into().map_err(|e| format!("{e}"))?;
             program.load().map_err(|e| format!("verifier: {e}"))?;
             let mut generic = Vec::new();
@@ -120,7 +126,7 @@ pub struct Dropper {
 
 #[cfg(not(xdp))]
 impl Dropper {
-    pub fn attach(_interfaces: &[String], _ports: &[u16]) -> Result<Self, String> {
+    pub fn attach(_interfaces: &[String], _ports: &[u16], _capacity: usize) -> Result<Self, String> {
         Err(if cfg!(target_os = "linux") { "this build has no XDP program: clang was not found when it was built".into() } else { "XDP needs Linux".into() })
     }
 
