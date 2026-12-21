@@ -570,6 +570,8 @@ fn one() -> usize {
 
 /// Where each server's agent serves the API.
 pub const DASHBOARD_API: &str = "127.0.0.1:7702";
+/// The cookie of a signed-in dashboard user (`waf_api::access::COOKIE`).
+pub const DASHBOARD_SESSION: &str = "__Host-dazy_session";
 
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

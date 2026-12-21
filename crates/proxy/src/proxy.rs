@@ -20,6 +20,7 @@ use pingora::{Error, ErrorType, Result};
 use pingora_cache::key::{CacheHashKey, HashBinary};
 use pingora_cache::lock::CacheKeyLockImpl;
 use pingora_cache::{CacheKey, CacheMeta, CachePhase, RespCacheable};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use waf_ratelimit::{Decision, RateLimiter};
@@ -90,6 +91,35 @@ pub struct WafProxy {
     pub private_listen: Option<std::net::SocketAddr>,
     /// Where ACME challenge files are answered from (`acme_webroot`).
     pub acme_webroot: Option<std::path::PathBuf>,
+    /// Requests the dashboard's agent is answering.
+    pub agent: AgentSlots,
+}
+
+/// Requests waiting on the dashboard's agent at once, per server. Past them a
+/// flood is answered 503 here, instead of queueing at the agent until
+/// everyone's requests time out.
+const AGENT_AT_ONCE: usize = 256;
+
+#[derive(Default)]
+pub struct AgentSlots(Arc<AtomicUsize>);
+
+/// One of them, given back when its request ends.
+pub struct AgentSlot(Arc<AtomicUsize>);
+
+impl AgentSlots {
+    fn take(&self) -> Option<AgentSlot> {
+        if self.0.fetch_add(1, Ordering::Relaxed) >= AGENT_AT_ONCE {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(AgentSlot(self.0.clone()))
+    }
+}
+
+impl Drop for AgentSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The response cache, as the proxy uses it.
@@ -135,6 +165,8 @@ pub struct Ctx {
     /// The dashboard's request came in on `dashboard_listen`, else on the
     /// public listeners; `None` for every other request.
     dashboard_way: Option<&'static str>,
+    /// Held while the dashboard's agent answers this request.
+    agent_slot: Option<AgentSlot>,
     /// What a `cache` rule said about this request.
     cache_rule: Option<Arc<waf_cache::Override>>,
     /// Why the cache was not used for this request, when it was not.
@@ -782,6 +814,39 @@ impl WafProxy {
             ctx.action = Some("waf-partly-read");
         }
         Ok(())
+    }
+
+    /// The dashboard's way in. Signing in costs the agent a password hash, so
+    /// a write through its API that carries neither a session nor a key must
+    /// come from a browser the sensor ran in (the sign-in page runs it), or one
+    /// that passed the check. Returns whether the request was answered here.
+    async fn dashboard_gate(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        let req = session.req_header();
+        let write = !matches!(req.method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS);
+        let signed_in = req.headers.contains_key(http::header::AUTHORIZATION)
+            || cookies(req).split(';').any(|c| c.trim().strip_prefix(crate::config::DASHBOARD_SESSION).is_some_and(|rest| rest.starts_with('=')));
+        if let (Some(sensor), true, true, false) = (&self.sensor, ctx.is_api, write, signed_in) {
+            let client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+            let ja4 = client_info(session).map_or("", |info| info.ja4.as_str());
+            let user_agent = req.headers.get(http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let ran = ctx.sid.as_deref().is_some_and(|sid| sensor.runs_in(sid, client_ip, ja4, user_agent));
+            if !(ctx.verified || ran) {
+                ctx.action = Some("dashboard-unproven");
+                let body = Bytes::from_static(b"{\"error\":\"This browser has not been checked yet: reload the page and try again.\"}");
+                respond(session, 403, &[(http::header::CONTENT_TYPE, "application/json".into())], body).await?;
+                return Ok(true);
+            }
+        }
+        match self.agent.take() {
+            Some(slot) => ctx.agent_slot = Some(slot),
+            None => {
+                ctx.action = Some("dashboard-busy");
+                let body = Bytes::from_static(b"{\"error\":\"The dashboard is busy: try again in a few seconds.\"}");
+                respond(session, 503, &[(http::header::CONTENT_TYPE, "application/json".into()), (http::header::RETRY_AFTER, "5".into())], body).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Runs the rules of one phase and returns what the first deciding rule
@@ -1599,6 +1664,10 @@ impl ProxyHttp for WafProxy {
             return Ok(true);
         }
 
+        if ctx.dashboard_way.is_some() && self.dashboard_gate(session, ctx).await? {
+            return Ok(true);
+        }
+
         // 3. The rules that do not need content inspection: rate limits,
         //    bot and verification rules, blocks and allows.
         let outcome = self.run_rules(session, ctx, Phase::Before);
@@ -2146,5 +2215,14 @@ mod tests {
         for name in ["x-bot-score", "x-forwarded-for", "x_api_key", "sm_user", "x_bot_scores", "xxbot_score", "x_forwarded_host", ""] {
             assert!(!spelled_like_ours(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_agent_is_given_only_so_many_requests_at_once() {
+        let slots = AgentSlots::default();
+        let held: Vec<_> = (0..AGENT_AT_ONCE).map(|_| slots.take().expect("a free slot")).collect();
+        assert!(slots.take().is_none());
+        drop(held);
+        assert!(slots.take().is_some());
     }
 }

@@ -474,6 +474,7 @@ fn run(cli: Cli) -> Result<(), String> {
         stats: stats.clone(),
         events,
         uploads,
+        agent: Default::default(),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();
