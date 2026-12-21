@@ -273,6 +273,7 @@ fn run(cli: Cli) -> Result<(), String> {
         return check(&cli);
     }
     let cfg = Config::load(&cli.config)?;
+    let seen = routes::watched(cfg.rules.as_ref().map(|rc| rc.path.as_str()), Some(&cfg));
     // before the first ClientHello, every one of which is looked up in it
     if let Some(path) = &cfg.ja4_database {
         waf_security::ja4db::install(waf_security::ja4db::Ja4Db::with_file(path)?);
@@ -449,6 +450,7 @@ fn run(cli: Cli) -> Result<(), String> {
             waap,
             sensor_enabled: sensor.is_some(),
             fixed,
+            seen,
         };
         server.add_service(background_service("reload", reloader));
     }
@@ -472,6 +474,7 @@ fn run(cli: Cli) -> Result<(), String> {
         stats: stats.clone(),
         events,
         uploads,
+        agent: Default::default(),
     };
     let limits = &cfg.limits;
     let mut server_options = HttpServerOptions::default();

@@ -94,6 +94,13 @@ server. Each address may try ten times a minute per server, and make 600
 requests. A code, a recovery code and a passkey's answer each work once, on
 any server.
 
+Signing in costs the server a password hash, so the proxy guards it: a write
+to the API without a session or an API key, such as `POST /login`, is taken
+only from a browser the sensor ran in (the sign-in page runs it) or one that
+passed the check; anything else gets a 403 asking to reload the page. Each
+server's proxy also hands the dashboard at most 256 requests at once, and
+answers the rest 503 at once, so a flood is turned away instead of queueing.
+
 ## API keys
 
 For scripts: `POST /keys` `{ name, scopes, expires_days }` makes one, shown

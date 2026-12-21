@@ -16,9 +16,9 @@ static __u64 (*bpf_ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
 // By number: the helper is in kernels from 5.18, headers before 5.18 (Ubuntu 22.04) lack its name
 static long (*bpf_xdp_load_bytes)(struct xdp_md *ctx, __u32 offset, void *buf, __u32 len) = (void *)189;
 
-// Banned until the value, in CLOCK_MONOTONIC nanoseconds. Room for the
-// shield's own 100,000 bans (`capacity.bans`); an LRU map is allocated whole,
-// about 10 MB at this size.
+// Banned until the value, in CLOCK_MONOTONIC nanoseconds. The loader sizes
+// both maps to the shield's own bans (`capacity.bans`); an LRU map is
+// allocated whole, about 80 bytes an entry.
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 1 << 17);

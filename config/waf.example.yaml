@@ -234,6 +234,11 @@ shield:
     path_misses: 300                  # misses with a query on one path, all addresses
     window_secs: 10                   # together, that put the path under guard: then
     guard_secs: 120                   # unproven clients get the challenge there
+  capacity:                           # what the shield keeps track of at once. Size it to
+    clients: 500000                   # the largest botnet expected: a full table forgets the
+    networks: 100000                  # oldest, and a forgotten ban lets its client back in.
+    bans: 100000                      # ~100 bytes a client; bans also size the XDP maps,
+                                      # ~80 bytes an entry, for IPv4 and IPv6 each
 
 # Response cache: memory in front of disk. Static files (css, js, images,
 # fonts, media) are kept even without cache headers; everything else only when

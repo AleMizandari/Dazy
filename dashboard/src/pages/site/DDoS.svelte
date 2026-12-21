@@ -29,7 +29,13 @@
   let servers = $state(1);
 
   const v = (path: string[], fallback: number | boolean) => fleet(["shield", ...path], fallback);
-  const set = (path: string[], value: unknown, label: string, show?: (x: any) => string) => setFleet(["shield", ...path], value, label, "DDoS", show);
+  const set = (path: string[], value: unknown, label: string, show?: (x: any) => string) => {
+    // a rate is read whole: one half written alone leaves the other missing
+    const other = ({ per_sec: "burst", burst: "per_sec" } as Record<string, string>)[path[path.length - 1]];
+    const half = other && [...path.slice(0, -1), other];
+    if (half && value !== undefined && config.get(["shield", ...half]) === undefined) config.set(["shield", ...half], defaultOf(half), { label, where: "All sites · DDoS" }, { untracked: true });
+    setFleet(["shield", ...path], value, label, "DDoS", show);
+  };
 
   // Protection levels: the limits as a whole, the default being medium
   const levels: Record<string, number> = { low: 2, medium: 1, high: 0.5 };

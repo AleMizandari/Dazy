@@ -37,6 +37,10 @@ impl Setting {
 
 fn settings(host: &Host) -> Vec<Setting> {
     let memory_gb = host.memory_gb.max(1);
+    // TCP's memory in 4 KB pages: from an eighth of the machine it is pressed,
+    // past a quarter refused. Below its limit the kernel resets connections,
+    // anyone's, to make room.
+    let pages = memory_gb * 262_144;
     vec![
         raise("fs.file-max", 4_194_304),
         raise("fs.nr_open", 2_097_152),
@@ -53,6 +57,10 @@ fn settings(host: &Host) -> Vec<Setting> {
         set("net.ipv4.tcp_rfc1337", 1),
         raise("net.ipv4.tcp_max_orphans", (memory_gb * 16_384).clamp(65_536, 1_048_576)),
         set("net.ipv4.tcp_slow_start_after_idle", 0),
+        set("net.ipv4.tcp_mem", format!("{} {} {}", pages / 8, pages / 6, pages / 4)),
+        // what waits unsent in a socket: a client that does not read holds this
+        // much of the kernel's memory, not megabytes, until its write times out
+        set("net.ipv4.tcp_notsent_lowat", 131_072),
         set("net.ipv4.tcp_keepalive_time", 300),
         set("net.ipv4.tcp_keepalive_intvl", 30),
         set("net.ipv4.tcp_keepalive_probes", 3),
@@ -188,6 +196,7 @@ mod tests {
         assert_eq!(value(&small, "net.core.netdev_max_backlog"), "65536");
         assert_eq!(value(&large, "net.core.netdev_max_backlog"), "196608");
         assert_eq!(value(&large, "net.ipv4.tcp_max_orphans"), "393216");
+        assert_eq!(value(&large, "net.ipv4.tcp_mem"), "786432 1048576 1572864");
     }
 
     #[test]
