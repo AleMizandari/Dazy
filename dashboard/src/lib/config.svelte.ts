@@ -73,10 +73,17 @@ function shown(value: unknown, show?: (value: any) => string): string {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-/// Sets `path` to `value`; `undefined` removes it, if it is there at all.
+/// Sets `path` to `value`; `undefined` removes it, if it is there at all,
+/// and the maps it leaves empty below the top: `per_ip: {}` is not a default.
 function edit(doc: Document, path: Path, value: unknown) {
-  if (value !== undefined) doc.setIn(path, doc.createNode(value));
-  else if (read(doc, path.slice(0, -1)) !== undefined) doc.deleteIn(path);
+  if (value !== undefined) return doc.setIn(path, doc.createNode(value));
+  if (read(doc, path.slice(0, -1)) === undefined) return;
+  doc.deleteIn(path);
+  for (let up = path.slice(0, -1); up.length > 1; up = up.slice(0, -1)) {
+    const left = read(doc, up);
+    if (!left || typeof left !== "object" || Array.isArray(left) || Object.keys(left).length) break;
+    doc.deleteIn(up);
+  }
 }
 
 function parse(text: string): Document {
