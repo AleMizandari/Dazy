@@ -13,7 +13,8 @@
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)BPF_FUNC_map_lookup_elem;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
-static long (*bpf_xdp_load_bytes)(struct xdp_md *ctx, __u32 offset, void *buf, __u32 len) = (void *)BPF_FUNC_xdp_load_bytes;
+// By number: the helper is in kernels from 5.18, headers before 5.18 (Ubuntu 22.04) lack its name
+static long (*bpf_xdp_load_bytes)(struct xdp_md *ctx, __u32 offset, void *buf, __u32 len) = (void *)189;
 
 // Banned until the value, in CLOCK_MONOTONIC nanoseconds. Room for the
 // shield's own 100,000 bans (`capacity.bans`); an LRU map is allocated whole,
