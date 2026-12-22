@@ -19,6 +19,8 @@ SHA-256 sum, and runs `dazy install` from it. Or build one yourself:
 
 ```sh
 cargo build --release -p waf-proxy -p dazy
+(cd sensor && npm ci && npm run build)        # the challenge and bot checks
+(cd dashboard && npm ci && npm run build)     # the dashboard
 scripts/package.sh target/release release
 sudo release/dazy install
 ```

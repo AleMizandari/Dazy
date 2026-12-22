@@ -224,8 +224,9 @@ impl CertKey {
 
 pub struct CertStore {
     pub by_host: HostMap<Arc<CertKey>>,
-    /// Served when SNI is absent or matches nothing.
-    pub fallback: Arc<CertKey>,
+    /// Served when SNI is absent or matches nothing; without it such a
+    /// handshake is refused.
+    pub fallback: Option<Arc<CertKey>>,
 }
 
 /// Picks the certificate by the SNI, from the sites as they are now: the
@@ -240,10 +241,9 @@ impl TlsAccept for SniResolver {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
         let routes = self.routes.load();
         let Some(store) = (if self.private { &routes.private_certs } else { &routes.certs }) else { return };
-        let ck = ssl
-            .servername(NameType::HOST_NAME)
-            .and_then(|name| store.by_host.get(name))
-            .unwrap_or(&store.fallback);
+        let Some(ck) = ssl.servername(NameType::HOST_NAME).and_then(|name| store.by_host.get(name)).or(store.fallback.as_ref()) else {
+            return;
+        };
 
         let res = ext::ssl_use_certificate(ssl, &ck.leaf)
             .and_then(|_| ext::ssl_use_private_key(ssl, &ck.key))

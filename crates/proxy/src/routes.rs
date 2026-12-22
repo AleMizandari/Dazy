@@ -41,9 +41,14 @@ pub struct Routes {
 
 pub type Live = Arc<ArcSwap<Routes>>;
 
-fn certs<'a>(sites: impl Iterator<Item = &'a crate::config::SiteConfig>) -> Result<Option<Arc<CertStore>>, String> {
+/// The sites' certificates by host name. A name that matches none, or none
+/// given, gets the default site's, or with `any_name` the first site's; with
+/// neither the handshake is refused, so an address scanned by itself does not
+/// tell which sites it serves.
+fn certs<'a>(sites: impl Iterator<Item = &'a crate::config::SiteConfig>, any_name: bool) -> Result<Option<Arc<CertStore>>, String> {
     let mut by_host = HostMap::default();
     let mut fallback = None;
+    let mut any = false;
     for site in sites {
         let Some(t) = &site.tls else { continue };
         let ck = Arc::new(CertKey::load(&t.cert, &t.key)?);
@@ -52,11 +57,12 @@ fn certs<'a>(sites: impl Iterator<Item = &'a crate::config::SiteConfig>) -> Resu
                 return Err(format!("host {host} is configured more than once"));
             }
         }
-        if site.default || fallback.is_none() {
+        if site.default || (any_name && fallback.is_none()) {
             fallback = Some(ck);
         }
+        any = true;
     }
-    Ok(fallback.map(|fallback| Arc::new(CertStore { by_host, fallback })))
+    Ok(any.then(|| Arc::new(CertStore { by_host, fallback })))
 }
 
 impl Routes {
@@ -105,8 +111,9 @@ impl Routes {
             named.push(site);
         }
         // a dashboard reached only privately shows its certificate only there
-        let certs_public = certs(cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_none_or(|d| d.public.is_some())))?;
-        let private_certs = certs(cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_some_and(|d| d.private.is_some())))?;
+        let certs_public = certs(cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_none_or(|d| d.public.is_some())), false)?;
+        // the dashboard's own listener serves it alone, also by its address
+        let private_certs = certs(cfg.sites.iter().filter(|s| s.dashboard.as_ref().is_some_and(|d| d.private.is_some())), true)?;
         let made = cfg
             .sites
             .iter()
@@ -258,6 +265,42 @@ mod tests {
 
     fn config(sites: &str) -> Config {
         serde_yaml::from_str(&format!("listeners: {{ http: [\"127.0.0.1:1\"] }}\nsites:\n{sites}")).unwrap()
+    }
+
+    /// A self-signed certificate for `host`, written to files in `dir`.
+    fn cert_files(dir: &std::path::Path, host: &str) -> (String, String) {
+        use boring::{asn1::Asn1Time, ec, hash::MessageDigest, nid::Nid, pkey::PKey, x509};
+        let key = PKey::from_ec_key(ec::EcKey::generate(&ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap()).unwrap();
+        let mut name = x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", host).unwrap();
+        let name = name.build();
+        let mut cert = x509::X509::builder().unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let (c, k) = (dir.join(format!("{host}.crt")), dir.join(format!("{host}.key")));
+        std::fs::write(&c, cert.build().to_pem().unwrap()).unwrap();
+        std::fs::write(&k, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        (c.display().to_string(), k.display().to_string())
+    }
+
+    #[test]
+    fn a_name_no_site_has_gets_a_certificate_only_from_the_default_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = |host: &str, default: bool| {
+            let (cert, key) = cert_files(dir.path(), host);
+            format!("  - {{ hosts: [{host}], upstreams: [\"127.0.0.1:1\"], default: {default}, tls: {{ cert: \"{cert}\", key: \"{key}\" }} }}\n")
+        };
+        let plain = Routes::build(&config(&(site("a.test", false) + &site("b.test", false))), None).unwrap();
+        let certs = plain.certs.unwrap();
+        assert!(certs.fallback.is_none(), "an address scanned by itself must not name a site");
+        assert!(certs.by_host.get("b.test").is_some());
+        let with_default = Routes::build(&config(&(site("a.test", false) + &site("b.test", true))), None).unwrap();
+        let (fallback, b) = (with_default.certs.as_ref().unwrap().fallback.clone().unwrap(), with_default.certs.as_ref().unwrap().by_host.get("b.test").unwrap().clone());
+        assert!(Arc::ptr_eq(&fallback, &b));
     }
 
     #[test]

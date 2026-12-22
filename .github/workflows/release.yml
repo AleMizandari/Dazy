@@ -24,9 +24,12 @@ jobs:
       - run: cargo build --release -p waf-proxy -p dazy
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
+      - run: cd sensor && npm ci && npm run build
       - run: cd dashboard && npm ci && npm run build
       - run: |
           scripts/package.sh target/release dazy
+          # a release without them installs, but has no challenges or dashboard
+          test -s dazy/sensor/manifest.json && test -s dazy/dashboard/index.html
           tar -czf "$ARCHIVE" dazy
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
       - run: |

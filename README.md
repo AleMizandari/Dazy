@@ -1,14 +1,80 @@
 # Dazy
 
-A source-available web application firewall and reverse proxy, written in Rust on
-top of Cloudflare's [Pingora](https://github.com/cloudflare/pingora).
+An open, self-hosted web application firewall and DDoS shield, written in Rust
+on top of Cloudflare's [Pingora](https://github.com/cloudflare/pingora).
 
-Dazy sits in front of your sites and decides, for every request, who is asking
-and what they are asking for: a person or a program, an ordinary request or an
-attack. It then lets it through, challenges it, slows it down or refuses it,
-following rules you write.
+Put Dazy in front of your sites and it decides, for every request, who is
+asking and what they are asking for: a person or a program, an ordinary
+request or an attack. It lets the request through, challenges it, slows it
+down or refuses it, following rules you write. Run it on one server or on a
+fleet of them, and manage it all from one dashboard.
+
+![All sites in the dashboard over the day of the flood test](docs/images/analytics1.jpg)
+
+## Battle tested
+
+### A day of floods on two servers
+
+A volunteer ran real L7 floods against a test shop behind two Dazy servers
+working as one fleet: virtual servers in Frankfurt with 8 vCPU each. Over the
+day (the dashboard above):
+
+| | |
+|---|---|
+| Requests counted | **122 million**, from **2.27 million** addresses |
+| Mitigated | **119 million**, 98% |
+| Sent at the peak | **1 to 1.5 million requests per second**, as the tester's tool reported |
+| Counted at the peak | **342,000 requests per second** across both servers |
+| Reached the shop's own server | under 100 flood requests in the largest wave |
+| Answered in | 0.1 ms at the 95th percentile |
+| Crashes | none, and memory never above about 5 GB a server |
+| Server cost | **$63.12 a month** for both |
+
+The flood copied a real Safari's TLS fingerprint. Each wave was recognised
+within seconds and throttled by that fingerprint and its target path. Clients
+that kept going were banned, and their packets dropped in the network driver
+(XDP) before a request was even read. Those requests were never counted, which
+is why the counted peak is a fraction of what was sent.
+A real browser used the shop during the waves: it passed the check without a
+click and was served from the cache in milliseconds.
+
+The servers had 32 GB each, but used no more than about 5 GB, so the same
+servers with less memory, at $31.56 a month each, would have handled it the
+same way.
+
+At the peak the servers' processors were close to full (87% on one of them).
+In the later waves the network in front of both servers started dropping
+traffic while the servers themselves were nearly idle: the limit reached was
+the network, not Dazy.
+
+![One site's traffic: paths, status codes and hosts during the floods](docs/images/analytics2.jpg)
+
+### One server
+
+On one server (12 vCPU AMD Ryzen 9 9950X, 24 GB DDR5, 2 Gbit/s down and
+10 Gbit/s up), Dazy mitigated an attack peaking at **323,000 requests per
+second**, with server load never above **9%**.
+
+![Dazy's live view during the attack](docs/images/load-test.png)
+
+The attack lasted 123 seconds: 28.1 million requests from 3,700 addresses,
+about 228,000 a second on average. The shield dropped 86% of them and
+throttled another 12%, and requests were still answered in 0.1 ms at the
+median and 2.5 ms at the 99th percentile.
 
 ## What it handles
+
+**DDoS shield**
+- learns each site's normal traffic and notices an attack;
+- finds what the flood has in common (address, network, JA4, path, user agent)
+  and throttles that;
+- bans into XDP, so a banned client's packets are dropped in the network
+  driver, with nftables where XDP is not available;
+- bounds slowloris, slow uploads and idle TLS handshakes;
+- counts IPv6 clients per /64, and challenges banned networks instead of
+  cutting them off;
+- holds every table to a fixed size, so a botnet of millions cannot run the
+  server out of memory.
 
 **Client fingerprinting**
 - **JA3** and **JA4** TLS fingerprints, with our own database of which TLS
@@ -26,15 +92,15 @@ following rules you write.
 - behaviour over many requests: scanning, never loading page resources,
   ignoring cookies, machine-regular timing.
 
-**Verified bots**: about 90 crawlers, AI bots, SEO tools, link previews and
-monitors, each with a category (`search-engine`, `ai-crawler`, `seo`, ...).
-Whether a request really comes from the bot it names is checked by Dazy itself,
-against the address lists their operators publish (Google, Bing, OpenAI,
-Perplexity, Apple, DuckDuckGo, Ahrefs, Stripe and others), or by reverse DNS. Verified bots are not challenged during an attack; ones
-using a name that is not theirs score 1.
-
 The address only decides where a visitor starts. A real person on a VPN can
 prove themselves and rise; reputation alone never blocks anyone.
+
+**Verified bots**: about 90 crawlers, AI bots, SEO tools, link previews and
+monitors, each with a category (`search-engine`, `ai-crawler`, `seo`, ...).
+Whether a request really comes from the bot it names is checked against the
+address lists their operators publish (Google, Bing, OpenAI, Perplexity, Apple,
+DuckDuckGo, Ahrefs, Stripe and others), or by reverse DNS. Verified bots are
+not challenged during an attack; ones using a name that is not theirs score 1.
 
 **Content inspection (WAAP)**: SQL injection, XSS, command injection, path
 traversal, XXE, Log4Shell, Shellshock, SSRF, unsafe deserialization, template
@@ -42,8 +108,7 @@ and NoSQL injection, header injection and more, in the URL, headers, cookies
 and body (JSON, XML, GraphQL, forms, multipart, gzip, nested encodings).
 
 **Rules** in Cloudflare's rule language (through their
-[wirefilter](https://github.com/cloudflare/wirefilter) engine), in a YAML file
-reloaded on change:
+[wirefilter](https://github.com/cloudflare/wirefilter) engine):
 
 ```yaml
 - id: login-bots
@@ -53,22 +118,34 @@ reloaded on change:
 
 Actions: `block`, `allow`, `challenge`, `rate_limit`, `log`, `cache`. Rules read
 the path in its normal form, so `//login`, `/./login` and `/%6cogin` are all
-`/login` to a rule.
+`/login` to a rule. **Rate limits** count by address, host, path, JA4,
+country, ASN, user agent, a header, or any combination.
 
-**Rate limiting** per rule, counted by address, host, path, JA4, country, ASN,
-user agent, a header, or any combination.
+**Also**: caching in memory and on disk, load balancing with health checks,
+TLS certificates per site, an event log of every request, and upgrades without
+dropping a connection.
 
-**DDoS shield**
-- learns each site's normal traffic and notices an attack;
-- finds what the flood has in common (address, network, JA4, path, user agent)
-  and throttles that;
-- bans into nftables, so banned packets are dropped in the kernel;
-- bounds slowloris, slow uploads and idle TLS handshakes;
-- counts IPv6 clients per /64, and challenges banned networks instead of
-  cutting them off.
+## Dashboard and fleet
 
-**Also**: caching (memory and disk), load balancing with health checks,
-an event log of every request, and traffic counters with fixed memory.
+Dazy comes with a dashboard, served from its own address (for example
+`dash.example.com`) and guarded by the same protection as the sites.
+
+- **Analytics** for every site and the whole fleet, live or over an hour, a
+  day or a week: requests, bandwidth, visitors, what was mitigated and why,
+  paths, status codes, hosts, networks, user agents, response times at the
+  edge and at the origin. Each server keeps its own counts; the dashboard asks
+  them all.
+- **Events**: every request Dazy acted on, with why, searchable.
+- **Settings per site**: WAF, DDoS limits and protection level, bot
+  protection, caching, origins and TLS, every change shown as a diff before it
+  is applied.
+- **Versions** of the configuration, with who changed what, and a rollback.
+- **Team and access**: users with roles, passkeys, API keys and an audit log.
+
+Several servers work as one **fleet**: a ban made on one reaches the others
+within a second, a challenge passed on one is good on all, and they share one
+configuration, agreed through Raft, that the dashboard edits for all of them
+at once. See [Fleet](docs/fleet.md).
 
 ## Challenges
 
@@ -166,19 +243,6 @@ a site like that needs its post fields excepted. How the set was built:
 How the trees were fitted and tested is in
 [`training/README.md`](training/README.md).
 
-## Battle tested
-
-On one server (12 vCPU AMD Ryzen 9 9950X, 24 GB DDR5, 2 Gbit/s down and
-10 Gbit/s up), Dazy mitigated an attack peaking at **323,000 requests per
-second**, with server load never above **9%**.
-
-![Dazy's live view during the attack](docs/images/load-test.png)
-
-The attack lasted 123 seconds: 28.1 million requests from 3,700 addresses,
-about 228,000 a second on average. The shield dropped 86% of them and
-throttled another 12%, and requests were still answered in 0.1 ms at the
-median and 2.5 ms at the 99th percentile.
-
 ## Quick start
 
 ```sh
@@ -212,7 +276,7 @@ function and action in `config/rules.example.yaml`.
 
 The full documentation is in [`docs/`](docs/README.md): getting started, IP
 reputation, bot detection, challenges, rules, content inspection, DDoS
-protection, and operations.
+protection, the fleet, the API and operations.
 
 ## Layout
 
@@ -227,7 +291,11 @@ crates/ratelimit/  rate limiter
 crates/cache/      response cache
 crates/events/     event log
 crates/fleet/      servers sharing bans and IP lookups
+crates/control/    the fleet's shared configuration
+crates/xdp/        dropping banned clients in the network driver
 crates/stats/      traffic counters
+crates/api/        the dashboard's API
+dashboard/         the dashboard (Svelte)
 sensor/            the browser sensor script
 training/          fitting and measuring the detection model
 config/            example configuration
