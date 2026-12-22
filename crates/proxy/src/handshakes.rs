@@ -60,6 +60,9 @@ pub struct Pending {
     fd: Mutex<Option<RawFd>>,
     /// The handshake is over, one way or the other.
     done: AtomicBool,
+    /// The client sent something: a probe that connects and leaves without a
+    /// word, as monitors and health checks do, costs nothing and is no strike.
+    spoke: AtomicBool,
 }
 
 impl Pending {
@@ -125,7 +128,7 @@ impl Handshakes {
     /// A connection just accepted. When this is one too many, the one that has
     /// waited longest is closed.
     fn begin(&self, fd: RawFd, ip: Option<IpAddr>, now: Instant) -> Arc<Pending> {
-        let pending = Arc::new(Pending { since: now, ip, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false) });
+        let pending = Arc::new(Pending { since: now, ip, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false), spoke: AtomicBool::new(false) });
         let mut queue = lock(&self.queue);
         queue.push_back(pending.clone());
         let waiting = self.waiting.fetch_add(1, Relaxed) + 1;
@@ -228,7 +231,7 @@ impl Tracing for Held {
 impl Drop for Held {
     fn drop(&mut self) {
         // still under way when the connection went: it never finished
-        if self.handshakes.end(&self.pending) {
+        if self.handshakes.end(&self.pending) && self.pending.spoke.load(Relaxed) {
             self.handshakes.failed(&self.pending, Instant::now());
         }
     }
@@ -275,13 +278,18 @@ impl PreTlsProcess for Gate {
         stream.tracer = Some(Tracer(Box::new(Held { pending: pending.clone(), handshakes: self.handshakes.clone(), _open: open })));
         // the way to find the handshake again from the connection, once TLS is around it
         let unused = pingora::http::ResponseHeader::build(200, Some(0))?;
-        stream.set_proxy_digest(ProxyDigest::new(Box::new(unused), Some(Box::new(pending))));
+        stream.set_proxy_digest(ProxyDigest::new(Box::new(unused), Some(Box::new(pending.clone()))));
 
         // The client's first record, whole, before TLS gets to see any of it:
         // what is not TLS is turned away here, and what trickles in costs no
         // more than these bytes while it does.
         let mut record = vec![0u8; 5];
-        stream.read_exact(&mut record).await.or_err(ErrorType::ReadError, "before the TLS handshake")?;
+        let first = stream.read(&mut record).await.or_err(ErrorType::ReadError, "before the TLS handshake")?;
+        if first == 0 {
+            return Error::e_explain(ErrorType::ConnectionClosed, "before the TLS handshake");
+        }
+        pending.spoke.store(true, Relaxed);
+        stream.read_exact(&mut record[first..]).await.or_err(ErrorType::ReadError, "before the TLS handshake")?;
         let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
         if record[0] != HANDSHAKE_RECORD || record[1] != 3 || len == 0 || len > MAX_RECORD {
             return self.refuse(stream, "not-tls");
@@ -338,10 +346,14 @@ mod tests {
         assert!(banned(stalls, after));
         assert!(!banned(finishes, after));
 
-        // gone before its handshake was done: the connection's end says so
-        let (gone, _client) = pair();
-        let pending = handshakes.begin(gone.as_raw_fd(), Some(leaves), Instant::now());
-        drop(Held { pending, handshakes: handshakes.clone(), _open: None });
+        // gone before its handshake was done: the connection's end says so,
+        // unless the client never said a word, as a monitor checking the port
+        for spoke in [false, true] {
+            let (gone, _client) = pair();
+            let pending = handshakes.begin(gone.as_raw_fd(), Some(leaves), Instant::now());
+            pending.spoke.store(spoke, Relaxed);
+            drop(Held { pending, handshakes: handshakes.clone(), _open: None });
+        }
         assert_eq!(shield.client_status(leaves, Instant::now()).strikes, 1);
     }
 
