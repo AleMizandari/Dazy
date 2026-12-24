@@ -26,7 +26,11 @@ pub enum Mode {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Tls {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
 }
 

@@ -120,6 +120,7 @@ key cannot make keys, or do what needs confirming.
 | `GET /schema` | every setting and every part of a rule, for forms |
 | `GET /fleet` | the servers, the leader, which version each runs |
 | `GET`, `PUT /dashboard`; `POST /dashboard/confirm` | how the dashboard is reached |
+| `GET /certificates`; `POST /certificates/retry` `{ host }` | the automatic certificates the leader could not obtain, why and when it tries again (by first hostname); asking for one again now |
 | `GET`, `POST /users`; `PUT /users/{name}/role`; `POST /users/{name}/reset`, `/users/{name}/unlock`; `DELETE /users/{name}` | users |
 | `GET`, `POST /keys`; `DELETE /keys/{id}` | API keys |
 | `GET /audit?limit=&before=&actor=&action=` | the audit log, newest first |

@@ -19,6 +19,7 @@ use pingora::upstreams::peer::BasicPeer;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,6 +52,10 @@ fn certs<'a>(sites: impl Iterator<Item = &'a crate::config::SiteConfig>, any_nam
     let mut any = false;
     for site in sites {
         let Some(t) = &site.tls else { continue };
+        // an automatic certificate the fleet has not obtained yet
+        if t.auto && !(Path::new(&t.cert).exists() && Path::new(&t.key).exists()) {
+            continue;
+        }
         let ck = Arc::new(CertKey::load(&t.cert, &t.key)?);
         for host in &site.hosts {
             if !by_host.insert(host, ck.clone()) {
@@ -301,6 +306,18 @@ mod tests {
         let with_default = Routes::build(&config(&(site("a.test", false) + &site("b.test", true))), None).unwrap();
         let (fallback, b) = (with_default.certs.as_ref().unwrap().fallback.clone().unwrap(), with_default.certs.as_ref().unwrap().by_host.get("b.test").unwrap().clone());
         assert!(Arc::ptr_eq(&fallback, &b));
+    }
+
+    #[test]
+    fn a_site_waits_without_https_until_its_automatic_certificate_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("auto-a.test.crt").display().to_string(), dir.path().join("auto-a.test.key").display().to_string());
+        let site = format!("  - {{ hosts: [a.test], upstreams: [\"127.0.0.1:1\"], tls: {{ auto: true, cert: \"{cert}\", key: \"{key}\" }} }}\n");
+        assert!(Routes::build(&config(&site), None).unwrap().certs.is_none());
+        let (made_cert, made_key) = cert_files(dir.path(), "a.test");
+        std::fs::rename(made_cert, &cert).unwrap();
+        std::fs::rename(made_key, &key).unwrap();
+        assert!(Routes::build(&config(&site), None).unwrap().certs.unwrap().by_host.get("a.test").is_some());
     }
 
     #[test]

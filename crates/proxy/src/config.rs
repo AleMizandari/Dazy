@@ -95,6 +95,9 @@ pub struct Config {
     /// certificates renew for the dashboard's host as for the sites'.
     #[serde(default)]
     pub acme_webroot: Option<String>,
+    /// Where `tls: { auto: true }` certificates come from.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
     /// The sites protected, each with its hosts and origins.
     pub sites: Vec<SiteConfig>,
 }
@@ -576,10 +579,75 @@ pub const DASHBOARD_SESSION: &str = "__Host-dazy_session";
 #[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
+    /// A certificate the fleet obtains and renews itself, from the authorities
+    /// of the `acme` section, for every name of the site: no `cert` or `key`.
+    #[serde(default)]
+    pub auto: bool,
     /// PEM file: leaf certificate followed by any intermediates.
+    #[serde(default)]
     pub cert: String,
     /// PEM file: the certificate's private key.
+    #[serde(default)]
     pub key: String,
+}
+
+/// Where the fleet's automatic certificates come from.
+#[derive(Debug, Deserialize, Clone, Default, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// Given to the authorities, for their notices about the certificates.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Asked in turn until one issues; Let's Encrypt when empty.
+    #[serde(default)]
+    pub authorities: Vec<AcmeAuthority>,
+}
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeAuthority {
+    /// `letsencrypt`, `letsencrypt-staging`, `zerossl`, `google`, or the
+    /// https address of an ACME directory.
+    pub directory: String,
+    /// The external account binding ZeroSSL and Google ask for.
+    #[serde(default)]
+    pub eab: Option<AcmeEab>,
+}
+
+#[derive(Debug, Deserialize, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeEab {
+    /// The key's identifier, as the authority gives it.
+    pub kid: String,
+    /// The HMAC key, base64url as the authority gives it.
+    pub hmac: String,
+}
+
+impl AcmeConfig {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(email) = self.email.as_ref().filter(|e| !e.contains('@') || e.contains(char::is_whitespace)) {
+            return Err(format!("acme: \"{email}\" is not an email address"));
+        }
+        for authority in &self.authorities {
+            let named = ["letsencrypt", "letsencrypt-staging", "zerossl", "google"].contains(&authority.directory.as_str());
+            if !named && !authority.directory.starts_with("https://") {
+                return Err(format!("acme: authority \"{}\" is not a known name or an https address", authority.directory));
+            }
+            if authority.eab.as_ref().is_some_and(|eab| eab.kid.is_empty() || eab.hmac.is_empty()) {
+                return Err(format!("acme: {}: eab needs a kid and an hmac", authority.directory));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where this server's agent puts the answers to the authorities' challenges.
+pub const AGENT_ACME: &str = "/var/lib/dazy/acme";
+
+/// The shared files an automatic certificate is kept in, named after the
+/// site's first name.
+pub fn auto_files(host: &str) -> [String; 2] {
+    [format!("auto-{host}.crt"), format!("auto-{host}.key")]
 }
 
 fn yes() -> bool {
@@ -672,24 +740,24 @@ impl Config {
 
     fn resolve_files(&mut self) -> Result<(), String> {
         let files = self.shared.as_ref().map(|s| s.files.clone());
-        if let Some(dashboard) = &mut self.dashboard {
-            let mut ways = vec![&mut dashboard.tls];
-            if let Some(before) = &mut dashboard.before {
-                ways.push(&mut before.tls);
-            }
-            for tls in ways {
-                tls.cert = resolve_file(&tls.cert, files.as_deref())?;
-                tls.key = resolve_file(&tls.key, files.as_deref())?;
-            }
+        let mut way = self.dashboard.as_mut();
+        while let Some(w) = way {
+            resolve_tls(&mut w.tls, std::slice::from_ref(&w.host), files.as_deref()).map_err(|e| format!("dashboard: {e}"))?;
+            way = w.before.as_deref_mut();
         }
-        for site in &mut self.sites {
+        for (i, site) in self.sites.iter_mut().enumerate() {
             if let Some(tls) = &mut site.tls {
-                for path in [&mut tls.cert, &mut tls.key] {
-                    *path = resolve_file(path, files.as_deref())?;
-                }
+                resolve_tls(tls, &site.hosts, files.as_deref()).map_err(|e| format!("sites[{i}]: {e}"))?;
             }
         }
         Ok(())
+    }
+
+    /// The folders challenge answers are read from: `acme_webroot`'s, and the
+    /// agent's on a server of a fleet.
+    pub fn acme_dirs(&self) -> Vec<std::path::PathBuf> {
+        let webroot = self.acme_webroot.iter().map(|w| std::path::Path::new(w).join(".well-known/acme-challenge"));
+        webroot.chain(self.shared.is_some().then(|| AGENT_ACME.into())).collect()
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -716,6 +784,9 @@ impl Config {
                     return Err(format!("sites[{i}]: api path '{bad}' must start with '/'"));
                 }
             }
+        }
+        if let Some(acme) = &self.acme {
+            acme.validate()?;
         }
         if let Some(listen) = &self.dashboard_listen {
             listen.parse::<std::net::SocketAddr>().map_err(|e| format!("dashboard_listen {listen}: {e}"))?;
@@ -752,6 +823,28 @@ fn read_mapping(path: &str) -> Result<serde_yaml::Mapping, String> {
         serde_yaml::Value::Null => Ok(Default::default()),
         _ => Err(format!("{path}: not a mapping of settings")),
     }
+}
+
+fn resolve_tls(tls: &mut TlsConfig, hosts: &[String], files: Option<&str>) -> Result<(), String> {
+    if !tls.auto {
+        if tls.cert.is_empty() || tls.key.is_empty() {
+            return Err("tls needs a cert and a key, or `auto: true`".into());
+        }
+        tls.cert = resolve_file(&tls.cert, files)?;
+        tls.key = resolve_file(&tls.key, files)?;
+        return Ok(());
+    }
+    if !tls.cert.is_empty() || !tls.key.is_empty() {
+        return Err("tls is `auto` or a cert and a key, not both".into());
+    }
+    let files = files.ok_or("an automatic certificate is kept by the fleet: this server is in none")?;
+    if let Some(host) = hosts.iter().find(|h| h.is_empty() || !h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b)) || h.starts_with('.')) {
+        return Err(format!("{host}: an automatic certificate is for plain lowercase names, not wildcards or addresses"));
+    }
+    let [cert, key] = auto_files(&hosts[0]);
+    tls.cert = format!("{files}/{cert}");
+    tls.key = format!("{files}/{key}");
+    Ok(())
 }
 
 /// `file:NAME`, a file the fleet shares, as a path in `files`.
@@ -817,6 +910,30 @@ mod tests {
         assert!(Config::load_with(&local, Some(&over)).unwrap_err().contains("belongs to each server"));
         assert!(resolve_file("file:../etc/shadow", Some("/x")).is_err());
         assert!(resolve_file("file:a.key", None).is_err());
+    }
+
+    #[test]
+    fn an_automatic_certificate_is_kept_in_the_fleets_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let load = |tls: &str, extra: &str| {
+            let shared = write("shared.yaml", &format!("{extra}sites:\n  - hosts: [a.test, www.a.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: {tls}\n"));
+            Config::load(&write("waf.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {shared}, files: /x }}\n")))
+        };
+        let cfg = load("{ auto: true }", "acme: { email: a@a.test, authorities: [ { directory: letsencrypt }, { directory: zerossl, eab: { kid: k, hmac: h } } ] }\n").unwrap();
+        let tls = cfg.sites[0].tls.as_ref().unwrap();
+        assert_eq!((tls.cert.as_str(), tls.key.as_str()), ("/x/auto-a.test.crt", "/x/auto-a.test.key"));
+        assert_eq!(cfg.acme_dirs(), [std::path::PathBuf::from(AGENT_ACME)]);
+        assert!(load("{ auto: true, cert: file:a.pem }", "").unwrap_err().contains("not both"));
+        assert!(load("{ cert: file:a.pem }", "").unwrap_err().contains("a cert and a key"));
+        assert!(load("{ auto: true }", "acme: { authorities: [ { directory: \"http://x\" } ] }\n").unwrap_err().contains("https address"));
+        let wildcard = write("w.yaml", "sites:\n  - hosts: [\"*.a.test\"]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: { auto: true }\n");
+        let local = write("wl.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {wildcard}, files: /x }}\n"));
+        assert!(Config::load(&local).unwrap_err().contains("wildcards"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 mod access;
 mod analytics;
 mod auth;
+mod certificates;
 mod config;
 pub mod crypto;
 mod files;
@@ -49,6 +50,12 @@ pub trait Host: Send + Sync + 'static {
     fn files(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// The automatic certificates this server, leading, could not obtain.
+    fn certificates(&self) -> Value {
+        Value::Null
+    }
+    /// Asks for an automatic certificate again now, if this server leads.
+    fn retry_certificate(&self, _first: &str) {}
 }
 
 #[derive(Clone)]
@@ -213,6 +220,8 @@ pub fn router(api: Api) -> Router {
         .route("/config/rollback", post(config::rollback))
         .route("/schema", get(config::schema))
         .route("/fleet", get(config::fleet))
+        .route("/certificates", get(certificates::status))
+        .route("/certificates/retry", post(certificates::retry))
         .route("/dashboard", get(dashboard::get).put(dashboard::change))
         .route("/dashboard/confirm", post(dashboard::confirm))
         .route("/dashboard/undo", post(dashboard::undo))
