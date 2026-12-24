@@ -89,8 +89,8 @@ pub struct WafProxy {
     pub uploads: Arc<Uploads>,
     /// This server's `dashboard_listen`, where the dashboard alone is served.
     pub private_listen: Option<std::net::SocketAddr>,
-    /// Where ACME challenge files are answered from (`acme_webroot`).
-    pub acme_webroot: Option<std::path::PathBuf>,
+    /// The folders ACME challenge answers are read from (`Config::acme_dirs`).
+    pub acme_dirs: Vec<std::path::PathBuf>,
     /// Requests the dashboard's agent is answering.
     pub agent: AgentSlots,
 }
@@ -1099,24 +1099,16 @@ impl WafProxy {
         }
     }
 
-    /// The token of a request for an ACME challenge file, when such files are
-    /// answered here: a plain name, so nothing outside the folder is read.
-    fn acme_token<'r>(&self, req: &'r RequestHeader) -> Option<&'r str> {
-        self.acme_webroot.as_ref()?;
+    /// The answer to an ACME challenge, when this server has it. The token is
+    /// a plain name, so nothing outside the folders is read; one it does not
+    /// have goes on to the site, whose origin may be getting its own.
+    fn acme_answer(&self, req: &RequestHeader) -> Option<Vec<u8>> {
         let token = req.uri.path().strip_prefix("/.well-known/acme-challenge/")?;
         let plain = !token.is_empty() && token.len() <= 128 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        plain.then_some(token)
-    }
-
-    async fn acme_challenge(&self, session: &mut Session, ctx: &mut Ctx, token: &str) -> Result<()> {
-        ctx.action = Some("acme-challenge");
-        let Some(webroot) = &self.acme_webroot else {
-            return respond(session, 404, &[], Bytes::new()).await;
-        };
-        match std::fs::read(webroot.join(".well-known/acme-challenge").join(token)) {
-            Ok(answer) => respond(session, 200, &[(http::header::CONTENT_TYPE, "text/plain".to_string())], answer.into()).await,
-            Err(_) => respond(session, 404, &[], Bytes::new()).await,
+        if !plain {
+            return None;
         }
+        self.acme_dirs.iter().find_map(|dir| std::fs::read(dir.join(token)).ok())
     }
 
     /// Puts the sensor's script into a page from the origin, when the page lets
@@ -1461,7 +1453,7 @@ impl ProxyHttp for WafProxy {
             Some(Some(allow)) => {
                 let ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
                 // the certificate authority checks from addresses of its own
-                if !allow.is_empty() && !ip.is_some_and(|ip| allow.has(ip)) && self.acme_token(session.req_header()).is_none() {
+                if !allow.is_empty() && !ip.is_some_and(|ip| allow.has(ip)) && self.acme_answer(session.req_header()).is_none() {
                     session.respond_error(403).await?;
                     return Ok(true);
                 }
@@ -1545,8 +1537,9 @@ impl ProxyHttp for WafProxy {
                 return Ok(true);
             }
         }
-        if let Some(token) = self.acme_token(session.req_header()).map(str::to_string) {
-            self.acme_challenge(session, ctx, &token).await?;
+        if let Some(answer) = self.acme_answer(session.req_header()) {
+            ctx.action = Some("acme-challenge");
+            respond(session, 200, &[(http::header::CONTENT_TYPE, "text/plain".to_string())], answer.into()).await?;
             return Ok(true);
         }
         let req = session.req_header();

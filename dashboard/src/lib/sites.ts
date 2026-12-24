@@ -119,8 +119,13 @@ export function fileName(reference: string | undefined): string | null {
   return reference?.startsWith("file:") ? reference.slice(5) : null;
 }
 
+/// The shared file the fleet keeps an automatic certificate for `host` in.
+export function autoFile(host: string | undefined): string | null {
+  return host ? `auto-${host}.crt` : null;
+}
+
 /// The site's certificate, as `GET /config` describes the shared file.
 export function certificateOf(raw: any) {
-  const name = fileName(raw?.tls?.cert);
+  const name = raw?.tls?.auto ? autoFile(raw?.hosts?.[0]) : fileName(raw?.tls?.cert);
   return name ? (config.files[name]?.certificate ?? null) : null;
 }

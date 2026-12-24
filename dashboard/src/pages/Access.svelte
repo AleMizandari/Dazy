@@ -14,10 +14,10 @@
   interface Way {
     mode: "public" | "private";
     host: string;
-    tls: { cert: string; key: string };
+    tls: { auto?: boolean; cert?: string; key?: string };
     allow: string[];
   }
-  let way = $state<Way>({ mode: "public", host: "", tls: { cert: "", key: "" }, allow: [] });
+  let way = $state<Way>({ mode: "public", host: "", tls: { auto: true }, allow: [] });
   let saved = $state<Way | null>(null);
   let before = $state<Way | null>(null);
   let confirmBy = $state<number | null>(null);
@@ -87,12 +87,17 @@
       <Row label="Hostname" desc="Passkeys belong to it">
         <input class="input" style="width: 184px" disabled={!owner} bind:value={way.host} />
       </Row>
-      <Row label="Certificate">
-        <Choice width={184} disabled={!owner} options={files(certificateFiles())} value={way.tls.cert} onchange={(v) => (way.tls.cert = v)} />
+      <Row label="Certificate" desc={way.tls.auto ? "Obtained and renewed by the fleet: the hostname must point at the servers" : ""}>
+        <Segmented disabled={!owner} options={[[true, "Automatic"], [false, "Shared file"]]} value={!!way.tls.auto} onchange={(v) => (way.tls = v ? { auto: true } : { cert: "", key: "" })} />
       </Row>
-      <Row label="Private key">
-        <Choice width={184} disabled={!owner} options={files(keyFiles())} value={way.tls.key} onchange={(v) => (way.tls.key = v)} />
-      </Row>
+      {#if !way.tls.auto}
+        <Row label="Certificate file">
+          <Choice width={184} disabled={!owner} options={files(certificateFiles())} value={way.tls.cert ?? ""} onchange={(v) => (way.tls.cert = v)} />
+        </Row>
+        <Row label="Private key">
+          <Choice width={184} disabled={!owner} options={files(keyFiles())} value={way.tls.key ?? ""} onchange={(v) => (way.tls.key = v)} />
+        </Row>
+      {/if}
       <Row label="Allow only" desc={way.allow.length ? "" : "Anyone may reach it"}>
         <Chips mono disabled={!owner} values={way.allow} onchange={(v) => (way.allow = v)} placeholder="203.0.113.0/24" check={(x) => (isNetwork(x) ? "" : "An address or network")} />
       </Row>
@@ -101,7 +106,7 @@
     {#if config.dirty && changed}<p class="danger-text">Saving this loses your unsaved changes to the sites.</p>{/if}
     {#if info}<p class="small muted">{info}</p>{/if}
     {#if owner}
-      <div class="actions"><button class="btn primary" disabled={busy || !changed || !way.host || !way.tls.cert || !way.tls.key} onclick={save}>Save</button></div>
+      <div class="actions"><button class="btn primary" disabled={busy || !changed || !way.host || (!way.tls.auto && (!way.tls.cert || !way.tls.key))} onclick={save}>Save</button></div>
       <p class="note">A change is confirmed from the new way in, by signing in there and pressing Confirm. Until then both ways work; after two minutes unconfirmed, it is undone.</p>
     {/if}
   </div>

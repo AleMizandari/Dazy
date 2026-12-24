@@ -15,7 +15,7 @@
   let origins = $state([{ addr: "", weight: 1 }]);
   let balancing = $state("round_robin");
   let tlsToOrigin = $state(false);
-  let certMode = $state<"upload" | "shared" | "none">(certificateFiles().length ? "shared" : "upload");
+  let certMode = $state<"auto" | "upload" | "shared" | "none">("auto");
   let certFile = $state(certificateFiles()[0] ?? "");
   let keyFile = $state(keyFiles()[0] ?? "");
   let uploads = $state<{ cert: File | null; key: File | null }>({ cert: null, key: null });
@@ -57,8 +57,11 @@
     if (addrs.some((o) => !/^[^\s:]+:\d+$/.test(o.addr.trim()) && !/^\[[0-9a-f:]+\]:\d+$/i.test(o.addr.trim()))) return void (error = "An origin is host:port.");
     busy = true;
     try {
-      let tls: { cert: string; key: string } | undefined;
-      if (certMode === "upload") {
+      let tls: { auto: true } | { cert: string; key: string } | undefined;
+      if (certMode === "auto") {
+        if (hosts.some((h) => h.startsWith("*."))) throw new Error("An automatic certificate cannot cover a wildcard: upload one.");
+        tls = { auto: true };
+      } else if (certMode === "upload") {
         if (!uploads.cert || !uploads.key) throw new Error("Choose the certificate and its key.");
         const base = safeName(hosts[0]);
         await upload([[`${base}-fullchain.pem`, uploads.cert], [`${base}-privkey.pem`, uploads.key]]);
@@ -133,8 +136,10 @@
     </div>
     <div class="card padded">
       <span class="label">Certificate</span>
-      <div><Segmented options={[["upload", "Upload"], ["shared", "Shared file"], ["none", "None"]]} value={certMode} onchange={(v) => (certMode = v)} /></div>
-      {#if certMode === "upload"}
+      <div><Segmented options={[["auto", "Automatic"], ["upload", "Upload"], ["shared", "Shared file"], ["none", "None"]]} value={certMode} onchange={(v) => (certMode = v)} /></div>
+      {#if certMode === "auto"}
+        <span class="hint">The fleet obtains one from Let's Encrypt, or the authorities in its <span class="mono">acme</span> settings, and renews it. The hostnames must point at the servers first.</span>
+      {:else if certMode === "upload"}
         <div class="fields">
           <div class="field"><label for="cert">Certificate</label><input id="cert" type="file" accept=".pem,.crt" onchange={(e) => (uploads.cert = e.currentTarget.files?.[0] ?? null)} /></div>
           <div class="field"><label for="key">Private key</label><input id="key" type="file" accept=".pem,.key" onchange={(e) => (uploads.key = e.currentTarget.files?.[0] ?? null)} /></div>

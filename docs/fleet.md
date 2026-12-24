@@ -118,6 +118,51 @@ the configuration on a server: the agent takes `dazy config` from root alone,
 and other servers only over the fleet's connections, where each shows its
 certificate.
 
+## Automatic certificates
+
+A site with `tls: { auto: true }` gets its certificate from the fleet, for all
+of its hostnames, and keeps it renewed; so does the dashboard's host with the
+same setting. The agent of the server leading the fleet asks an ACME
+authority for it within ten minutes of the change, answers the authority's
+HTTP challenge on every server (the authority may ask any of them), and saves
+the certificate and its key as the shared files `auto-HOST.crt` and
+`auto-HOST.key`, which every proxy takes while it runs. It renews once two
+thirds of the certificate's life are over: after 60 days of Let's Encrypt's
+90, and as early as the shorter lives authorities move to. If the leader is
+lost, the next one carries on.
+
+```yaml
+sites:
+  - hosts: [example.com, www.example.com]
+    upstreams: ["10.0.0.5:80"]
+    tls: { auto: true }
+    force_https: true
+
+acme:                               # all optional
+  email: ops@example.com            # for the authority's notices
+  authorities:                      # asked in turn until one issues;
+    - directory: letsencrypt        # Let's Encrypt when left out
+    - directory: zerossl            # a second one, if the first fails
+      eab: { kid: "...", hmac: file:acme-eab-zerossl.key }
+```
+
+An authority is `letsencrypt`, `letsencrypt-staging`, `zerossl`, `google` or
+the https address of any ACME directory. ZeroSSL and Google give an external
+account binding (`eab`) with the account made on their site. Its HMAC key is
+kept in a shared file, not in the settings, which every dashboard user can
+read; the dashboard's Certificates page saves it so. The fleet's
+account with each authority is made the first time and kept in the shared
+files as `acme-account-*.json`.
+
+The hostnames must point at the servers, and port 80 must reach them: the
+challenge is HTTP. Until its first certificate, the site is served over plain
+HTTP only (with `force_https`, not at all). A failure is tried again after an
+hour, then two, up to a day; the dashboard's Certificates page says why (and
+can ask again at once), as does `journalctl -u dazy-agent`. The same page
+sets the authorities and the contact email. Wildcard
+names need a DNS challenge, which this does not do: give such a site a
+certificate of its own.
+
 ## Analytics
 
 Each server counts what goes through it (`stats` in its own settings): the

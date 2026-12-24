@@ -470,7 +470,7 @@ fn run(cli: Cli) -> Result<(), String> {
         limiter: Arc::new(waf_ratelimit::RateLimiter::new(cfg.rate_limit.max_keys)),
         cache: cache.as_ref().map(|c| proxy::Cache { store: c.store, lock: c.lock, predictor: c.predictor, tagged: c.tagged, max_object: c.max_object, development: c.development }),
         private_listen: cfg.dashboard_listen.as_ref().and_then(|l| l.parse().ok()),
-        acme_webroot: cfg.acme_webroot.as_ref().map(std::path::PathBuf::from),
+        acme_dirs: cfg.acme_dirs(),
         stats: stats.clone(),
         events,
         uploads,

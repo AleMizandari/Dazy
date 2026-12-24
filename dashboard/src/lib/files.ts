@@ -30,9 +30,10 @@ export function certificateFiles(): string[] {
     .map(([name]) => name);
 }
 
+/// Private keys for certificates: not the fleet's own ACME accounts and EAB keys.
 export function keyFiles(): string[] {
   return Object.entries(config.files)
-    .filter(([, f]) => !f.certificate)
+    .filter(([name, f]) => !f.certificate && !name.startsWith("acme-"))
     .map(([name]) => name);
 }
 
