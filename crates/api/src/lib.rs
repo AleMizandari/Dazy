@@ -102,20 +102,6 @@ impl Api {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn networks_hold_their_addresses() {
-        let nets = networks(&["10.0.0.0/8".into(), "2001:db8::/32".into(), "192.0.2.7".into()]).unwrap();
-        let has = |ip: &str| nets.iter().any(|(n, l)| in_network(ip.parse().unwrap(), *n, *l));
-        assert!(has("10.200.1.1") && has("2001:db8:1::1") && has("192.0.2.7") && has("::ffff:10.0.0.1"));
-        assert!(!has("11.0.0.1") && !has("192.0.2.8") && !has("2001:db9::1"));
-        assert!(networks(&["10.0.0.0/33".into()]).is_err() && networks(&["nope".into()]).is_err());
-    }
-}
-
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -300,5 +286,19 @@ pub async fn save(node: &Node, host: Arc<dyn Host>, change: Change) -> Result<u6
         Outcome::TooLarge => Err(format!("the configuration is larger than {} MB", waf_control::MAX_DOC >> 20)),
         Outcome::Refused(reason) => Err(reason),
         Outcome::Done | Outcome::None => Err("nothing was saved".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_hold_their_addresses() {
+        let nets = networks(&["10.0.0.0/8".into(), "2001:db8::/32".into(), "192.0.2.7".into()]).unwrap();
+        let has = |ip: &str| nets.iter().any(|(n, l)| in_network(ip.parse().unwrap(), *n, *l));
+        assert!(has("10.200.1.1") && has("2001:db8:1::1") && has("192.0.2.7") && has("::ffff:10.0.0.1"));
+        assert!(!has("11.0.0.1") && !has("192.0.2.8") && !has("2001:db9::1"));
+        assert!(networks(&["10.0.0.0/33".into()]).is_err() && networks(&["nope".into()]).is_err());
     }
 }

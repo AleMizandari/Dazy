@@ -26,20 +26,6 @@ fn webauthn(headers: &HeaderMap) -> Result<Webauthn, Fail> {
     WebauthnBuilder::new(name, &origin).and_then(|b| b.rp_name("Dazy").build()).map_err(|e| Fail::bad(format!("passkeys: {e}")))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn passkeys_need_a_host_name() {
-        let at = |host: &str| webauthn(&HeaderMap::from_iter([(header::HOST, host.parse().unwrap())]));
-        assert!(at("dash.example.com").is_ok() && at("localhost:5173").is_ok());
-        for address in ["10.0.0.5:8443", "127.0.0.1", "[::1]:443"] {
-            assert!(at(address).err().unwrap().1.contains("host name"), "{address}");
-        }
-    }
-}
-
 fn user_id(name: &str) -> Uuid {
     let digest = crypto::from_hex(&sha256(name));
     Uuid::from_bytes(digest[..16].try_into().expect("32 bytes"))
@@ -202,4 +188,18 @@ pub async fn invite_start(State(api): State<Api>, client: Client, headers: Heade
 pub fn invite_passkey(api: &Api, headers: &HeaderMap, name: &str, body: &Value) -> Result<Stored, Fail> {
     let body: Registered = serde_json::from_value(body.clone()).map_err(|e| Fail::bad(format!("passkey: {e}")))?;
     registered(api, headers, "passkey-invite", name, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passkeys_need_a_host_name() {
+        let at = |host: &str| webauthn(&HeaderMap::from_iter([(header::HOST, host.parse().unwrap())]));
+        assert!(at("dash.example.com").is_ok() && at("localhost:5173").is_ok());
+        for address in ["10.0.0.5:8443", "127.0.0.1", "[::1]:443"] {
+            assert!(at(address).err().unwrap().1.contains("host name"), "{address}");
+        }
+    }
 }
