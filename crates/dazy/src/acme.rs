@@ -266,6 +266,14 @@ async fn obtain(node: &Node, host: &Arc<dyn waf_api::Host>, acme: &Acme, want: &
     Err(errors.join("; "))
 }
 
+/// The EAB key from the shared file `hmac` names.
+fn eab_key(node: &Node, hmac: &str) -> Result<Vec<u8>, String> {
+    let name = hmac.strip_prefix("file:").ok_or("eab hmac: not a file:NAME")?;
+    let body = node.state().current().and_then(|c| c.doc.files.get(name).cloned()).ok_or_else(|| format!("eab hmac: there is no shared file {name}"))?;
+    let text = std::str::from_utf8(&body).map_err(|_| format!("eab hmac: {name} is not text"))?;
+    B64URL.decode(text.trim().trim_end_matches('=')).map_err(|e| format!("eab hmac: {name}: {e}"))
+}
+
 /// The fleet's account with an authority, made the first time.
 async fn account(node: &Node, host: &Arc<dyn waf_api::Host>, authority: &Authority, email: Option<&str>) -> Result<Account, String> {
     let url = directory(&authority.directory).to_string();
@@ -278,7 +286,7 @@ async fn account(node: &Node, host: &Arc<dyn waf_api::Host>, authority: &Authori
     let contact = email.map(|e| format!("mailto:{e}"));
     let contacts: Vec<&str> = contact.iter().map(String::as_str).collect();
     let eab = match &authority.eab {
-        Some(eab) => Some(ExternalAccountKey::new(eab.kid.clone(), &B64URL.decode(eab.hmac.trim_end_matches('=')).map_err(|e| format!("eab hmac: {e}"))?)),
+        Some(eab) => Some(ExternalAccountKey::new(eab.kid.clone(), &eab_key(node, &eab.hmac)?)),
         None => None,
     };
     let new = NewAccount { contact: &contacts, terms_of_service_agreed: true, only_return_existing: false };
@@ -457,5 +465,96 @@ mod tests {
         assert!(answer_peer("acme-status").unwrap().unwrap()["failures"].is_object());
         assert_eq!(directory("zerossl"), "https://acme.zerossl.com/v2/DV90");
         assert_eq!(account_file(directory("letsencrypt")), account_file("https://acme-v02.api.letsencrypt.org/directory"));
+    }
+
+    struct Lab;
+
+    impl waf_api::Host for Lab {
+        fn check(&self, _doc: &Doc) -> Result<(), String> {
+            Ok(())
+        }
+        fn schema(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::Value::Null)
+        }
+        fn release(&self) -> String {
+            "lab".into()
+        }
+        fn name(&self) -> String {
+            "lab".into()
+        }
+        fn proxy(&self, _method: &str, _path: &str, _body: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    /// Tells pebble-challtestsrv's DNS: `add-a` points a host elsewhere, `clear-a` back at the lab.
+    fn point(dns: &str, what: &str, body: &str) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(dns).unwrap();
+        write!(stream, "POST /{what} HTTP/1.0\r\nHost: {dns}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.0 200") || answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    fn file(node: &Node, name: &str) -> Option<Vec<u8>> {
+        node.state().current().and_then(|c| c.doc.files.get(name).map(|f| f.to_vec()))
+    }
+
+    /// The whole round against Pebble, Let's Encrypt's test authority, which
+    /// asks for HTTP-01 answers from a proxy on port 5002 and issues
+    /// certificates that live 45 seconds, with pebble-challtestsrv for DNS.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Pebble: PEBBLE and PEBBLE_DNS"]
+    async fn pebble_issues_renews_and_tries_again() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let (directory, dns) = (env("PEBBLE"), env("PEBBLE_DNS"));
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (fleet_dir, control_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = waf_fleet::Store::new(fleet_dir.path());
+        waf_fleet::found(&store).unwrap();
+        let node = Node::start(&control_dir.path().join("control"), &store, "127.0.0.1:7701".into()).await.unwrap();
+        let yaml = format!(
+            "acme:\n  authorities:\n    - directory: \"{directory}\"\n      eab: {{ kid: kid-1, hmac: file:acme-eab-pebble.key }}\nsites:\n  - hosts: [a.test, www.a.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: {{ auto: true }}\n  - hosts: [down.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: {{ auto: true }}\n"
+        );
+        let files = [("acme-eab-pebble.key".to_string(), b"zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W\n".to_vec().into())].into_iter().collect();
+        let first = Change { base: 0, doc: Doc { yaml, rules: String::new(), files }, author: "lab".into(), message: "sites".into(), time: agent::now(), from: "lab".into(), via: "lab".into(), same_files: false };
+        node.init(waf_control::Command::Change(first)).await.unwrap();
+        let host: Arc<dyn waf_api::Host> = Arc::new(Lab);
+        point(&dns, "add-a", r#"{"host":"down.test.","addresses":["127.0.0.1"]}"#);
+
+        // first round: a.test is issued through the proxy's answers; down.test fails
+        round(&node, &host).await.unwrap();
+        let first = file(&node, "auto-a.test.crt").expect("no certificate for a.test");
+        let (names, _, _) = read_certificate(&first).unwrap();
+        assert_eq!(names, BTreeSet::from(["a.test".to_string(), "www.a.test".to_string()]));
+        assert!(file(&node, "auto-a.test.key").is_some_and(|k| k.starts_with(b"-----BEGIN PRIVATE KEY-----")));
+        assert!(file(&node, &account_file(&directory)).is_some(), "the account is kept");
+        assert!(file(&node, "auto-down.test.crt").is_none());
+        let failure = status()["failures"]["down.test"].clone();
+        assert!(failure["error"].as_str().is_some_and(|e| !e.is_empty()), "{failure}");
+        assert_eq!(failure["failures"], 1);
+        assert!(std::fs::read_dir(ANSWERS).unwrap().next().is_none(), "the answers are withdrawn");
+        eprintln!("down.test failed as it should: {}", failure["error"]);
+
+        // a round within the backoff leaves down.test alone, and a.test is not due yet
+        round(&node, &host).await.unwrap();
+        assert_eq!(status()["failures"]["down.test"]["failures"], 1);
+        assert_eq!(file(&node, "auto-a.test.crt").unwrap(), first);
+
+        // two thirds into its 45 seconds a.test is renewed
+        sleep(Duration::from_secs(31)).await;
+        let doc = node.state().current().unwrap().doc.clone();
+        let want = wanted(&serde_yaml::from_str(&doc.yaml).unwrap()).into_iter().find(|w| w.first == "a.test").unwrap();
+        assert_eq!(due(&doc, &want, SystemTime::now()), Some("it is due for renewal"));
+        round(&node, &host).await.unwrap();
+        assert_ne!(file(&node, "auto-a.test.crt").unwrap(), first, "renewed");
+
+        // Try now, once down.test points at the servers
+        point(&dns, "clear-a", r#"{"host":"down.test."}"#);
+        retry("down.test");
+        round(&node, &host).await.unwrap();
+        assert!(file(&node, "auto-down.test.crt").is_some(), "down.test after Try now: {}", status());
+        assert!(status()["failures"].as_object().is_none_or(|f| f.is_empty()));
     }
 }

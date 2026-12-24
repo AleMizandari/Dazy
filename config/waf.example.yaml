@@ -372,7 +372,7 @@ cache:
 #   authorities:                       # asked in turn until one issues
 #     - directory: letsencrypt
 #     - directory: zerossl
-#       eab: { kid: "...", hmac: "..." }
+#       eab: { kid: "...", hmac: file:acme-eab-zerossl.key }   # the key in a shared file
 
 # Certificates from Let's Encrypt with certbot's webroot method: the proxy
 # answers /.well-known/acme-challenge/ from this folder itself, for every host

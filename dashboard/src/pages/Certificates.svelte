@@ -3,6 +3,7 @@
   import { message, post } from "../lib/api";
   import { AUTHORITIES, authorities, authorityName, date, failures, renewsAt, wanted, type Authority, type Failure } from "../lib/certificates";
   import { config } from "../lib/config.svelte";
+  import { safeName, upload } from "../lib/files";
   import { until } from "../lib/format";
   import { session } from "../lib/session.svelte";
   import { certificateOf } from "../lib/sites";
@@ -72,15 +73,29 @@
   let custom = $state("");
   let eab = $state({ kid: "", hmac: "" });
   let addError = $state("");
+  let busy = $state(false);
   const needsEab = $derived(directory === "zerossl" || directory === "google");
 
-  function add() {
+  // the HMAC key is saved as a shared file at once: the settings, which every
+  // dashboard user can read, only name it
+  async function add() {
     const chosen = directory === "custom" ? custom.trim() : directory;
     if (directory === "custom" && !chosen.startsWith("https://")) return void (addError = "An ACME directory is an https address.");
     if (needsEab && (!eab.kid.trim() || !eab.hmac.trim())) return void (addError = `${authorityName(chosen)} needs the EAB key id and HMAC key from your account there.`);
     if (asked.list.some((a) => a.directory === chosen)) return void (addError = "It is asked already.");
     const authority: Authority = { directory: chosen };
-    if (eab.kid.trim() && eab.hmac.trim()) authority.eab = { kid: eab.kid.trim(), hmac: eab.hmac.trim() };
+    if (eab.kid.trim() && eab.hmac.trim()) {
+      const name = `acme-eab-${safeName(directory === "custom" ? new URL(chosen).host : chosen)}.key`;
+      busy = true;
+      try {
+        await upload([[name, new File([eab.hmac.trim()], name)]]);
+      } catch (e) {
+        return void (addError = message(e));
+      } finally {
+        busy = false;
+      }
+      authority.eab = { kid: eab.kid.trim(), hmac: `file:${name}` };
+    }
     setAuthorities([...asked.list, authority]);
     adding = false;
     eab = { kid: "", hmac: "" };
@@ -135,12 +150,12 @@
     {/if}
     {#if needsEab || directory === "custom"}
       <div class="field"><label for="kid">EAB key id</label><input id="kid" class="input mono" bind:value={eab.kid} /></div>
-      <div class="field"><label for="hmac">EAB HMAC key</label><input id="hmac" class="input mono" bind:value={eab.hmac} /><span class="hint">{needsEab ? `From your ${authorityName(directory)} account's ACME settings.` : "If the authority asks for one."}</span></div>
+      <div class="field"><label for="hmac">EAB HMAC key</label><input id="hmac" class="input mono" type="password" autocomplete="off" bind:value={eab.hmac} /><span class="hint">{needsEab ? `From your ${authorityName(directory)} account's ACME settings.` : "If the authority asks for one."} Saved as a hidden shared file when you add it.</span></div>
     {/if}
     {#if addError}<p class="error-text">{addError}</p>{/if}
     {#snippet footer()}
       <button class="btn ghost" onclick={() => (adding = false)}>Cancel</button>
-      <button class="btn primary" onclick={add}>Add</button>
+      <button class="btn primary" disabled={busy} onclick={add}>Add</button>
     {/snippet}
   </Modal>
 {/if}

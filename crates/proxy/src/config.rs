@@ -619,7 +619,8 @@ pub struct AcmeAuthority {
 pub struct AcmeEab {
     /// The key's identifier, as the authority gives it.
     pub kid: String,
-    /// The HMAC key, base64url as the authority gives it.
+    /// `file:NAME`: the shared file holding the HMAC key, base64url as the
+    /// authority gives it. A file, so that reading the settings does not show it.
     pub hmac: String,
 }
 
@@ -633,8 +634,10 @@ impl AcmeConfig {
             if !named && !authority.directory.starts_with("https://") {
                 return Err(format!("acme: authority \"{}\" is not a known name or an https address", authority.directory));
             }
-            if authority.eab.as_ref().is_some_and(|eab| eab.kid.is_empty() || eab.hmac.is_empty()) {
-                return Err(format!("acme: {}: eab needs a kid and an hmac", authority.directory));
+            if let Some(eab) = &authority.eab {
+                if eab.kid.is_empty() || eab.hmac.strip_prefix("file:").is_none_or(str::is_empty) {
+                    return Err(format!("acme: {}: eab needs a kid, and its hmac as a shared file: file:NAME", authority.directory));
+                }
             }
         }
         Ok(())
@@ -924,13 +927,14 @@ mod tests {
             let shared = write("shared.yaml", &format!("{extra}sites:\n  - hosts: [a.test, www.a.test]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: {tls}\n"));
             Config::load(&write("waf.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {shared}, files: /x }}\n")))
         };
-        let cfg = load("{ auto: true }", "acme: { email: a@a.test, authorities: [ { directory: letsencrypt }, { directory: zerossl, eab: { kid: k, hmac: h } } ] }\n").unwrap();
+        let cfg = load("{ auto: true }", "acme: { email: a@a.test, authorities: [ { directory: letsencrypt }, { directory: zerossl, eab: { kid: k, hmac: \"file:acme-eab-zerossl.key\" } } ] }\n").unwrap();
         let tls = cfg.sites[0].tls.as_ref().unwrap();
         assert_eq!((tls.cert.as_str(), tls.key.as_str()), ("/x/auto-a.test.crt", "/x/auto-a.test.key"));
         assert_eq!(cfg.acme_dirs(), [std::path::PathBuf::from(AGENT_ACME)]);
         assert!(load("{ auto: true, cert: file:a.pem }", "").unwrap_err().contains("not both"));
         assert!(load("{ cert: file:a.pem }", "").unwrap_err().contains("a cert and a key"));
         assert!(load("{ auto: true }", "acme: { authorities: [ { directory: \"http://x\" } ] }\n").unwrap_err().contains("https address"));
+        assert!(load("{ auto: true }", "acme: { authorities: [ { directory: zerossl, eab: { kid: k, hmac: aGVsbG8 } } ] }\n").unwrap_err().contains("shared file"));
         let wildcard = write("w.yaml", "sites:\n  - hosts: [\"*.a.test\"]\n    upstreams: [\"127.0.0.1:1\"]\n    tls: { auto: true }\n");
         let local = write("wl.yaml", &format!("listeners: {{ https: [\"127.0.0.1:443\"] }}\nshared: {{ config: {wildcard}, files: /x }}\n"));
         assert!(Config::load(&local).unwrap_err().contains("wildcards"));

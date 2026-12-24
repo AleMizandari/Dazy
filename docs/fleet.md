@@ -143,12 +143,14 @@ acme:                               # all optional
   authorities:                      # asked in turn until one issues;
     - directory: letsencrypt        # Let's Encrypt when left out
     - directory: zerossl            # a second one, if the first fails
-      eab: { kid: "...", hmac: "..." }
+      eab: { kid: "...", hmac: file:acme-eab-zerossl.key }
 ```
 
 An authority is `letsencrypt`, `letsencrypt-staging`, `zerossl`, `google` or
 the https address of any ACME directory. ZeroSSL and Google give an external
-account binding (`eab`) with the account made on their site. The fleet's
+account binding (`eab`) with the account made on their site. Its HMAC key is
+kept in a shared file, not in the settings, which every dashboard user can
+read; the dashboard's Certificates page saves it so. The fleet's
 account with each authority is made the first time and kept in the shared
 files as `acme-account-*.json`.
 
