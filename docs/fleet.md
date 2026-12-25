@@ -155,7 +155,8 @@ account with each authority is made the first time and kept in the shared
 files as `acme-account-*.json`.
 
 The hostnames must point at the servers, and port 80 must reach them: the
-challenge is HTTP. Until its first certificate, the site is served over plain
+challenge is HTTP. Each server needs an https listener to serve the
+certificate; the configuration `dazy install` writes has one on 443. Until its first certificate, the site is served over plain
 HTTP only (with `force_https`, not at all). A failure is tried again after an
 hour, then two, up to a day; the dashboard's Certificates page says why (and
 can ask again at once), as does `journalctl -u dazy-agent`. The same page

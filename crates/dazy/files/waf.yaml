@@ -7,7 +7,7 @@ server:
 
 listeners:
   http: ["0.0.0.0:80"]
-  # https: ["0.0.0.0:443"]            # needs `tls` on a site below
+  https: ["0.0.0.0:443"]              # sites with `tls`; the others refuse the handshake
 
 waap:
   model: model/waap.data
