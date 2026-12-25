@@ -812,9 +812,6 @@ impl Config {
         if self.sites.iter().filter(|s| s.default).count() > 1 {
             return Err("more than one site marked `default`".into());
         }
-        if !self.listeners.https.is_empty() && self.sites.iter().all(|s| s.tls.is_none()) {
-            return Err("https listeners configured but no site has a `tls` certificate".into());
-        }
         Ok(())
     }
 }
@@ -890,6 +887,15 @@ mod tests {
         let minimal = "listeners: { http: [\"127.0.0.1:80\"] }\nsites: []\n";
         assert!(serde_yaml::from_str::<Config>(minimal).unwrap().cache.is_some());
         assert!(serde_yaml::from_str::<Config>(&format!("{minimal}cache: null\n")).unwrap().cache.is_none());
+    }
+
+    #[test]
+    fn the_starter_config_listens_on_443_before_any_certificate() {
+        let text = include_str!("../../dazy/files/waf.yaml");
+        let cfg: Config = serde_yaml::from_str(text).unwrap();
+        assert_eq!(cfg.listeners.https, ["0.0.0.0:443"]);
+        assert!(cfg.sites.iter().all(|s| s.tls.is_none()));
+        cfg.validate().unwrap();
     }
 
     #[test]
