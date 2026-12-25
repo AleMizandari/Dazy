@@ -1222,7 +1222,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dazy"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -5127,7 +5127,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "waf-api"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -5158,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "waf-cache"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "alloc-stdlib",
  "async-trait",
@@ -5177,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "waf-control"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5194,7 +5194,7 @@ dependencies = [
 
 [[package]]
 name = "waf-events"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "waf-fleet"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -5223,7 +5223,7 @@ dependencies = [
 
 [[package]]
 name = "waf-proxy"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5260,14 +5260,14 @@ dependencies = [
 
 [[package]]
 name = "waf-ratelimit"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "quick_cache",
 ]
 
 [[package]]
 name = "waf-rules"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "http",
  "schemars 1.2.3",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "waf-security"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -5304,7 +5304,7 @@ dependencies = [
 
 [[package]]
 name = "waf-shield"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "quick_cache",
@@ -5315,7 +5315,7 @@ dependencies = [
 
 [[package]]
 name = "waf-stats"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "schemars 1.2.3",
@@ -5327,7 +5327,7 @@ dependencies = [
 
 [[package]]
 name = "waf-train"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "waf-waap",
@@ -5335,7 +5335,7 @@ dependencies = [
 
 [[package]]
 name = "waf-waap"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5352,7 +5352,7 @@ dependencies = [
 
 [[package]]
 name = "waf-xdp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aya",
  "libc",
