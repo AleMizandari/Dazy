@@ -50,13 +50,17 @@ sites:
   - hosts: ["shop.example.com"]
     upstreams: ["10.0.0.12:443"]
     upstream_tls: true
+    tls: { auto: true }
   - name: api-other
     hosts: ["api.other.org"]
     upstreams: ["10.0.0.5:443"]
     waap: detect
-  - hosts: ["blog.example.net"]
+  - hosts: ["blog.example.net", "www.blog.example.net"]
     upstreams: ["10.0.0.30:80"]
     waap: "off"
+    tls: { auto: true }
+acme:
+  email: ops@example.com
 "#;
 
 const RULES: &str = r#"rules: []
@@ -155,6 +159,12 @@ impl Host for Dev {
     fn files(&self) -> Option<std::path::PathBuf> {
         Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dashboard/dist").into())
     }
+    fn certificates(&self) -> Value {
+        json!({ "failures": { "shop.example.com": { "error": "The authority could not reach shop.example.com on port 80 (connection refused)", "retry_at": now() + 7200, "failures": 2 } } })
+    }
+    fn retry_certificate(&self, first: &str) {
+        self.done.lock().unwrap().push(format!("retry certificate {first}"));
+    }
     fn proxy(&self, method: &str, path: &str, body: &str) -> Result<Value, String> {
         if let Some(answer) = analytics(self, path) {
             return answer;
@@ -177,11 +187,11 @@ impl Host for Dev {
     }
 }
 
-fn certificate() -> (Vec<u8>, Vec<u8>) {
-    let mut params = rcgen::CertificateParams::new(vec!["example.com".into(), "*.example.com".into()]).unwrap();
-    params.distinguished_name.push(rcgen::DnType::CommonName, "example.com");
-    params.not_before = rcgen::date_time_ymd(2026, 11, 1);
-    params.not_after = rcgen::date_time_ymd(2027, 3, 8);
+fn certificate(names: &[&str], from: (i32, u8, u8), until: (i32, u8, u8)) -> (Vec<u8>, Vec<u8>) {
+    let mut params = rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+    params.distinguished_name.push(rcgen::DnType::CommonName, names[0]);
+    params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+    params.not_after = rcgen::date_time_ymd(until.0, until.1, until.2);
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key).unwrap();
     (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
@@ -193,8 +203,16 @@ async fn main() {
     let store = waf_fleet::Store::new(fleet_dir.path());
     waf_fleet::found(&store).unwrap();
     let node = Node::start(&control_dir.path().join("control"), &store, "79.137.197.11:7701".into()).await.unwrap();
-    let (cert, key) = certificate();
-    let files = [("example-fullchain.pem".to_string(), cert.into()), ("example-privkey.pem".to_string(), key.into())].into_iter().collect();
+    let (cert, key) = certificate(&["example.com", "*.example.com"], (2026, 11, 1), (2027, 3, 8));
+    let (blog_cert, blog_key) = certificate(&["blog.example.net", "www.blog.example.net"], (2026, 12, 1), (2027, 3, 1));
+    let files = [
+        ("example-fullchain.pem".to_string(), cert.into()),
+        ("example-privkey.pem".to_string(), key.into()),
+        ("auto-blog.example.net.crt".to_string(), blog_cert.into()),
+        ("auto-blog.example.net.key".to_string(), blog_key.into()),
+    ]
+    .into_iter()
+    .collect();
     let first = Change { base: 0, doc: Doc { yaml: SETTINGS.into(), rules: RULES.into(), files }, author: "root@fra-1".into(), message: "Add the sites".into(), time: now() - 86400, from: "local".into(), via: "fra-1".into(), same_files: false };
     node.init(Command::Change(first)).await.unwrap();
 

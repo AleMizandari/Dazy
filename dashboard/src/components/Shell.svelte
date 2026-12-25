@@ -24,6 +24,7 @@
     ["/sites", "globe", "Sites"],
     ["/analytics", "activity", "Analytics"],
     ["/fleet", "network", "Fleet"],
+    ["/certificates", "lock", "Certificates"],
     ["/versions", "history", "Versions"],
     ["/audit", "file", "Audit log"],
   ];

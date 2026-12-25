@@ -5,6 +5,7 @@
 mod access;
 mod analytics;
 mod auth;
+mod certificates;
 mod config;
 pub mod crypto;
 mod files;
@@ -49,6 +50,12 @@ pub trait Host: Send + Sync + 'static {
     fn files(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// The automatic certificates this server, leading, could not obtain.
+    fn certificates(&self) -> Value {
+        Value::Null
+    }
+    /// Asks for an automatic certificate again now, if this server leads.
+    fn retry_certificate(&self, _first: &str) {}
 }
 
 #[derive(Clone)]
@@ -92,20 +99,6 @@ impl Api {
     async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&dyn Host) -> T + Send + 'static) -> Result<T, Fail> {
         let host = self.0.host.clone();
         tokio::task::spawn_blocking(move || work(host.as_ref())).await.map_err(|e| Fail::unavailable(e.to_string()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn networks_hold_their_addresses() {
-        let nets = networks(&["10.0.0.0/8".into(), "2001:db8::/32".into(), "192.0.2.7".into()]).unwrap();
-        let has = |ip: &str| nets.iter().any(|(n, l)| in_network(ip.parse().unwrap(), *n, *l));
-        assert!(has("10.200.1.1") && has("2001:db8:1::1") && has("192.0.2.7") && has("::ffff:10.0.0.1"));
-        assert!(!has("11.0.0.1") && !has("192.0.2.8") && !has("2001:db9::1"));
-        assert!(networks(&["10.0.0.0/33".into()]).is_err() && networks(&["nope".into()]).is_err());
     }
 }
 
@@ -213,6 +206,8 @@ pub fn router(api: Api) -> Router {
         .route("/config/rollback", post(config::rollback))
         .route("/schema", get(config::schema))
         .route("/fleet", get(config::fleet))
+        .route("/certificates", get(certificates::status))
+        .route("/certificates/retry", post(certificates::retry))
         .route("/dashboard", get(dashboard::get).put(dashboard::change))
         .route("/dashboard/confirm", post(dashboard::confirm))
         .route("/dashboard/undo", post(dashboard::undo))
@@ -291,5 +286,19 @@ pub async fn save(node: &Node, host: Arc<dyn Host>, change: Change) -> Result<u6
         Outcome::TooLarge => Err(format!("the configuration is larger than {} MB", waf_control::MAX_DOC >> 20)),
         Outcome::Refused(reason) => Err(reason),
         Outcome::Done | Outcome::None => Err("nothing was saved".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_hold_their_addresses() {
+        let nets = networks(&["10.0.0.0/8".into(), "2001:db8::/32".into(), "192.0.2.7".into()]).unwrap();
+        let has = |ip: &str| nets.iter().any(|(n, l)| in_network(ip.parse().unwrap(), *n, *l));
+        assert!(has("10.200.1.1") && has("2001:db8:1::1") && has("192.0.2.7") && has("::ffff:10.0.0.1"));
+        assert!(!has("11.0.0.1") && !has("192.0.2.8") && !has("2001:db9::1"));
+        assert!(networks(&["10.0.0.0/33".into()]).is_err() && networks(&["nope".into()]).is_err());
     }
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Downloads a Dazy release and installs it. Arguments go to `dazy install`.
-#   DAZY_VERSION=v0.3.1 sh install.sh      a given release instead of the latest
+#   DAZY_VERSION=v0.4.0 sh install.sh      a given release instead of the latest
 set -eu
 
 repo=https://github.com/AleMizandari/Dazy

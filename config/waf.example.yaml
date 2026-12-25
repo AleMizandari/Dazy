@@ -364,6 +364,16 @@ cache:
 # This server's own address for the private mode (not shared):
 # dashboard_listen: "10.0.0.5:8443"
 
+# Where the certificates of sites with `tls: { auto: true }` come from, on a
+# server of a fleet (docs/fleet.md): the leader's agent obtains and renews
+# them. All optional; Let's Encrypt when left out.
+# acme:
+#   email: ops@example.com
+#   authorities:                       # asked in turn until one issues
+#     - directory: letsencrypt
+#     - directory: zerossl
+#       eab: { kid: "...", hmac: file:acme-eab-zerossl.key }   # the key in a shared file
+
 # Certificates from Let's Encrypt with certbot's webroot method: the proxy
 # answers /.well-known/acme-challenge/ from this folder itself, for every host
 # and ahead of the redirect to HTTPS, so the dashboard's host renews as the
@@ -456,4 +466,4 @@ sites:
   #   api: true                    # the whole site is an API
   #   upstream_tls: true
   #   upstream_sni: internal.other.org
-  #   tls: { cert: ..., key: ... }
+  #   tls: { cert: ..., key: ... }  # or { auto: true } on a server of a fleet

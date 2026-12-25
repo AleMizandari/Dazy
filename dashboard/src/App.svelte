@@ -19,6 +19,7 @@
   import Tls from "./pages/site/Tls.svelte";
   import SiteSettings from "./pages/site/Settings.svelte";
   import Fleet from "./pages/Fleet.svelte";
+  import Certificates from "./pages/Certificates.svelte";
   import Versions from "./pages/Versions.svelte";
   import Audit from "./pages/Audit.svelte";
   import Team from "./pages/Team.svelte";
@@ -48,6 +49,7 @@
     ["/sites/:site/settings", SiteSettings],
     ["/analytics", Analytics],
     ["/fleet", Fleet],
+    ["/certificates", Certificates],
     ["/versions", Versions],
     ["/audit", Audit],
     ["/team", Team],

@@ -67,12 +67,23 @@ impl waf_api::Host for ApiHost {
         let answer = crate::admin::send(method, path, body)?;
         serde_json::from_str(&answer).map_err(|e| format!("the proxy's answer: {e}"))
     }
+
+    fn certificates(&self) -> serde_json::Value {
+        crate::acme::status()
+    }
+
+    fn retry_certificate(&self, first: &str) {
+        crate::acme::retry(first)
+    }
 }
 
 pub type Answer = Result<serde_json::Value, String>;
 
 /// What another server asks of this one: what its proxy counted, read only.
 async fn answer_peer(question: String) -> Answer {
+    if let Some(answer) = crate::acme::answer_peer(&question) {
+        return answer;
+    }
     let path = question.split('?').next().unwrap_or_default();
     if path != "/stats" && path != "/events" {
         return Err(format!("{path}: not a question this server answers"));
@@ -115,6 +126,7 @@ async fn serve() -> Result<(), String> {
     tokio::spawn(follow(node.clone(), store));
     tokio::spawn(apply(node.clone()));
     tokio::spawn(operate(node.clone()));
+    tokio::spawn(crate::acme::keep(node.clone(), Arc::new(ApiHost)));
     let api = waf_api::Api::new(node.clone(), Arc::new(ApiHost));
     let local = tokio::net::TcpListener::bind(paths::API).await.map_err(|e| format!("{}: {e}", paths::API))?;
     tokio::spawn(waf_api::serve(api, local));
@@ -274,7 +286,7 @@ async fn session(node: Arc<Node>, stream: UnixStream) -> Result<(), String> {
     Ok(())
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
