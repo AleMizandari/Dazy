@@ -24,7 +24,8 @@ day (the dashboard above):
 | Requests counted | **122 million**, from **2.27 million** addresses |
 | Mitigated | **119 million**, 98% |
 | Sent at the peak | **1 to 1.5 million requests per second**, as the tester's tool reported |
-| Counted at the peak | **342,000 requests per second** across both servers |
+| Counted at the peak | **526,946 requests per second** across both servers |
+| Banned at once | **250,318** addresses and networks |
 | Reached the shop's own server | under 100 flood requests in the largest wave |
 | Answered in | 0.1 ms at the 95th percentile |
 | Crashes | none, and memory never above about 5 GB a server |
@@ -37,6 +38,8 @@ that kept going were banned, and their packets dropped in the network driver
 is why the counted peak is a fraction of what was sent.
 A real browser used the shop during the waves: it passed the check without a
 click and was served from the cache in milliseconds.
+
+![The DDoS page during the largest wave: 526,946 requests per second at the peak](docs/images/analytics3.png)
 
 The servers had 32 GB each, but used no more than about 5 GB, so the same
 servers with less memory, at $31.56 a month each, would have handled it the
