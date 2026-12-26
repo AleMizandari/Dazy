@@ -171,20 +171,6 @@ fn memory() -> Option<u64> {
     machine.into_iter().chain(container).min()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::open_for;
-
-    #[test]
-    fn open_connections_fit_the_memory() {
-        const GB: u64 = 1 << 30;
-        assert_eq!(open_for(Some(4 * GB)), 32_768);
-        assert_eq!(open_for(Some(32 * GB)), 100_000);
-        assert_eq!(open_for(Some(GB / 64)), 1000);
-        assert_eq!(open_for(None), 100_000);
-    }
-}
-
 /// TLS handshakes, judged when the ClientHello arrives: before the key exchange,
 /// which is most of what a new connection costs. Stacks people's browsers use are
 /// never judged here; neither are clients on the allow list (unknown at this point,
@@ -542,5 +528,19 @@ impl ShieldConfig {
             return Err("capacity: every bound must be positive".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_for;
+
+    #[test]
+    fn open_connections_fit_the_memory() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(open_for(Some(4 * GB)), 32_768);
+        assert_eq!(open_for(Some(32 * GB)), 100_000);
+        assert_eq!(open_for(Some(GB / 64)), 1000);
+        assert_eq!(open_for(None), 100_000);
     }
 }
