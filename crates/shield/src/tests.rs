@@ -38,6 +38,7 @@ fn get(ip: IpAddr) -> Request<'static> {
         user_agent: Some("Mozilla/5.0"),
         verified: false,
         page: true,
+        api: false,
     }
 }
 
@@ -711,6 +712,29 @@ fn a_program_carrying_what_the_flood_is_throttled_by_is_banned_sooner() {
     assert_eq!(refusals_until_banned(ip("192.0.2.150"), false), 5);
     // a page, which a person may yet answer, keeps the patience of thirty
     assert!(refusals_until_banned(ip("192.0.2.151"), true) >= 30);
+}
+
+#[test]
+fn an_attack_alone_does_not_refuse_a_declared_api() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let mut crowd = Crowd::new(7, 3000, 0x5000_0000);
+    let mut rng = Lcg(11);
+    mixed(&s, &sim, 0, 600, &mut crowd, 40, 0, &mut rng);
+    mixed(&s, &sim, 600, 30, &mut crowd, 40, 5000, &mut rng);
+    assert!(s.under_attack(Some("example.com")));
+
+    let app = |ip, api| Request { path: "/api/items", page: false, api, ..get(ip) };
+    // twice a second for a minute, longer than the patience for refusals lasts
+    assert!((0..120).all(|i| s.check(&app(ip("192.0.2.160"), true), sim.at(630_000 + i * 500)).is_allow()));
+    // the same program on an undeclared path is still asked to prove itself
+    assert_eq!(reason(s.check(&app(ip("192.0.2.161"), false), sim.at(690_000))), "attack");
+    // a declared API is no way around the rest: the botnet's TLS stack, one address's rate
+    let bot = Request { ja4: Some("t13d1011h2_botnet000000_000000000000"), ..app(ip("192.0.2.162"), true) };
+    let told: Vec<Decision> = (0..60).map(|i| s.check(&bot, sim.at(660_000 + i * 200))).collect();
+    assert!(count(&told, "attack-ja4") > 0 && count(&told, "banned") > 0);
+    let greedy: Vec<Decision> = (0..200).map(|i| s.check(&app(ip("192.0.2.163"), true), sim.at(672_000 + i * 5))).collect();
+    assert!(count(&greedy, "ip-rate") > 0);
 }
 
 #[test]

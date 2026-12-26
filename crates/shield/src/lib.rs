@@ -186,6 +186,10 @@ pub struct Request<'a> {
     /// What cannot be shown it runs out of patience sooner when it carries
     /// what the flood is throttled by (`attack.flagged_cost`).
     pub page: bool,
+    /// For a path the site declares as an API. Its programs can never pass the
+    /// challenge, so an attack alone does not refuse them: the tightened limits,
+    /// the heavy hitters' throttling and bans hold for them as for anyone.
+    pub api: bool,
 }
 
 /// A TLS handshake, as far as the shield cares, when its ClientHello arrives.
@@ -794,7 +798,7 @@ impl Shield {
                 }
             }
         }
-        if !self.cfg.attack.challenge {
+        if !self.cfg.attack.challenge || req.api {
             return Decision::Allow;
         }
         let challenge = Decision::Challenge {

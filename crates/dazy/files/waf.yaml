@@ -21,6 +21,9 @@ waap:
 verified_bots:
   lists_file: /var/lib/dazy/bot-lists.json
 
+sensor:
+  bundle: sensor                      # checks browsers from inside, and shows the challenge
+
 cache:
   disk:
     path: /var/cache/dazy

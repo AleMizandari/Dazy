@@ -93,6 +93,9 @@ async fn answer_peer(question: String) -> Answer {
 }
 
 pub fn run() -> Result<(), String> {
+    // SAFETY: before any thread; undoes `main`'s choice for commands, as a
+    // client that hangs up must not end the agent
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     env_logger::Builder::new().filter_level(log::LevelFilter::Info).format_timestamp(None).init();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(serve())
