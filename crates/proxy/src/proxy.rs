@@ -14,7 +14,8 @@ use log::info;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::compression::ResponseCompression;
 use pingora::protocols::ALPN;
-use pingora::proxy::{ProxyHttp, Session};
+use pingora::protocols::http::ServerSession;
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorType, Result};
 use pingora_cache::key::{CacheHashKey, HashBinary};
@@ -303,6 +304,18 @@ async fn respond(session: &mut Session, status: u16, headers: &[(http::HeaderNam
     resp.insert_header(http::header::CONTENT_LENGTH, body.len().to_string())?;
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(body), true).await
+}
+
+/// What a request that failed is answered with; 0 when nobody is left to answer.
+fn failure_status(e: &Error) -> u16 {
+    use pingora::ErrorSource::{Downstream, Internal, Unset, Upstream};
+    match (e.etype(), e.esource()) {
+        (ErrorType::HTTPStatus(code), _) => *code,
+        (_, Upstream) => 502,
+        (ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed, Downstream) => 0,
+        (_, Downstream) => 400,
+        (_, Internal | Unset) => 500,
+    }
 }
 
 fn sensor_cookie(value: &str, secure: bool) -> String {
@@ -1035,7 +1048,7 @@ impl WafProxy {
             return Ok(false);
         };
         let decision = shield.check(
-            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified, page },
+            &ShieldRequest { ip, site, method: req.method.as_str(), path, ja4, user_agent, verified, page, api: ctx.is_api },
             std::time::Instant::now(),
         );
         let path = path.to_string();
@@ -1839,6 +1852,22 @@ impl ProxyHttp for WafProxy {
     /// cannot answer properly, which includes every backend being down.
     fn should_serve_stale(&self, _session: &mut Session, _ctx: &mut Ctx, error: Option<&Error>) -> bool {
         error.is_none_or(|e| matches!(e.etype(), ErrorType::HTTPStatus(code) if *code >= 500) || e.esource() == &pingora::ErrorSource::Upstream)
+    }
+
+    /// Pingora's own answer to a failed request, without its name in it.
+    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, _ctx: &mut Ctx) -> FailToProxy
+    where
+        Ctx: Send + Sync,
+    {
+        let error_code = failure_status(e);
+        if error_code > 0 {
+            let mut resp = ServerSession::generate_error(error_code);
+            resp.remove_header(&http::header::SERVER);
+            if let Err(e) = session.write_error_response(resp, Bytes::new()).await {
+                log::debug!("an error response was not sent: {e}");
+            }
+        }
+        FailToProxy { error_code, can_reuse_downstream: false }
     }
 
     fn cache_vary_filter(&self, meta: &CacheMeta, ctx: &mut Ctx, req: &RequestHeader) -> Option<HashBinary> {

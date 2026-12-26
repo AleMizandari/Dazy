@@ -30,6 +30,9 @@ A site is under attack when its rate jumps past 4 times its usual level (and
 past a floor), or past a fixed ceiling. Then:
 
 - limits are tightened, and visitors without a challenge pass are challenged;
+- **declared APIs** (`api:` on the site) are not challenged, as an app or a
+  webhook could never pass: the tightened limits, the heavy hitters' throttling
+  and bans still hold there. An API that is not declared is refused with a 403;
 - **heavy hitters:** whatever carries most of the surge (a TLS fingerprint, a
   User-Agent, a path, a network) is throttled by itself, which stops botnets
   spread over many addresses;

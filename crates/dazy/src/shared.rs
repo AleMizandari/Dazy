@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use waf_control::{write_file, Doc, PeerStatus, State};
 
 /// Settings that belong to each server, as the proxy has them.
@@ -106,14 +107,20 @@ pub fn valid_name(name: &str) -> bool {
 
 /// Has this server's proxy read `doc` with its own local settings.
 pub fn check(doc: &Doc) -> Result<(), String> {
-    let dir = live(&format!(".check-{}", std::process::id()));
-    let checked = check_in(&dir, doc);
-    let _ = fs::remove_dir_all(&dir);
-    checked
+    written_out(Path::new(paths::SHARED), doc, check_in)
 }
 
-fn check_in(dir: &Path, doc: &Doc) -> Result<(), String> {
-    write_doc(dir, doc)?;
+/// `doc` in a folder of its own under `root` while `read` runs: the agent
+/// checks a change being saved and puts another in place at the same time.
+fn written_out<T>(root: &Path, doc: &Doc, read: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = root.join(format!(".check-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+    let result = write_doc(&dir, doc).and_then(|()| read(&dir));
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn check_in(dir: &Path) -> Result<(), String> {
     let release = serving().ok_or("Dazy is not running")?;
     let local = dir.join("local.yaml");
     fs::write(&local, localize(&settings::config()?)).map_err(|e| format!("{}: {e}", local.display()))?;
@@ -223,6 +230,19 @@ mod tests {
         assert_eq!(beyond_sites(a), beyond_sites("shield: { allow: [] }\nsites:\n  - hosts: [a.test, b.test]\n  - hosts: [c.test]\n"));
         assert_ne!(beyond_sites(a), beyond_sites("shield: { allow: [10.0.0.0/8] }\nsites: []\n"));
         assert!(beyond_sites("sites: [").is_none());
+    }
+
+    #[test]
+    fn checks_at_the_same_time_keep_their_own_files() {
+        let root = tempfile::tempdir().unwrap();
+        let doc = |rules: &str| Doc { rules: rules.into(), ..Doc::default() };
+        let rules = |dir: &Path| fs::read_to_string(dir.join("rules.yaml")).map_err(|e| e.to_string());
+        let outer = written_out(root.path(), &doc("# one"), |dir| {
+            assert_eq!(written_out(root.path(), &doc("# two"), rules).as_deref(), Ok("# two"));
+            rules(dir)
+        });
+        assert_eq!(outer.as_deref(), Ok("# one"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]
