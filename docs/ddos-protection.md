@@ -19,7 +19,11 @@ off. Every field is explained in `config/waf.example.yaml` and
   handshake stalls, or the client goes away in the middle of it. Each counts
   against the address like going over a limit, so a flood of them ends in
   bans. A handshake costs the server far more than the client, and cannot be
-  made cheap: the address has to be kept from starting more.
+  made cheap: the address has to be kept from starting more. A browser that
+  refuses your certificate, say an expired one, says so and is not counted,
+  except during a flood.
+- **Probing the sensor:** its paths (`/__waf/…`) asked for in ways its script
+  never does count against the address too.
 - **IPv6** clients count per /64, whatever address in their block they take.
 - `allow` lists networks that are never limited: your monitoring, your own
   services.

@@ -86,6 +86,14 @@ struct Development {
     minutes: Option<u64>,
 }
 
+/// Bans in one answer, unless it asks for fewer or more.
+const BANS_LISTED: usize = 100;
+const MAX_BANS_LISTED: usize = 1000;
+
+fn query(session: &ServerSession) -> Vec<(String, String)> {
+    form_urlencoded::parse(session.req_header().uri.query().unwrap_or("").as_bytes()).into_owned().collect()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lift {
@@ -211,8 +219,13 @@ impl Admin {
         };
         match (method, path) {
             ("GET", "/bans") => {
-                let bans: Vec<_> = shield
-                    .bans(Instant::now())
+                let query = query(session);
+                let number = |name, default| param(&query, name).map_or(Ok(default), str::parse::<usize>);
+                let (Ok(offset), Ok(limit)) = (number("offset", 0), number("limit", BANS_LISTED)) else {
+                    return reply(StatusCode::BAD_REQUEST, json!({"error": "offset, limit: whole numbers"}));
+                };
+                let (total, bans) = shield.bans(offset, limit.min(MAX_BANS_LISTED), Instant::now());
+                let bans: Vec<_> = bans
                     .into_iter()
                     .map(|b| {
                         let (why, reason, from) = match b.why {
@@ -224,7 +237,7 @@ impl Admin {
                         json!({"ip": b.addr.to_string(), "prefix": b.prefix, "network": b.network, "why": why, "reason": reason, "from": from, "left_secs": b.left.as_secs(), "level": b.level})
                     })
                     .collect();
-                reply(StatusCode::OK, json!({"bans": bans}))
+                reply(StatusCode::OK, json!({"total": total, "bans": bans}))
             }
             ("POST", "/bans/lift") => match json_body::<Lift>(session).await {
                 Ok(lift) => {
@@ -354,7 +367,7 @@ impl ServeHttp for Admin {
             return self.origins();
         }
         if method == http::Method::GET && (path == "/stats" || path == "/events") {
-            let query: Vec<(String, String)> = form_urlencoded::parse(session.req_header().uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+            let query = query(session);
             return if path == "/stats" { self.report(&query) } else { self.search(&query).await };
         }
         let Some(cache) = &self.cache else {

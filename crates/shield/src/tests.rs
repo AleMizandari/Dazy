@@ -1151,14 +1151,39 @@ fn bans_made_here_are_shared_and_bans_from_elsewhere_are_not() {
     assert!(s.take_shared_bans().is_empty(), "a peer's ban is not sent back out");
     assert_eq!(s.take_ban_changes(), [BanChange::Imposed { addr: v4(3), prefix: 32, secs: 120 }], "but the firewall applies it");
 
-    let listed = s.bans(sim.at(banned_at));
+    let (total, listed) = s.bans(0, 100, sim.at(banned_at));
+    assert_eq!(total, listed.len());
     let of = |addr| listed.iter().find(|b| b.addr == addr && !b.network).unwrap();
     assert_eq!(of(v4(3)).why, Why::Fleet(7));
     assert_eq!(of(v4(3)).left, Duration::from_secs(120));
     assert!(matches!(of(v4(1)).why, Why::Strikes(_) | Why::Manual));
     assert!(listed.windows(2).all(|w| w[0].left >= w[1].left), "longest left first");
     s.unban(v4(3), false);
-    assert!(!s.bans(sim.at(banned_at)).iter().any(|b| b.addr == v4(3)));
+    assert!(!s.bans(0, 100, sim.at(banned_at)).1.iter().any(|b| b.addr == v4(3)));
+}
+
+#[test]
+fn bans_are_listed_a_page_at_a_time() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    // in no order, two of each length, and some that are over
+    for n in 0..100u32 {
+        s.ban(v4(n), false, Some(Duration::from_secs(u64::from(n * 37 % 50) + 1)), sim.at(0));
+    }
+    let now = sim.at(10_000);
+    let (total, all) = s.bans(0, 1000, now);
+    assert_eq!((total, all.len()), (80, 80));
+    assert!(all.windows(2).all(|w| w[0].left >= w[1].left), "longest left first");
+    let addresses = |bans: &[BanInfo]| bans.iter().map(|b| b.addr).collect::<Vec<_>>();
+    let mut paged = Vec::new();
+    for skip in (0..90).step_by(30) {
+        let (total, page) = s.bans(skip, 30, now);
+        assert_eq!(total, 80);
+        paged.extend(addresses(&page));
+    }
+    assert_eq!(paged, addresses(&all), "each once, in the same order");
+    assert_eq!(s.bans(0, 0, now), (80, vec![]), "only counted");
+    assert_eq!(s.bans(usize::MAX, 30, now), (80, vec![]));
 }
 
 #[test]

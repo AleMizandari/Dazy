@@ -29,7 +29,8 @@ impl Host for Fake {
     }
     fn proxy(&self, method: &str, path: &str, _body: &str) -> Result<Value, String> {
         match (method, path) {
-            ("GET", "/bans") => Ok(json!({ "bans": [
+            ("GET", "/bans?offset=0&limit=0") => Ok(json!({ "total": 2, "bans": [] })),
+            ("GET", "/bans?offset=0&limit=100") => Ok(json!({ "total": 2, "bans": [
                 { "ip": "192.0.2.7", "prefix": 32, "network": false, "why": "strikes", "reason": "rate", "from": null, "left_secs": 60, "level": 0 },
                 { "ip": "198.51.100.0", "prefix": 24, "network": true, "why": "fleet", "reason": null, "from": "00000000000000ab", "left_secs": 30, "level": 1 },
             ] })),
@@ -293,6 +294,8 @@ async fn running_the_sites_and_deploying_settings_and_rules_together() {
     let bans = fleet.call(&ann, "GET", "/bans", None, None).await;
     assert_eq!(bans.body["bans"][0]["by"], "dazy-test", "a ban of this server's");
     assert_eq!(bans.body["bans"][1]["by"], "00000000", "a server's that has not said its name, by the start of its id");
+    let counted = fleet.call(&ann, "GET", "/bans?limit=0", None, None).await;
+    assert_eq!(counted.body, json!({ "total": 2, "bans": [] }));
     let lifted = fleet.call(&ann, "POST", "/bans/lift", Some(json!({ "ip": "192.0.2.7" })), None).await;
     assert_eq!(lifted.status, StatusCode::OK, "{}", lifted.body);
     assert_eq!(fleet.call(&ann, "GET", "/origins", None, None).await.body["sites"]["a.test"][0]["healthy"], true);

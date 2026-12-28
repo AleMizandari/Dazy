@@ -511,6 +511,7 @@ fn run(cli: Cli) -> Result<(), String> {
         settings.enable_h2();
         let guard = guard.clone();
         settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
+        tls::watch_certificate_refusals(&mut settings);
         service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
     }
 
@@ -522,6 +523,7 @@ fn run(cli: Cli) -> Result<(), String> {
         settings.enable_h2();
         let guard = guard.clone();
         settings.set_select_certificate_callback(move |hello| guard.on_client_hello(hello));
+        tls::watch_certificate_refusals(&mut settings);
         service.endpoints().add_listener(ListenerConfig::tcp(listen.to_string()).tcp_socket_options(sock_opt.clone()).tls(settings).l4_buffer(read_buffer()));
         info!("the dashboard: privately at {listen}, as {}", first.hosts[0]);
     }

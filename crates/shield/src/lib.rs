@@ -39,7 +39,8 @@ use detect::{Change, Detector, Thresholds};
 use heavy::{Analysis, Flag, Label, Sample, Tracker};
 use quick_cache::sync::Cache;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -90,6 +91,8 @@ pub enum Reason {
     /// The address tried to send more request bodies at once, or have more of
     /// them held, than one address may.
     Uploads,
+    /// The address keeps asking for the sensor's own paths in ways its script never does.
+    SensorMisuse,
 }
 
 impl Reason {
@@ -117,6 +120,7 @@ impl Reason {
             Self::Handshake => "handshake",
             Self::EmptyConnection => "empty-connection",
             Self::Uploads => "uploads",
+            Self::SensorMisuse => "sensor-misuse",
         }
     }
 
@@ -362,7 +366,7 @@ pub enum Why {
 }
 
 /// A ban in force, as [`Shield::bans`] lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BanInfo {
     pub addr: IpAddr,
     pub prefix: u8,
@@ -1067,20 +1071,35 @@ impl Shield {
         true
     }
 
-    /// The bans in force, longest left first.
-    pub fn bans(&self, now: Instant) -> Vec<BanInfo> {
+    /// How many bans are in force, and `limit` of them after the first `skip`,
+    /// longest left first. Never holds more than `skip + limit` of them.
+    pub fn bans(&self, skip: usize, limit: usize, now: Instant) -> (usize, Vec<BanInfo>) {
         let now_ms = self.ms(now);
-        let mut bans: Vec<BanInfo> = self
-            .bans
-            .iter()
-            .filter(|(_, ban)| now_ms < ban.until_ms)
-            .map(|(key, ban)| {
+        let wanted = if limit == 0 { 0 } else { skip.saturating_add(limit) };
+        let mut total = 0;
+        // the one ending soonest on top, to make way for one that lasts longer
+        let mut longest = BinaryHeap::new();
+        for (key, ban) in self.bans.iter().filter(|(_, ban)| now_ms < ban.until_ms) {
+            total += 1;
+            let entry = Reverse((ban.until_ms, key));
+            if longest.len() < wanted {
+                longest.push(entry);
+            } else if longest.peek().is_some_and(|soonest| entry < *soonest) {
+                longest.pop();
+                longest.push(entry);
+            }
+        }
+        let page = longest
+            .into_sorted_vec()
+            .into_iter()
+            .skip(skip)
+            .filter_map(|Reverse((until_ms, key))| {
+                let ban = self.bans.peek(&key)?;
                 let (addr, prefix) = self.ban_target(key);
-                BanInfo { addr, prefix, network: key.1, why: ban.why, left: Duration::from_millis(ban.until_ms - now_ms), level: ban.level }
+                Some(BanInfo { addr, prefix, network: key.1, why: ban.why, left: Duration::from_millis(until_ms - now_ms), level: ban.level })
             })
             .collect();
-        bans.sort_by_key(|b| std::cmp::Reverse(b.left));
-        bans
+        (total, page)
     }
 
     /// Whether `ban` takes in `ip`, at this shield's network size.

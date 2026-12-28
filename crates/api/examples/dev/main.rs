@@ -170,8 +170,8 @@ impl Host for Dev {
             return answer;
         }
         self.done.lock().unwrap().push(format!("{method} {path} {body}"));
-        match (method, path) {
-            ("GET", "/bans") => Ok(json!({ "bans": [
+        match (method, path.split('?').next().unwrap_or_default()) {
+            ("GET", "/bans") => Ok(json!({ "total": 3, "bans": [
                 { "ip": "45.155.205.0", "prefix": 24, "network": true, "why": "strikes", "reason": "net-rate", "from": null, "left_secs": 15120, "level": 2 },
                 { "ip": "185.220.101.34", "prefix": 32, "network": false, "why": "strikes", "reason": "rate", "from": "7be20d44aa000001", "left_secs": 2880, "level": 0 },
                 { "ip": "2a03:2880:f00::", "prefix": 64, "network": false, "why": "strikes", "reason": "slow-body", "from": null, "left_secs": 120, "level": 0 },
