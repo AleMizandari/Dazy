@@ -294,9 +294,12 @@ impl StatsWriter {
 impl BackgroundService for StatsWriter {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let mut failing = false;
+        // on the second whatever the work in between takes
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = every.tick() => {}
                 _ = shutdown.changed() => return,
             }
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());

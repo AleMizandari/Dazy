@@ -206,7 +206,11 @@ impl Report {
             return;
         }
         let mut points: BTreeMap<u64, Point> = BTreeMap::new();
-        for p in std::mem::take(&mut self.points) {
+        for mut p in std::mem::take(&mut self.points) {
+            if p.busiest.is_empty() && p.requests > 0 {
+                // written before its seconds were kept: its average is what is known
+                p.busiest.push(p.peak(self.step));
+            }
             let at = p.at / step * step;
             points.entry(at).or_insert_with(|| Point { at, ..Point::default() }).add(&p);
         }
@@ -256,7 +260,8 @@ impl Report {
             to: self.to,
             step: self.step,
             kinds: Kind::ALL.iter().map(|k| k.name()).collect(),
-            points: self.points.clone(),
+            points: self.points.iter().map(|p| Point { busiest: Vec::new(), ..p.clone() }).collect(),
+            peak: self.points.iter().map(|p| p.peak(self.step)).max_by_key(|(at, requests)| (*requests, std::cmp::Reverse(*at))).filter(|(_, requests)| *requests > 0).map(|(at, requests)| Peak { at, requests }),
             requests: self.requests,
             bytes: self.bytes,
             pages: self.pages,
@@ -275,6 +280,12 @@ impl Report {
             servers: self.servers.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Peak {
+    pub at: u64,
+    pub requests: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +307,8 @@ pub struct View {
     /// What each point's `kinds` count, in order.
     pub kinds: Vec<&'static str>,
     pub points: Vec<Point>,
+    /// The second with the most requests.
+    pub peak: Option<Peak>,
     pub requests: u64,
     pub bytes: u64,
     pub pages: u64,

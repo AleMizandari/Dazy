@@ -255,3 +255,60 @@ fn reports_of_two_servers_add_up() {
     assert_eq!(view.top["path"][0].value, "/b");
     assert_eq!(view.points.iter().map(|p| p.requests).sum::<u64>(), 3);
 }
+
+#[test]
+fn the_busiest_second_is_the_same_in_every_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StatsConfig { dir: Some(dir.path().to_string_lossy().into()), ..StatsConfig::default() };
+    let (a, b) = (Stats::new(cfg.clone()), stats());
+    let start = 1_000 * 3600;
+    let peak = |r: &Report| r.view(5).peak.map(|p| (p.at, p.requests));
+    // a burst within a quiet minute: 40 on one server and 30 on the other in
+    // the same second, and 50 on one alone in another
+    let burst = |s: &Stats, at: u64, n: usize| {
+        for _ in 0..n {
+            s.record(&request("shop", "203.0.113.1", "/"));
+        }
+        s.tick(at);
+    };
+    for second in 0..60 {
+        burst(&a, start + second, match second { 20 => 40, 30 => 50, _ => 1 });
+        burst(&b, start + second, if second == 20 { 30 } else { 1 });
+    }
+    for range in [Range::Live, Range::Hour, Range::Day, Range::Week] {
+        let mut sum = a.report(Some("shop"), range);
+        assert_eq!(peak(&sum), Some((start + 30, 50)), "{range:?}");
+        sum.merge(b.report(Some("shop"), range), 5);
+        assert_eq!(peak(&sum), Some((start + 20, 70)), "{range:?}: added up second by second");
+        assert!(sum.view(5).points.iter().all(|p| p.busiest.is_empty()), "the dashboard gets the peak alone");
+    }
+    // and once the hour is on disk
+    a.tick(start + 2 * 3600);
+    hours::write(&cfg, a.take_hours(), start + 2 * 3600).unwrap();
+    assert_eq!(peak(&a.report(Some("shop"), Range::Day)), Some((start + 30, 50)));
+    assert_eq!(peak(&a.report(None, Range::Week)), Some((start + 30, 50)));
+    assert_eq!(peak(&a.report(Some("shop"), Range::Live)), None);
+}
+
+#[test]
+fn a_late_tick_is_no_peak() {
+    let s = stats();
+    for (at, n) in [(600, 10), (601, 10), (604, 31)] {
+        for _ in 0..n {
+            s.record(&request("shop", "203.0.113.1", "/"));
+        }
+        s.tick(at);
+    }
+    let live = s.report(Some("shop"), Range::Live);
+    assert_eq!(live.points.iter().map(|p| (p.at, p.requests)).collect::<Vec<_>>(), [(600, 10), (601, 10), (602, 10), (603, 10), (604, 11)]);
+    assert_eq!(s.report(Some("shop"), Range::Hour).view(5).peak.map(|p| p.requests), Some(11));
+}
+
+#[test]
+fn hours_written_before_peaks_were_kept_give_their_busiest_minute() {
+    let old = r#"{"at":600,"requests":600,"bytes":0,"kinds":[0,0,0,0,0,0,0,0,0,0,0,0]}"#;
+    let mut report = Report { step: 60, points: vec![serde_json::from_str(old).unwrap()], ..Report::default() };
+    assert_eq!(report.view(5).peak.map(|p| (p.at, p.requests)), Some((600, 10)));
+    report.coarser(600);
+    assert_eq!(report.view(5).peak.map(|p| (p.at, p.requests)), Some((600, 10)));
+}
