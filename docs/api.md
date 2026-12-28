@@ -127,7 +127,7 @@ key cannot make keys, or do what needs confirming.
 | `PUT /config` `{ settings, rules, message }` | settings and rules saved as one version |
 | `GET /me/sessions`; `DELETE /me/sessions/{id}` | one's own sessions, and ending one |
 | `POST /dashboard/undo` | goes back to the way in before a change, at once |
-| `GET /bans`; `POST /bans/lift` `{ ip, network }` | bans in force, why, by which server, for how long; lifting one on every server |
+| `GET /bans?offset=&limit=`; `POST /bans/lift` `{ ip, network }` | how many bans are in force (`total`), and a page of them, longest left first (100, at most 1,000; 0 only counts): why, by which server, for how long; lifting one on every server |
 | `GET /origins` | each site's origins and whether their health checks pass, as this server sees them |
 | `POST /cache/purge` `{ site, everything \| urls \| prefix \| tags }` | empties a site's cache on every server |
 | `GET`, `PUT /cache/development` `{ site, on }` | sites whose requests skip the cache, for three hours |

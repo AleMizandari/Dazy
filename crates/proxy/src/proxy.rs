@@ -351,6 +351,7 @@ impl WafProxy {
 
         if is_report {
             if method != http::Method::POST {
+                self.sensor_misused(session, ctx);
                 return respond(session, 405, &[], Bytes::new()).await;
             }
             let mut body = Vec::new();
@@ -392,6 +393,7 @@ impl WafProxy {
         }
 
         if method != http::Method::GET {
+            self.sensor_misused(session, ctx);
             return respond(session, 405, &[], Bytes::new()).await;
         }
         let (sid, cookie) = match ctx.sid.take() {
@@ -431,6 +433,7 @@ impl WafProxy {
             return respond(session, 403, &[], Bytes::new()).await;
         };
         if req.method != http::Method::GET {
+            self.sensor_misused(session, ctx);
             return respond(session, 405, &[], Bytes::new()).await;
         }
         if !checks.may_fetch_script(client) {
@@ -595,6 +598,18 @@ impl WafProxy {
     /// A strike for the client whose request body came too slowly or stopped.
     fn slow_body(&self, session: &Session, ctx: &mut Ctx) {
         self.strike(session, ctx, Reason::SlowBody);
+    }
+
+    /// A strike for a client that asks for one of the sensor's paths with a
+    /// method its script never uses. Not for a verified crawler, which tries
+    /// the addresses it finds in scripts, nor for a HEAD, as link checkers send.
+    fn sensor_misused(&self, session: &mut Session, ctx: &mut Ctx) {
+        let crawler = ctx.named_bot.as_ref().is_some_and(|(_, checked)| *checked == Verification::Verified);
+        if crawler || session.req_header().method == http::Method::HEAD {
+            return;
+        }
+        self.strike(session, ctx, Reason::SensorMisuse);
+        count_refusal(session);
     }
 
     fn strike(&self, session: &Session, ctx: &mut Ctx, reason: Reason) {

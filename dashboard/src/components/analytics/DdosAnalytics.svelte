@@ -17,7 +17,7 @@
     return live(async () => {
       try {
         [r, refused] = await Promise.all([report(site), report("(network)")]);
-        banned = (await get("/bans").catch(() => null))?.bans?.length ?? null;
+        banned = (await get("/bans?limit=0").catch(() => null))?.total ?? null;
         error = "";
       } catch (e) {
         error = message(e);

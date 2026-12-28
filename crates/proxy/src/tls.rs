@@ -2,6 +2,7 @@
 
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
+use boring::ssl::{Ssl3AlertLevel, SslAlert, SslInfoCallbackMode, SslInfoCallbackValue};
 use log::{debug, error, warn};
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
@@ -184,6 +185,27 @@ impl HandshakeGuard {
     }
 }
 
+/// Alerts by which a client says it will not have our certificate.
+const CERTIFICATE_ALERTS: [SslAlert; 6] = [
+    SslAlert::BAD_CERTIFICATE,
+    SslAlert::UNSUPPORTED_CERTIFICATE,
+    SslAlert::CERTIFICATE_REVOKED,
+    SslAlert::CERTIFICATE_EXPIRED,
+    SslAlert::CERTIFICATE_UNKNOWN,
+    SslAlert::UNKNOWN_CA,
+];
+
+/// Has a handshake that ends over our certificate told from one that is abandoned.
+pub fn watch_certificate_refusals(context: &mut SslContextBuilder) {
+    context.set_info_callback(|ssl, mode, value| {
+        let SslInfoCallbackValue::Alert(alert) = value else { return };
+        // only a fatal one ends the handshake
+        if mode == SslInfoCallbackMode::READ_ALERT && alert.alert_level() == Ssl3AlertLevel::FATAL && CERTIFICATE_ALERTS.contains(&alert.alert()) && !ssl.is_init_finished() {
+            crate::handshakes::certificate_refused();
+        }
+    });
+}
+
 pub struct CertKey {
     leaf: X509,
     chain: Vec<X509>,
@@ -261,5 +283,54 @@ impl TlsAccept for SniResolver {
     async fn handshake_complete_callback(&self, ssl: &TlsRef) -> Option<Arc<dyn Any + Send + Sync>> {
         let info: Arc<dyn Any + Send + Sync> = ssl.ex_data(*INFO_INDEX).cloned()?;
         Some(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boring::asn1::Asn1Time;
+    use boring::ec::{EcGroup, EcKey};
+    use boring::hash::MessageDigest;
+    use boring::nid::Nid;
+    use boring::ssl::{SslConnector, SslStream, SslVerifyMode, SslVersion};
+    use boring::x509::X509Builder;
+    use std::os::unix::net::UnixStream;
+
+    fn self_signed() -> (X509, PKey<Private>) {
+        let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&curve).unwrap()).unwrap();
+        let mut cert = X509Builder::new().unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        (cert.build(), key)
+    }
+
+    #[test]
+    fn a_refused_certificate_is_told_from_an_abandoned_handshake() {
+        let (cert, key) = self_signed();
+        let mut server = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        server.set_certificate(&cert).unwrap();
+        server.set_private_key(&key).unwrap();
+        watch_certificate_refusals(&mut server);
+        let server = server.build();
+
+        for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
+            for (verify, refused) in [(SslVerifyMode::PEER, true), (SslVerifyMode::NONE, false)] {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                let client = std::thread::spawn(move || {
+                    let mut client = SslConnector::builder(SslMethod::tls()).unwrap();
+                    client.set_verify(verify);
+                    client.set_min_proto_version(Some(version)).unwrap();
+                    client.set_max_proto_version(Some(version)).unwrap();
+                    client.build().connect("shop.test", theirs).is_ok()
+                });
+                let accepted = SslStream::new(Ssl::new(&server).unwrap(), ours).unwrap().accept().is_ok();
+                assert_eq!((accepted, client.join().unwrap()), (!refused, !refused), "{version:?}");
+                assert_eq!(crate::handshakes::take_certificate_refused(), refused, "{version:?}");
+            }
+        }
     }
 }

@@ -21,6 +21,7 @@ use pingora::protocols::raw_connect::ProxyDigest;
 use pingora::protocols::{GetProxyDigest, GetSocketDigest};
 use pingora::upstreams::peer::{Tracer, Tracing};
 use pingora::{Error, ErrorType, OrErr, Result};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, RawFd};
@@ -36,6 +37,23 @@ use crate::filter::Admission;
 const MAX_RECORD: usize = (1 << 14) + 256;
 /// A record of the handshake protocol, which is how every TLS connection begins.
 const HANDSHAKE_RECORD: u8 = 22;
+
+thread_local! {
+    /// The handshake being read on this thread was ended by the client over our
+    /// certificate. Pingora drops such a connection before the thread goes on to
+    /// anything else, so what `Held::drop` finds here is its own.
+    static CERTIFICATE_REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The client would not have our certificate, and said so.
+pub fn certificate_refused() {
+    CERTIFICATE_REFUSED.set(true);
+}
+
+/// Whether it did, on the handshake that has just ended on this thread.
+pub fn take_certificate_refused() -> bool {
+    CERTIFICATE_REFUSED.take()
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -122,6 +140,15 @@ impl Handshakes {
     fn failed(&self, pending: &Pending, now: Instant) {
         if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
             shield.strike(ip, waf_shield::Reason::Handshake, now);
+        }
+    }
+
+    /// The client turned our certificate down, as a browser does with one that
+    /// has expired. That costs no more than a finished handshake nothing is
+    /// asked on, and counts like one: only during a flood.
+    fn turned_down(&self, pending: &Pending, now: Instant) {
+        if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
+            shield.empty_connection(ip, now);
         }
     }
 
@@ -230,9 +257,14 @@ impl Tracing for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
+        let refused = take_certificate_refused();
         // still under way when the connection went: it never finished
         if self.handshakes.end(&self.pending) && self.pending.spoke.load(Relaxed) {
-            self.handshakes.failed(&self.pending, Instant::now());
+            if refused {
+                self.handshakes.turned_down(&self.pending, Instant::now());
+            } else {
+                self.handshakes.failed(&self.pending, Instant::now());
+            }
         }
     }
 }
@@ -355,6 +387,20 @@ mod tests {
             drop(Held { pending, handshakes: handshakes.clone(), _open: None });
         }
         assert_eq!(shield.client_status(leaves, Instant::now()).strikes, 1);
+
+        // one that would not have our certificate is not struck, and the next
+        // to go on this thread is not taken for another
+        let visitor: IpAddr = "192.0.2.4".parse().unwrap();
+        for (refuses, strikes) in [(true, 0), (false, 1)] {
+            let (gone, _client) = pair();
+            let pending = handshakes.begin(gone.as_raw_fd(), Some(visitor), Instant::now());
+            pending.spoke.store(true, Relaxed);
+            if refuses {
+                certificate_refused();
+            }
+            drop(Held { pending, handshakes: handshakes.clone(), _open: None });
+            assert_eq!(shield.client_status(visitor, Instant::now()).strikes, strikes);
+        }
     }
 
     #[test]

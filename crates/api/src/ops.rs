@@ -4,7 +4,7 @@
 
 use crate::access::Caller;
 use crate::{now, ok, Answer, Api, Fail};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -43,13 +43,30 @@ async fn names(api: &Api) -> HashMap<String, String> {
     names
 }
 
-async fn proxy(api: &Api, method: &'static str, path: &'static str) -> Result<Value, Fail> {
-    api.blocking(move |host| host.proxy(method, path, "")).await?.map_err(Fail::unavailable)
+async fn proxy(api: &Api, method: &'static str, path: impl Into<String>) -> Result<Value, Fail> {
+    let path = path.into();
+    api.blocking(move |host| host.proxy(method, &path, "")).await?.map_err(Fail::unavailable)
 }
 
-pub async fn bans(State(api): State<Api>, caller: Caller) -> Answer {
+/// Which of the bans, longest left first.
+#[derive(Deserialize)]
+pub struct Page {
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "page_size")]
+    limit: usize,
+}
+
+fn page_size() -> usize {
+    100
+}
+
+pub async fn bans(State(api): State<Api>, caller: Caller, Query(page): Query<Page>) -> Answer {
     caller.need(Scope::Read)?;
-    let mut answer = proxy(&api, "GET", "/bans").await?;
+    let mut answer = proxy(&api, "GET", format!("/bans?offset={}&limit={}", page.offset, page.limit)).await?;
+    if answer["bans"].as_array().is_none_or(Vec::is_empty) {
+        return ok(answer);
+    }
     let names = names(&api).await;
     for ban in answer["bans"].as_array_mut().into_iter().flatten() {
         let by = match ban["from"].as_str() {

@@ -254,6 +254,7 @@ const REASONS: Record<string, string> = {
   "cache-busting": "Cache busting",
   "slow-body": "Slow request body",
   uploads: "Too many uploads at once",
+  "sensor-misuse": "Probing the sensor",
   "upload-limit": "Upload limit reached",
   "body-stalled": "Body stalled",
   "body-too-slow": "Body too slow",

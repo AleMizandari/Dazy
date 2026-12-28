@@ -78,18 +78,39 @@
 
   let bans = $state<any[] | null>(null);
   let bansError = $state("");
+  // an attack leaves hundreds of thousands: the next ones come as the end of the list is reached
+  const BANS_PAGE = 100;
+  let bansTotal = $state(0);
+  let bansAsked = $state(0);
+  let loadingBans = false;
   async function loadBans() {
+    if (loadingBans) return;
+    loadingBans = true;
     try {
-      bans = (await get("/bans")).bans;
+      const page = await get(`/bans?offset=${bansAsked}&limit=${BANS_PAGE}`);
+      bansAsked += BANS_PAGE;
+      bansTotal = page.total;
+      const listed = new Set(bans?.map(banKey));
+      bans = [...(bans ?? []), ...page.bans.filter((b: any) => !listed.has(banKey(b)))];
       bansError = "";
     } catch (e) {
       bansError = message(e);
+    } finally {
+      loadingBans = false;
     }
+  }
+  const banKey = (ban: any) => `${ban.ip}/${ban.prefix}`;
+  function atEnd(row: HTMLElement) {
+    const seen = new IntersectionObserver(([entry]) => entry.isIntersecting && loadBans(), { rootMargin: "400px" });
+    seen.observe(row);
+    return { destroy: () => seen.disconnect() };
   }
   async function lift(ban: any) {
     try {
       await post("/bans/lift", { ip: ban.ip, network: ban.network });
       bans = bans?.filter((b) => b !== ban) ?? null;
+      bansTotal -= 1;
+      bansAsked -= 1;
     } catch (e) {
       bansError = message(e);
     }
@@ -101,7 +122,7 @@
         ? "Kept failing the challenge in an attack"
         : ban.why === "manual"
           ? "By hand"
-          : (({ rate: "Over the request limit", "net-rate": "Network over limit", "conn-rate": "Too many connections", "net-conn-rate": "Network: too many connections", "slow-body": "Slow request bodies", uploads: "Too many uploads at once", handshake: "Unfinished TLS handshakes", "cache-miss-rate": "Busting the cache", "too-many-conns": "Too many open connections" }) as Record<string, string>)[ban.reason] ?? `${ban.level + 1} strike${ban.level ? "s" : ""}`;
+          : (({ rate: "Over the request limit", "net-rate": "Network over limit", "conn-rate": "Too many connections", "net-conn-rate": "Network: too many connections", "slow-body": "Slow request bodies", uploads: "Too many uploads at once", "sensor-misuse": "Probing the sensor", handshake: "Unfinished TLS handshakes", "cache-miss-rate": "Busting the cache", "too-many-conns": "Too many open connections" }) as Record<string, string>)[ban.reason] ?? `${ban.level + 1} strike${ban.level ? "s" : ""}`;
 
   onMount(() => {
     if (tab === "access") loadBans();
@@ -215,7 +236,7 @@
       </div>
       {#if accessError}<p class="error-text">{accessError}</p>{/if}
       <p class="note">Allowed addresses skip every rule and content inspection on this site; blocked ones get 403. The shield's limits still apply to both.</p>
-      <div class="section"><h2>Bans in force</h2>{#if bans}<span class="small muted">{bans.length} active</span>{/if}</div>
+      <div class="section"><h2>Bans in force</h2>{#if bans}<span class="small muted">{bansTotal.toLocaleString()} active</span>{/if}</div>
       <div class="card">
         <table class="table">
           <thead><tr><th>Address</th><th>Why</th><th>Banned on</th><th>Ends in</th><th class="end"></th></tr></thead>
@@ -231,6 +252,9 @@
             {:else}
               <tr><td colspan="5" class="empty">{bans ? "No bans." : "Loading…"}</td></tr>
             {/each}
+            {#if bans && bansAsked < bansTotal && !bansError}
+              {#key bansAsked}<tr use:atEnd><td colspan="5" class="empty">Loading…</td></tr>{/key}
+            {/if}
           </tbody>
         </table>
       </div>
