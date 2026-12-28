@@ -2,9 +2,12 @@
 
 A `challenge` rule, or the shield during an attack, shows a browser a small
 check page instead of the site. Programs that cannot show a page (API
-endpoints, anything but a page load) get a plain 403 instead.
+endpoints, anything but a page load) get a plain 403 instead. During an attack
+that leaves out the paths a site declares as its API (`api:`): their programs
+are not refused for the attack alone.
 
-The check needs the `sensor` section in the config.
+The check needs the `sensor` section in the config. The one `dazy install`
+writes has it; in an older one, add `sensor: { bundle: sensor }`.
 
 ## What the page checks
 

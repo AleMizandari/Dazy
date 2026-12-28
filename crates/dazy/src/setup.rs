@@ -1,7 +1,8 @@
 //! What an installation needs besides a release: the account, the folders,
 //! a first configuration and its secrets.
 
-use crate::{cmd, paths};
+use crate::release::Release;
+use crate::{cmd, paths, settings};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -53,19 +54,36 @@ pub fn secrets() -> Result<Vec<(String, String)>, String> {
     Ok(pairs.map(|(name, value)| (name.trim().to_string(), value.trim().to_string())).collect())
 }
 
+/// A release built without the browser sensor starts without its section.
+fn starter_config(with_sensor: bool) -> String {
+    if with_sensor {
+        STARTER_CONFIG.to_string()
+    } else {
+        settings::without_section(STARTER_CONFIG, "sensor")
+    }
+}
+
 /// Writes the starter configuration and fresh secrets where there are none; returns whether it did.
-pub fn configuration() -> Result<bool, String> {
+pub fn configuration(release: &Release) -> Result<bool, String> {
     let mut secrets = String::new();
     for name in SECRETS {
         secrets.push_str(&format!("{name}={}\n", random_hex(32)?));
     }
     write_new(paths::ENV, &secrets, 0o600)?;
-    write_new(paths::CONFIG, STARTER_CONFIG, 0o644)
+    write_new(paths::CONFIG, &starter_config(release.dir().join("sensor/manifest.json").exists()), 0o644)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_starter_has_the_sensor_when_the_release_does() {
+        let sections = |with| serde_yaml::from_str::<serde_yaml::Mapping>(&starter_config(with)).unwrap();
+        let (with, without) = (sections(true), sections(false));
+        assert!(with.contains_key("sensor") && !without.contains_key("sensor"));
+        assert_eq!(with.len(), without.len() + 1);
+    }
 
     #[test]
     fn a_secret_is_created_private_and_never_overwritten() {

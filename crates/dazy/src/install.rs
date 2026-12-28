@@ -80,7 +80,7 @@ pub fn install(source: &Path) -> Result<(), String> {
     setup::account()?;
     setup::folders()?;
     let release = Release::import(source)?;
-    let first_configuration = setup::configuration()?;
+    let first_configuration = setup::configuration(&release)?;
     service::install_units()?;
     step("Tuning");
     tune::apply()?;

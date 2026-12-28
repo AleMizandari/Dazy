@@ -133,7 +133,8 @@ pub struct ConnectionConfig {
     /// Connections held open by everyone together (0 = no limit): what the
     /// machine has memory and file descriptors for. As this fills up, idle
     /// connections are kept for a shorter time, so that holding them costs the
-    /// holder a steady stream of new ones.
+    /// holder a steady stream of new ones. Left out, it is what half of the
+    /// machine's memory holds at 64 KB each, at most 100,000.
     pub max_open: u32,
 }
 
@@ -145,9 +146,29 @@ impl Default for ConnectionConfig {
             global: None,
             max_open_per_ip: 256,
             max_open_per_network: 8192,
-            max_open: 100_000,
+            max_open: open_for(memory()),
         }
     }
+}
+
+const MAX_OPEN: u64 = 100_000;
+
+/// An idle HTTP connection was measured at 41 KB; one with TLS holds more.
+const CONNECTION_BYTES: u64 = 64 * 1024;
+
+fn open_for(memory: Option<u64>) -> u32 {
+    memory.map_or(MAX_OPEN, |bytes| (bytes / 2 / CONNECTION_BYTES).clamp(1000, MAX_OPEN)) as u32
+}
+
+/// Bytes this process may use: the machine's, or its container's if that is less.
+fn memory() -> Option<u64> {
+    let read = |path| std::fs::read_to_string(path).ok();
+    let machine = read("/proc/meminfo").and_then(|text| {
+        let kb: u64 = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+        Some(kb * 1024)
+    });
+    let container = read("/sys/fs/cgroup/memory.max").and_then(|text| text.trim().parse().ok());
+    machine.into_iter().chain(container).min()
 }
 
 /// TLS handshakes, judged when the ClientHello arrives: before the key exchange,
@@ -507,5 +528,19 @@ impl ShieldConfig {
             return Err("capacity: every bound must be positive".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_for;
+
+    #[test]
+    fn open_connections_fit_the_memory() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(open_for(Some(4 * GB)), 32_768);
+        assert_eq!(open_for(Some(32 * GB)), 100_000);
+        assert_eq!(open_for(Some(GB / 64)), 1000);
+        assert_eq!(open_for(None), 100_000);
     }
 }
