@@ -646,11 +646,41 @@ pub struct Point {
     pub bytes: u64,
     /// By [`Kind`], in its order.
     pub kinds: [u64; KINDS],
+    /// The seconds in it with the most requests, largest first: a peak is
+    /// one second's, and would be lost in a longer stretch's total.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busiest: Vec<(u64, u64)>,
+}
+
+/// Seconds a point keeps: all of a minute's, so that servers' add up exactly
+/// there, and closely in longer stretches.
+const BUSIEST: usize = 60;
+
+/// Adds requests by second to `busiest`, and keeps the largest.
+fn add_seconds(busiest: &mut Vec<(u64, u64)>, seconds: &[(u64, u64)]) {
+    if seconds.is_empty() {
+        return;
+    }
+    let mut all: BTreeMap<u64, u64> = busiest.drain(..).collect();
+    for (at, requests) in seconds {
+        *all.entry(*at).or_default() += requests;
+    }
+    busiest.extend(all);
+    busiest.sort_unstable_by_key(|(at, requests)| (std::cmp::Reverse(*requests), *at));
+    busiest.truncate(BUSIEST);
+}
+
+/// `count` over `secs` seconds: what falls in the one `i` from the last.
+fn share(count: u64, secs: u64, i: u64) -> u64 {
+    count / secs + u64::from(i < count % secs)
 }
 
 impl Point {
-    fn of(at: u64, t: &Tally) -> Self {
-        Self { at, requests: t.requests, bytes: t.bytes, kinds: t.kinds }
+    /// The second with the most requests, as far as it is known: at least the
+    /// average over the point's `step` seconds.
+    pub(crate) fn peak(&self, step: u64) -> (u64, u64) {
+        let average = self.requests / step.max(1);
+        self.busiest.first().copied().filter(|(_, requests)| *requests >= average).unwrap_or((self.at, average))
     }
 
     fn add(&mut self, other: &Point) {
@@ -659,6 +689,7 @@ impl Point {
         for (a, b) in self.kinds.iter_mut().zip(other.kinds) {
             *a += b;
         }
+        add_seconds(&mut self.busiest, &other.busiest);
     }
 }
 
@@ -666,6 +697,8 @@ impl Point {
 #[derive(Debug, Clone, Serialize)]
 pub struct Second {
     pub at: u64,
+    /// Seconds it covers up to `at`: more than one when a tick came late.
+    pub secs: u64,
     pub requests: u64,
     pub bytes: u64,
     pub handshakes: u64,
@@ -676,10 +709,22 @@ pub struct Second {
 }
 
 impl Second {
-    fn of(at: u64, t: &Tally) -> Self {
+    /// A point for each second covered, the counts spread evenly.
+    fn points(&self) -> impl Iterator<Item = Point> + '_ {
+        (0..self.secs).rev().map(|i| Point {
+            at: self.at - i,
+            requests: share(self.requests, self.secs, i),
+            bytes: share(self.bytes, self.secs, i),
+            kinds: self.kinds.map(|n| share(n, self.secs, i)),
+            busiest: Vec::new(),
+        })
+    }
+
+    fn of(at: u64, secs: u64, t: &Tally) -> Self {
         let counts = |dim: Dim| t.dims[dim as usize].largest(12).into_iter().map(|c| (c.value, c.count)).collect();
         Self {
             at,
+            secs,
             requests: t.requests,
             bytes: t.bytes,
             handshakes: t.handshakes,
@@ -737,9 +782,18 @@ pub struct Snapshot {
     pub sites: Vec<SiteSnapshot>,
 }
 
+#[derive(Default)]
 struct Minute {
     at: u64,
     tally: Tally,
+    busiest: Vec<(u64, u64)>,
+}
+
+impl Minute {
+    fn point(&self) -> Point {
+        let t = &self.tally;
+        Point { at: self.at * 60, requests: t.requests, bytes: t.bytes, kinds: t.kinds, busiest: self.busiest.clone() }
+    }
 }
 
 struct SiteHistory {
@@ -776,7 +830,7 @@ impl SiteHistory {
     fn new(minute: u64) -> Self {
         Self {
             seconds: VecDeque::new(),
-            current: Minute { at: minute, tally: Tally::default() },
+            current: Minute { at: minute, ..Minute::default() },
             finished: VecDeque::new(),
             spans: Vec::new(),
             points: VecDeque::new(),
@@ -787,7 +841,7 @@ impl SiteHistory {
     /// Takes the finished minute into its hour, and hands each hour over once
     /// the minute under way, `now`, is past it.
     fn close(&mut self, minute: &Minute, now: u64, cfg: &StatsConfig, site: &str, done: &mut Vec<HourDone>) {
-        let point = Point::of(minute.at * 60, &minute.tally);
+        let point = minute.point();
         self.points.push_back(point.clone());
         while self.points.front().is_some_and(|p| p.at + 3600 <= minute.at * 60) {
             self.points.pop_front();
@@ -814,7 +868,7 @@ impl SiteHistory {
     fn second(&mut self, now: u64, tally: Tally, cfg: &StatsConfig, site: &str, hours: &mut Vec<HourDone>) {
         let minute = now / 60;
         if minute != self.current.at {
-            let mut done = std::mem::replace(&mut self.current, Minute { at: minute, tally: Tally::default() });
+            let mut done = std::mem::replace(&mut self.current, Minute { at: minute, ..Minute::default() });
             self.close(&done, minute, cfg, site, hours);
             done.tally.trim(cfg.top);
             self.finished.push_back(done);
@@ -832,7 +886,13 @@ impl SiteHistory {
                 })
                 .collect();
         }
-        self.seconds.push_back(Second::of(now, &tally));
+        let secs = self.seconds.back().map_or(1, |last| now.saturating_sub(last.at).clamp(1, SECONDS as u64));
+        let second = Second::of(now, secs, &tally);
+        if second.requests > 0 {
+            let seconds: Vec<(u64, u64)> = second.points().map(|p| (p.at, p.requests)).collect();
+            add_seconds(&mut self.current.busiest, &seconds);
+        }
+        self.seconds.push_back(second);
         if self.seconds.len() > SECONDS {
             self.seconds.pop_front();
         }
@@ -1188,22 +1248,23 @@ impl Stats {
                         if let Some(last) = h.finished.back().filter(|m| m.at + 1 == minute) {
                             tally.merge(last.tally.clone(), LIVE);
                         }
-                        let points = h.seconds.iter().map(|s| Point { at: s.at, requests: s.requests, bytes: s.bytes, kinds: s.kinds }).collect();
-                        (points, now.saturating_sub(SECONDS as u64 - 1), 1)
+                        let from = now.saturating_sub(SECONDS as u64 - 1);
+                        let points = h.seconds.iter().flat_map(Second::points).filter(|p| p.at >= from).collect();
+                        (points, from, 1)
                     }
                     Range::Hour => {
                         for m in h.finished.iter().filter(|m| m.at + 60 > minute) {
                             tally.merge(m.tally.clone(), LIVE);
                         }
                         let mut points: Vec<Point> = h.points.iter().filter(|p| p.at / 60 + 60 > minute).cloned().collect();
-                        points.push(Point::of(minute * 60, &h.current.tally));
+                        points.push(h.current.point());
                         (points, (minute + 1).saturating_sub(60) * 60, 60)
                     }
                     Range::Day | Range::Week => {
                         // the hour under way; the hours before it are on disk
                         tally.merge(h.hour.tally.clone(), LIVE);
                         let mut points = h.hour.points.clone();
-                        points.push(Point::of(minute * 60, &h.current.tally));
+                        points.push(h.current.point());
                         (points, (minute / 60) * 3600, 60)
                     }
                 };

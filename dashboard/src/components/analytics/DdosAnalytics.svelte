@@ -42,8 +42,7 @@
   const step = $derived(graph && graph.times.length > 1 ? graph.times[1] - graph.times[0] : 1);
   const totals = $derived(graph ? graph.times.map((_, i) => graph.series[0].values[i] + graph.series[1].values[i]) : []);
   const rate = (n: number) => (choice.range === "live" ? n : n / step);
-  const peak = $derived(totals.length ? Math.max(...totals) : 0);
-  const peakAt = $derived(graph && peak ? tickLabel(graph.times[totals.indexOf(peak)], choice.range, true) : "");
+  const peakAt = $derived(r?.peak ? tickLabel(r.peak.at, choice.range, true) : "");
   const perSecond = (n: number) => `${n >= 10 || Number.isInteger(n) ? Math.round(n).toLocaleString() : n.toFixed(1)}/s`;
   const UPLOADS = ["upload-limit", "body-stalled", "body-too-slow"];
   const window = $derived(({ live: "last 2 min", hour: "last hour", day: "last 24 hours", week: "last 7 days" })[choice.range]);
@@ -54,7 +53,7 @@
   <Tiles
     tiles={[
       { label: choice.range === "live" ? "Requests now" : "Requests per second", value: perSecond(rate(totals.at(-2) ?? 0)), note: choice.range === "live" ? "the last second" : "on average, the last bar" },
-      { label: `Peak, ${window}`, value: perSecond(rate(peak)), note: peakAt && `at ${peakAt}` },
+      { label: `Peak, ${window}`, value: perSecond(r.peak?.requests ?? 0), note: peakAt && `at ${peakAt}` },
       { label: "Throttled or dropped", value: compact(kind(r, "shield")), note: "by the shield" },
       { label: "Connections refused", value: compact((refused?.refused ?? 0) + r.refused), note: "before TLS, every site" },
       { label: "Banned now", value: banned === null ? "—" : String(banned), note: "addresses and networks" },

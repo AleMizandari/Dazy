@@ -35,6 +35,8 @@ export interface Report {
   step: number;
   kinds: string[];
   points: Point[];
+  /// The second with the most requests.
+  peak: { at: number; requests: number } | null;
   requests: number;
   bytes: number;
   pages: number;
