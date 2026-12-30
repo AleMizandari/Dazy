@@ -38,21 +38,29 @@ const MAX_RECORD: usize = (1 << 14) + 256;
 /// A record of the handshake protocol, which is how every TLS connection begins.
 const HANDSHAKE_RECORD: u8 = 22;
 
+/// Why a handshake ended, where that makes a difference to the client's standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The client would not have our certificate, and said so.
+    CertificateRefused,
+    /// It asked for a name that is not served here, or for none.
+    Nameless,
+}
+
 thread_local! {
-    /// The handshake being read on this thread was ended by the client over our
-    /// certificate. Pingora drops such a connection before the thread goes on to
-    /// anything else, so what `Held::drop` finds here is its own.
-    static CERTIFICATE_REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// How the handshake being read on this thread ended. Pingora drops such a
+    /// connection before the thread goes on to anything else, so what
+    /// `Held::drop` finds here is its own.
+    static ENDING: Cell<Option<Ending>> = const { Cell::new(None) };
 }
 
-/// The client would not have our certificate, and said so.
-pub fn certificate_refused() {
-    CERTIFICATE_REFUSED.set(true);
+pub fn ended_by(ending: Ending) {
+    ENDING.set(Some(ending));
 }
 
-/// Whether it did, on the handshake that has just ended on this thread.
-pub fn take_certificate_refused() -> bool {
-    CERTIFICATE_REFUSED.take()
+/// How the handshake that has just ended on this thread did, if it was said.
+pub fn take_ending() -> Option<Ending> {
+    ENDING.take()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,6 +157,14 @@ impl Handshakes {
     fn turned_down(&self, pending: &Pending, now: Instant) {
         if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
             shield.empty_connection(ip, now);
+        }
+    }
+
+    /// The client wants a site that is not here, as whoever floods the bare
+    /// address does.
+    fn nameless(&self, pending: &Pending, now: Instant) {
+        if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
+            shield.nameless_handshake(ip, now);
         }
     }
 
@@ -257,13 +273,14 @@ impl Tracing for Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let refused = take_certificate_refused();
+        let ending = take_ending();
         // still under way when the connection went: it never finished
         if self.handshakes.end(&self.pending) && self.pending.spoke.load(Relaxed) {
-            if refused {
-                self.handshakes.turned_down(&self.pending, Instant::now());
-            } else {
-                self.handshakes.failed(&self.pending, Instant::now());
+            let now = Instant::now();
+            match ending {
+                Some(Ending::CertificateRefused) => self.handshakes.turned_down(&self.pending, now),
+                Some(Ending::Nameless) => self.handshakes.nameless(&self.pending, now),
+                None => self.handshakes.failed(&self.pending, now),
             }
         }
     }
@@ -396,7 +413,7 @@ mod tests {
             let pending = handshakes.begin(gone.as_raw_fd(), Some(visitor), Instant::now());
             pending.spoke.store(true, Relaxed);
             if refuses {
-                certificate_refused();
+                ended_by(Ending::CertificateRefused);
             }
             drop(Held { pending, handshakes: handshakes.clone(), _open: None });
             assert_eq!(shield.client_status(visitor, Instant::now()).strikes, strikes);

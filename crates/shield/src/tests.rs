@@ -1260,6 +1260,56 @@ fn a_handshake_flood_without_requests_is_an_attack_and_its_addresses_are_banned(
 }
 
 #[test]
+fn in_a_connection_flood_nameless_handshakes_are_banned_within_the_second() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig { allow: vec!["10.9.0.0/16".into()], ..Default::default() });
+    let first = 0x0a00_0000;
+    connections(&s, &sim, 0, 700, 20, first);
+    // in calm a burst is one strike
+    let scanner = ip("192.0.2.1");
+    for n in 0..50 {
+        assert!(!matches!(s.nameless_handshake(scanner, sim.at(700_000 + n)), Decision::Drop { .. }));
+    }
+    assert_eq!(s.client_status(scanner, sim.at(700_050)).strikes, 1);
+
+    connections(&s, &sim, 701, 10, 3000, 0xc000_0000);
+    assert!(s.connection_status().under_attack);
+    let (bot, monitor, ours) = (ip("192.0.2.2"), ip("192.0.2.3"), ip("10.9.0.1"));
+    let banned_at = (1..50).find(|n| s.nameless_handshake(bot, sim.at(711_000 + n)) == Decision::Drop { reason: Reason::Banned });
+    assert_eq!(banned_at, Some(6), "thirty of patience, six for each");
+    // a monitor that asks for the bare address twice a minute goes on doing so
+    for n in 0..20 {
+        assert!(!matches!(s.nameless_handshake(monitor, sim.at(711_000 + n * 30_000)), Decision::Drop { .. }));
+    }
+    for n in 0..50 {
+        assert!(s.nameless_handshake(ours, sim.at(711_000 + n)).is_allow());
+    }
+}
+
+#[test]
+fn a_flood_on_one_sites_path_leaves_the_same_path_of_others_alone() {
+    let sim = Sim::new();
+    let mut cfg = ShieldConfig::default();
+    cfg.attack.challenge = false;
+    let s = sim.shield(cfg);
+    let on = |site, path, n: u32| Request { site, path, ja4: None, user_agent: None, page: false, ..get(v4(n)) };
+    for sec in 0..706u64 {
+        let (rate, paths) = if sec < 700 { (20, 20) } else { (3000, 1) };
+        for n in 0..rate {
+            let path = ["/", "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i"][(n % paths) as usize % 10];
+            s.check(&on("shop.test", path, 0x0a00_0000 + n * 256), sim.at(sec * 1000 + u64::from(n) * 1000 / u64::from(rate)));
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+    assert!(s.under_attack(None), "all sites together are");
+    let flagged: Vec<_> = s.heavy_hitters(None).into_iter().filter(|h| h.dimension == Dimension::Path && h.throttled).map(|h| h.value).collect();
+    assert_eq!(flagged, ["shop.test/"]);
+    let refused = |site, first: u32| (0..200).filter(|n| !s.check(&on(site, "/", first + n * 256), sim.at(706_100)).is_allow()).count();
+    assert!(refused("shop.test", 0xc000_0000) > 100);
+    assert_eq!(refused("dash.test", 0xc100_0000), 0);
+}
+
+#[test]
 fn a_banned_network_keeps_its_connection_limit() {
     let sim = Sim::new();
     let mut cfg = ShieldConfig::default();

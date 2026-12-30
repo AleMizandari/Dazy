@@ -249,6 +249,7 @@ const REASONS: Record<string, string> = {
   "attack-path": "Attack, one path",
   "attack-fingerprint": "Attack, one fingerprint",
   "handshake-rate": "Handshake rate",
+  "unknown-host": "TLS for an unknown site",
   handshake: "Handshake refused",
   "handshake-timeout": "Handshake timed out",
   "handshakes-full": "Handshake queue full",

@@ -60,6 +60,8 @@ pub(crate) struct Detector {
     pub attack_since: Option<u64>,
     /// The threshold the current attack started at; the exit is measured against it.
     attack_threshold: f64,
+    /// How long the warm-up has stood still for traffic not worth learning from.
+    warmup_paused_ms: u64,
 }
 
 /// What changed in one update.
@@ -71,8 +73,12 @@ pub(crate) enum Change {
 }
 
 impl Detector {
-    /// Current threshold: a multiple of the baseline, at least the floor, at most the ceiling.
+    /// Current threshold: a multiple of the baseline, at least the floor, at most the
+    /// ceiling. During an attack, the one it started at.
     pub fn threshold(&self, t: &Thresholds) -> f64 {
+        if self.attack_since.is_some() {
+            return self.attack_threshold;
+        }
         let th = (self.baseline * t.multiple).max(t.floor);
         if t.ceiling > 0.0 {
             th.min(t.ceiling)
@@ -87,7 +93,8 @@ impl Detector {
     }
 
     /// Feeds the requests counted over the last `dt_secs`. `now_ms` is time since the
-    /// shield started, which is also what the warm-up is measured from.
+    /// shield started, which is also what the warm-up is measured from. It stands still
+    /// during an attack: that is not the load a restart has to learn.
     pub fn update(&mut self, count: u64, dt_secs: f64, now_ms: u64, t: &Thresholds) -> Change {
         let rate = count as f64 / dt_secs;
         if !self.seen {
@@ -96,22 +103,23 @@ impl Detector {
         } else {
             self.fast += (rate - self.fast) * smoothing(dt_secs, t.fast_secs);
         }
-        let warming = now_ms < t.warmup_ms;
-        if warming {
+        let warming = now_ms.saturating_sub(self.warmup_paused_ms) < t.warmup_ms;
+        let too_much = warming && t.ceiling > 0.0 && self.fast > t.ceiling;
+        // An attack, or what may be the start of one, must not become the new normal
+        if self.attack_since.is_some() || self.above_since.is_some() || too_much {
+            if warming {
+                self.warmup_paused_ms += (dt_secs * 1000.0) as u64;
+            }
+        } else if warming {
             self.baseline = self.fast;
-        } else if self.attack_since.is_none() && self.above_since.is_none() {
-            // An attack, or what may be the start of one, must not become the new normal
+        } else {
             self.baseline += (rate - self.baseline) * smoothing(dt_secs, t.baseline_secs);
         }
-        let threshold = self.threshold(t);
+        let threshold = if warming { t.ceiling } else { self.threshold(t) };
 
         match self.attack_since {
             None => {
-                let over = if warming {
-                    t.ceiling > 0.0 && self.fast > t.ceiling
-                } else {
-                    self.fast > threshold
-                };
+                let over = if warming { too_much } else { self.fast > threshold };
                 if !over {
                     self.above_since = None;
                     return Change::None;
@@ -239,6 +247,29 @@ mod tests {
         // but the ceiling holds from the first second
         let mut d = Detector::default();
         assert_eq!(run(&mut d, 0, 10, |_| 50_000)[0].1, Change::Started);
+    }
+
+    #[test]
+    fn an_attack_right_after_a_restart_is_not_learned() {
+        for calm in [0, 10, 55] {
+            let mut d = Detector::default();
+            run(&mut d, 0, calm, |_| 5);
+            assert_eq!(run(&mut d, calm, 120, |_| 56_000)[0].1, Change::Started);
+            assert!(d.baseline <= 5.0, "learned {} from an attack {calm} s after the start", d.baseline);
+            assert_eq!(run(&mut d, calm + 120, 200, |_| 5)[0].1, Change::Ended);
+            // a smaller one later is seen as if there had been no restart
+            assert_eq!(run(&mut d, calm + 320, 30, |_| 400)[0].1, Change::Started);
+        }
+    }
+
+    #[test]
+    fn a_busy_site_restarted_in_an_attack_finds_back_to_its_usual_load() {
+        let mut d = Detector::default();
+        run(&mut d, 0, 120, |_| 56_000);
+        let changes = run(&mut d, 120, 1800, |_| 2000);
+        assert_eq!(changes.len(), 1, "over once, and its own load is not another: {changes:?}");
+        assert_eq!(changes[0].1, Change::Ended);
+        assert!((d.baseline - 2000.0).abs() < 1.0);
     }
 
     #[test]

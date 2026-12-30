@@ -289,6 +289,7 @@ pub struct AttackConfig {
     pub min_duration_secs: f64,
     /// After start-up the baseline is taken from the current rate for this long and only
     /// `ceiling` can declare an attack: a restart must not mistake normal load for one.
+    /// An attack in that time is not learned from; the rest of it follows afterwards.
     pub warmup_secs: f64,
     /// During an attack, per-address and per-network limits are divided by this.
     pub tighten_factor: f64,
