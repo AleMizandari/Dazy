@@ -22,6 +22,10 @@ off. Every field is explained in `config/waf.example.yaml` and
   made cheap: the address has to be kept from starting more. A browser that
   refuses your certificate, say an expired one, says so and is not counted,
   except during a flood.
+- **Handshakes for a site that is not here** (the bare address, an unknown
+  name) are refused at the ClientHello. During a flood of connections each one
+  also costs the address patience (`attack.flagged_cost`), so one that sends
+  several at once is banned within the second.
 - **Probing the sensor:** its paths (`/__waf/…`) asked for in ways its script
   never does count against the address too.
 - **IPv6** clients count per /64, whatever address in their block they take.
@@ -39,7 +43,8 @@ past a floor), or past a fixed ceiling. Then:
   and bans still hold there. An API that is not declared is refused with a 403;
 - **heavy hitters:** whatever carries most of the surge (a TLS fingerprint, a
   User-Agent, a path, a network) is throttled by itself, which stops botnets
-  spread over many addresses;
+  spread over many addresses. A path counts for its own site only: a flood on
+  one site's `/` leaves the others' alone;
 - **cache busting** (`?x=<random>` so nothing is a cache hit) puts the path
   under guard, and unproven clients are challenged there;
 - a page's own calls (fetch, XHR) from a browser the sensor ran in still go

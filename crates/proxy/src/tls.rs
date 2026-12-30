@@ -1,5 +1,6 @@
 //! Downstream TLS: certificates are picked per connection from the ClientHello SNI.
 
+use crate::handshakes::{ended_by, Ending};
 use crate::hostmap::HostMap;
 use async_trait::async_trait;
 use boring::ssl::{Ssl3AlertLevel, SslAlert, SslInfoCallbackMode, SslInfoCallbackValue};
@@ -150,6 +151,8 @@ pub struct HandshakeGuard {
     pub shield: Option<Arc<Shield>>,
     /// Site name by host, for the SNI.
     pub routes: crate::routes::Live,
+    /// As in [`SniResolver`].
+    pub private: bool,
     pub stats: Option<Arc<Stats>>,
 }
 
@@ -162,6 +165,14 @@ impl HandshakeGuard {
         debug!("client hello: ja4={} ja3={} sni={}", info.ja4, info.ja3, sni.unwrap_or("-"));
         let routes = self.routes.load();
         let site = sni.and_then(|name| routes.hosts.get(name)).map(String::as_str);
+        let certs = if self.private { &routes.private_certs } else { &routes.certs };
+        if site.is_none() && certs.as_ref().is_some_and(|store| store.find(sni).is_none()) {
+            if let Some(stats) = &self.stats {
+                stats.handshake("", Some("unknown-host"));
+            }
+            ended_by(Ending::Nameless);
+            return Err(SelectCertError::ERROR);
+        }
         if let Some(shield) = &self.shield {
             let handshake = Handshake {
                 site,
@@ -201,7 +212,7 @@ pub fn watch_certificate_refusals(context: &mut SslContextBuilder) {
         let SslInfoCallbackValue::Alert(alert) = value else { return };
         // only a fatal one ends the handshake
         if mode == SslInfoCallbackMode::READ_ALERT && alert.alert_level() == Ssl3AlertLevel::FATAL && CERTIFICATE_ALERTS.contains(&alert.alert()) && !ssl.is_init_finished() {
-            crate::handshakes::certificate_refused();
+            ended_by(Ending::CertificateRefused);
         }
     });
 }
@@ -251,6 +262,12 @@ pub struct CertStore {
     pub fallback: Option<Arc<CertKey>>,
 }
 
+impl CertStore {
+    fn find(&self, sni: Option<&str>) -> Option<&Arc<CertKey>> {
+        sni.and_then(|name| self.by_host.get(name)).or(self.fallback.as_ref())
+    }
+}
+
 /// Picks the certificate by the SNI, from the sites as they are now: the
 /// public listeners', or with `private` the dashboard's on `dashboard_listen`.
 pub struct SniResolver {
@@ -263,7 +280,7 @@ impl TlsAccept for SniResolver {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
         let routes = self.routes.load();
         let Some(store) = (if self.private { &routes.private_certs } else { &routes.certs }) else { return };
-        let Some(ck) = ssl.servername(NameType::HOST_NAME).and_then(|name| store.by_host.get(name)).or(store.fallback.as_ref()) else {
+        let Some(ck) = store.find(ssl.servername(NameType::HOST_NAME)) else {
             return;
         };
 
@@ -329,7 +346,7 @@ mod tests {
                 });
                 let accepted = SslStream::new(Ssl::new(&server).unwrap(), ours).unwrap().accept().is_ok();
                 assert_eq!((accepted, client.join().unwrap()), (!refused, !refused), "{version:?}");
-                assert_eq!(crate::handshakes::take_certificate_refused(), refused, "{version:?}");
+                assert_eq!(crate::handshakes::take_ending(), refused.then_some(Ending::CertificateRefused), "{version:?}");
             }
         }
     }

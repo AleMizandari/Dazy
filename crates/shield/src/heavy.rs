@@ -63,6 +63,16 @@ impl Label {
         Self { len: len as u8, bytes }
     }
 
+    /// The start of `a` followed by `b`.
+    pub fn joined(a: &[u8], b: &[u8]) -> Self {
+        let mut label = Self::new(a);
+        let len = label.len as usize;
+        let more = b.len().min(LABEL_LEN - len);
+        label.bytes[len..len + more].copy_from_slice(&b[..more]);
+        label.len += more as u8;
+        label
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }

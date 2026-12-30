@@ -676,6 +676,22 @@ impl Shield {
         self.strike(ip, Reason::EmptyConnection, now)
     }
 
+    /// A TLS handshake for a name that is not served here, or for none. Now and
+    /// then it is a strike like any that comes to nothing. In a flood of
+    /// connections each one also costs patience, however many come in a second.
+    pub fn nameless_handshake(&self, ip: IpAddr, now: Instant) -> Decision {
+        let addr = net::canonical(ip);
+        if self.connections.attacking.load(Relaxed) && !self.allow.contains(addr) {
+            let addr = net::client(addr);
+            let refusal = Decision::Drop { reason: Reason::Handshake };
+            let decision = self.unproven(&self.client(addr), addr, self.ms(now), refusal, self.cfg.attack.flagged_cost);
+            if decision != refusal {
+                return decision;
+            }
+        }
+        self.strike(ip, Reason::Handshake, now)
+    }
+
     /// Counts a connection as open for as long as the guard lives; `None` when the
     /// address already holds `connections.max_open_per_ip`. Pingora has no hook on
     /// connection close, so this belongs around the per-connection handler.
@@ -1153,7 +1169,8 @@ impl Shield {
                 None => self.hasher.hash_one((Dimension::Ja4 as u8, addr)),
             },
             Dimension::UserAgent => self.hasher.hash_one(req.user_agent.unwrap_or("")),
-            Dimension::Path => self.hasher.hash_one(path_only(req.path)),
+            // a site's own: every site has a `/`, and a flood on one's is not the others'
+            Dimension::Path => self.hasher.hash_one((req.site, path_only(req.path))),
         }
     }
 
@@ -1170,20 +1187,22 @@ impl Shield {
             return;
         }
         let text = |s: Option<&str>| Label::new(s.filter(|s| !s.is_empty()).unwrap_or("-").as_bytes());
-        let sample: Sample = [
+        let path = path_only(req.path);
+        let mut sample: Sample = [
             (self.key(Dimension::Ip, req, addr, net), Label::new(&addr.to_be_bytes())),
             (self.key(Dimension::Network, req, addr, net), Label::new(&net.to_be_bytes())),
             (self.key(Dimension::Ja4, req, addr, net), text(req.ja4)),
             (self.key(Dimension::UserAgent, req, addr, net), text(req.user_agent)),
-            (self.key(Dimension::Path, req, addr, net), text(Some(path_only(req.path)))),
+            (self.key(Dimension::Path, req, addr, net), text(Some(path))),
         ];
         let slots = self.cfg.heavy_hitters.slots;
         let stripe = stripe();
-        if let Some(n) = global {
-            self.global.tracker.record(stripe, slots, &sample, n as u64);
-        }
         if let Some((scope, n)) = site {
             scope.tracker.record(stripe, slots, &sample, n as u64);
+        }
+        if let Some(n) = global {
+            sample[Dimension::Path as usize].1 = Label::joined(req.site.as_bytes(), path.as_bytes());
+            self.global.tracker.record(stripe, slots, &sample, n as u64);
         }
     }
 
