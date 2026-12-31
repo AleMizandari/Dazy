@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const REQUIRED: [&str; 3] = ["waf-proxy", "dazy", "model"];
-const OPTIONAL: [&str; 2] = ["sensor", "dashboard"];
+const OPTIONAL: [&str; 3] = ["sensor", "dashboard", "waf-events"];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Release {

@@ -3,6 +3,8 @@
 //! of four bytes of length and then JSON.
 
 use crate::state::{Command, Outcome};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use crate::{Cluster, Members, PeerStatus, Raft, TypeConfig};
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
@@ -24,7 +26,13 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
-const MAX_FRAME: usize = 16 << 20;
+/// The largest message: room for a snapshot of the largest state there may be.
+const MAX_FRAME: usize = 256 << 20;
+/// The largest message releases before 0.4.1 read: a snapshot that fits goes
+/// in the form they know, so a fleet can be upgraded one server at a time.
+const EARLIER_FRAME: usize = 16 << 20;
+/// What a packed snapshot may unpack to.
+const MAX_SNAPSHOT: usize = 1 << 30;
 const CONNECT: Duration = Duration::from_secs(5);
 /// A connection that says nothing for this long is closed.
 const IDLE: Duration = Duration::from_secs(120);
@@ -36,6 +44,9 @@ pub enum Request {
     Vote(VoteRequest<TypeConfig>),
     PreVote(VoteRequest<TypeConfig>),
     Snapshot(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>, Vec<u8>),
+    /// The same, compressed and in base64: as a list of numbers a snapshot
+    /// takes three to four times its size.
+    PackedSnapshot(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>, String),
     Propose(Box<Command>),
     /// A question for the server itself, not for the fleet's state: what its
     /// proxy counted, say. Answered by what the agent set with `Node::answer_with`.
@@ -104,6 +115,20 @@ async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io:
     let mut body = vec![0; len];
     stream.read_exact(&mut body).await?;
     serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+/// A snapshot to send: in the form earlier releases read when it fits there.
+fn snapshot_request(vote: VoteOf<TypeConfig>, meta: SnapshotMetaOf<TypeConfig>, data: Vec<u8>) -> io::Result<Request> {
+    // a byte is written as up to four as a number in a list
+    if data.len() * 4 + 4096 < EARLIER_FRAME {
+        return Ok(Request::Snapshot(vote, meta, data));
+    }
+    Ok(Request::PackedSnapshot(vote, meta, B64.encode(zstd::bulk::compress(&data, 3)?)))
+}
+
+fn unpack(packed: &str) -> Result<Vec<u8>, String> {
+    let bytes = B64.decode(packed).map_err(|e| e.to_string())?;
+    zstd::bulk::decompress(&bytes, MAX_SNAPSHOT).map_err(|e| e.to_string())
 }
 
 pub fn hex(id: u64) -> String {
@@ -191,7 +216,7 @@ impl RaftNetworkV2<TypeConfig> for Client {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let request = Request::Snapshot(vote, snapshot.meta, snapshot.snapshot.into_inner());
+        let request = snapshot_request(vote, snapshot.meta, snapshot.snapshot.into_inner()).map_err(|e| StreamingError::from(RPCError::Unreachable(Unreachable::new(&e))))?;
         tokio::select! {
             closed = cancel => Err(StreamingError::Closed(closed)),
             reply = self.rpc(request, &option) => match reply? {
@@ -265,7 +290,7 @@ impl Server {
         if let Request::Hello = frame.body {
             return Reply::Hello(self.status.borrow().clone());
         }
-        let adopting = matches!(frame.body, Request::Append(_) | Request::Snapshot(..));
+        let adopting = matches!(frame.body, Request::Append(_) | Request::Snapshot(..) | Request::PackedSnapshot(..));
         if let Err(e) = self.cluster.accept(frame.cluster, adopting) {
             return Reply::Refused(e);
         }
@@ -279,6 +304,14 @@ impl Server {
                 let snapshot = Snapshot { meta, snapshot: Cursor::new(data) };
                 self.raft.install_full_snapshot(vote, snapshot).await.map_or_else(|e| refused(&e), Reply::Snapshot)
             }
+            Request::PackedSnapshot(vote, meta, packed) => {
+                let data = match unpack(&packed) {
+                    Ok(data) => data,
+                    Err(e) => return refused(&format!("snapshot: {e}")),
+                };
+                let snapshot = Snapshot { meta, snapshot: Cursor::new(data) };
+                self.raft.install_full_snapshot(vote, snapshot).await.map_or_else(|e| refused(&e), Reply::Snapshot)
+            }
             Request::Propose(command) => Reply::Proposed((self.propose)(*command).await),
             Request::Ask(question) => {
                 let answer = self.answer.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -288,5 +321,39 @@ impl Server {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state of base64 files, as the fleet keeps them.
+    fn state(bytes: usize) -> Vec<u8> {
+        let mut seed = 7u64;
+        let text: String = (0..bytes)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize] as char
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "files": { "big.pem": text } })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_large_state_is_sent_packed_and_a_small_one_as_before() {
+        let small = snapshot_request(openraft::Vote::new(1, 1), Default::default(), state(1000)).unwrap();
+        assert!(matches!(small, Request::Snapshot(..)), "earlier releases read it");
+        let data = state(40 << 20);
+        let request = snapshot_request(openraft::Vote::new(1, 1), Default::default(), data.clone()).unwrap();
+        let Request::PackedSnapshot(_, _, packed) = &request else { panic!("not packed") };
+        assert_eq!(unpack(packed).unwrap(), data);
+        // and it goes over the wire
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let sent = tokio::spawn(async move { write(&mut a, &Frame { cluster: 1, body: request }).await });
+        let frame: Frame<Request> = read(&mut b).await.unwrap();
+        sent.await.unwrap().unwrap();
+        assert!(matches!(frame.body, Request::PackedSnapshot(..)));
+        assert!(unpack("not base64!").is_err());
     }
 }

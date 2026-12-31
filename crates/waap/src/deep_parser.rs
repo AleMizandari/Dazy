@@ -55,7 +55,7 @@ use crate::signatures::Signatures;
 use crate::unescape::{escape_html, unquote_plus};
 use crate::util::{
     b64_test, decode_utf16_value, define_prefixed_json, detect_json_as_parameter, detect_known_source, get_sample_type,
-    is_binary_sample_type, is_gzipped, is_pdf_detected, is_screened_json, is_valid_json, is_wbxml_sample_type,
+    is_binary_sample_type, is_pdf_detected, is_screened_json, is_valid_json, is_wbxml_sample_type, may_be_compressed,
     starts_with_html_tag_name, test_nosql_key_suspect, test_url_bad_utf8_evasion, test_url_bare_utf8_evasion, Base64Variant,
 };
 use crate::value_stats::ValueStats;
@@ -1005,7 +1005,7 @@ impl<'a> DeepParser<'a> {
         if is_html_type && !at.referer && !at.url {
             self.add_parser(Box::new(ParserHtml::new(child)));
             offset = Some(0);
-        } else if at.body && is_gzipped(cur_val) {
+        } else if at.body && may_be_compressed(cur_val) {
             self.add_parser(Box::new(ParserGzip::new(child)));
             offset = Some(0);
         } else if !cur_val.is_empty() && signatures.php_serialize_identifier.has_sure_match(cur_val) {

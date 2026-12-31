@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+waf-rules = { path = "../rules" }
 parking_lot = "0.12"
 schemars = "1"
 aho-corasick = "1"

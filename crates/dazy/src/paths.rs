@@ -14,6 +14,7 @@ pub const CONTROL: &str = "/var/lib/dazy/control";
 pub const SEED: &str = "/var/lib/dazy/control.seed.json";
 pub const SHARED: &str = "/var/lib/dazy/shared";
 pub const CLI: &str = "/usr/local/bin/dazy";
+pub const EVENTS_CLI: &str = "/usr/local/bin/waf-events";
 pub const USER: &str = "dazy";
 
 pub const SYSCTL: &str = "/etc/sysctl.d/90-dazy.conf";

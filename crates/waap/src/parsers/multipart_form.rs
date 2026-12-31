@@ -3,10 +3,12 @@
 //!
 //! Each part is reported as one pair. The key is the `name` parameter of the
 //! part's Content-Disposition header, or `part-N` when that header has no name;
-//! the value is the body of the part.
+//! the value is the body of the part. A part's file name is reported as a
+//! pair of its own (`filename`), and anything after the closing boundary as
+//! `epilogue`: an origin may read either.
 
 use super::content_type::{eq_ignore_case, HdrValue};
-use crate::parser::{Buffered, Parser, Receiver};
+use crate::parser::{Buffered, Parser, Receiver, F_BOTH};
 
 const LF: u8 = 10;
 const CR: u8 = 13;
@@ -32,16 +34,20 @@ enum State {
     Error,
 }
 
-/// Takes the pairs of one part header's value and keeps the `name` parameter.
+/// Takes the pairs of one part header's value and keeps the `name` and
+/// `filename` parameters.
 #[derive(Default)]
 struct HdrValueAnalyzer {
     part_name: Vec<u8>,
+    file_name: Vec<u8>,
 }
 
 impl Receiver for HdrValueAnalyzer {
     fn on_kv(&mut self, key: &[u8], value: &[u8], _flags: u32, _parser_depth: usize) -> i32 {
         if eq_ignore_case(key, b"name") {
             self.part_name = value.to_vec();
+        } else if eq_ignore_case(key, b"filename") || eq_ignore_case(key, b"filename*") {
+            self.file_name = value.to_vec();
         }
         0
     }
@@ -64,6 +70,9 @@ pub struct ParserMultipartForm {
     hdr_value_analyzer: HdrValueAnalyzer,
     hdr_name: Vec<u8>,
     part_name: Vec<u8>,
+    file_name: Vec<u8>,
+    /// What came after the closing boundary.
+    epilogue: Vec<u8>,
 }
 
 impl ParserMultipartForm {
@@ -83,6 +92,8 @@ impl ParserMultipartForm {
             hdr_value_analyzer: HdrValueAnalyzer::default(),
             hdr_name: Vec::new(),
             part_name: Vec::new(),
+            file_name: Vec::new(),
+            epilogue: Vec::new(),
         }
     }
 
@@ -100,15 +111,24 @@ impl ParserMultipartForm {
         // whether the name that the analyzer found belongs to Content-Disposition
         if eq_ignore_case(&self.hdr_name, b"content-disposition") {
             self.part_name = std::mem::take(&mut self.hdr_value_analyzer.part_name);
+            self.file_name = std::mem::take(&mut self.hdr_value_analyzer.file_name);
             if self.part_name.is_empty() {
                 self.part_name = format!("part-{}", self.part_idx).into_bytes();
             }
         }
         self.hdr_value_analyzer.part_name.clear();
+        self.hdr_value_analyzer.file_name.clear();
         self.hdr_name.clear();
     }
 
-    fn on_form_headers_complete(&mut self) -> i32 {
+    fn on_form_headers_complete(&mut self, receiver: &mut dyn Receiver) -> i32 {
+        if !self.file_name.is_empty() {
+            let file_name = std::mem::take(&mut self.file_name);
+            let rc = self.receiver.on_kv(b"filename", &file_name, F_BOTH, 1, receiver);
+            if rc != 0 {
+                return rc;
+            }
+        }
         let rc = self.receiver.on_key(&self.part_name);
         self.hdr_value_analyzer.part_name.clear();
         rc
@@ -135,6 +155,13 @@ impl Parser for ParserMultipartForm {
             self.state = State::Error;
             return 0;
         }
+        if len == 0 {
+            let epilogue = std::mem::take(&mut self.epilogue);
+            if !epilogue.iter().all(u8::is_ascii_whitespace) {
+                self.receiver.on_kv(b"epilogue", &epilogue, F_BOTH, 1, receiver);
+            }
+            return 0;
+        }
         let boundary_length = self.boundary.len();
         let mut mark = 0;
         let mut i = 0;
@@ -158,7 +185,7 @@ impl Parser for ParserMultipartForm {
                 self.state = State::Value;
             }
             if self.state == State::PartStart {
-                if self.on_form_headers_complete() != 0 {
+                if self.on_form_headers_complete(receiver) != 0 {
                     return self.fail(i);
                 }
                 mark = i;
@@ -290,8 +317,11 @@ impl Parser for ParserMultipartForm {
                     self.state = State::KeyStart;
                     self.on_form_part_begin();
                 }
-                // whatever follows the closing boundary is ignored
-                State::End => {}
+                // what follows the closing boundary is read once it is all there
+                State::End => {
+                    self.epilogue.extend_from_slice(&buf[i..]);
+                    return len;
+                }
                 State::Error => return 0,
                 State::Start | State::KeyStart | State::ValueStart | State::PartStart => {}
             }
@@ -349,7 +379,7 @@ mod tests {
     #[test]
     fn parts_are_reported_under_their_names() {
         let (pairs, error) = run(b"XyZ", &[BODY]);
-        assert_eq!(pairs, [pair("title", "hello world"), pair("file", "line1\r\nline2\r\n--Xy not a boundary")]);
+        assert_eq!(pairs, [pair("title", "hello world"), pair("filename", "a.txt"), pair("file", "line1\r\nline2\r\n--Xy not a boundary")]);
         assert!(!error);
     }
 
@@ -367,7 +397,7 @@ mod tests {
     fn parts_without_a_name_are_numbered() {
         let body = b"--b\r\nContent-Disposition: form-data\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; filename=\"x\"\r\n\r\ntwo\r\n--b--";
         let (pairs, error) = run(b"b", &[body]);
-        assert_eq!(pairs, [pair("part-1", "one"), pair("part-2", "two")]);
+        assert_eq!(pairs, [pair("part-1", "one"), pair("filename", "x"), pair("part-2", "two")]);
         assert!(!error);
     }
 
@@ -433,11 +463,13 @@ mod tests {
     }
 
     #[test]
-    fn text_after_the_closing_boundary_is_ignored() {
+    fn text_after_the_closing_boundary_is_read_on_its_own() {
         let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b--\r\nepilogue";
         let (pairs, error) = run(b"b", &[body]);
-        assert_eq!(pairs, [pair("a", "v")]);
+        assert_eq!(pairs, [pair("a", "v"), pair("epilogue", "\r\nepilogue")]);
         assert!(!error);
+        // the line end a client puts after it is nothing
+        assert_eq!(run(b"b", &[&body[..body.len() - 8]]).0, [pair("a", "v")]);
     }
 
     #[test]

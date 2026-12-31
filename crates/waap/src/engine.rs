@@ -67,7 +67,8 @@ const XML_ENTITY_MARKER: &[u8] = b"08a80340-06d3-11ea-9f87-0242ac11000f";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Exception {
-    /// Request path starts with this.
+    /// The request path is this, or under it, as the origin reads the path
+    /// (`/api` covers `/api` and `/api/x`, not `/api-admin`).
     pub path: Option<String>,
     /// Part of the request: `url`, `url_param`, `header`, `cookie`, `body`, `referer`, `referer_param`.
     pub location: Option<String>,
@@ -816,9 +817,11 @@ impl ValueReceiver for Sink<'_> {
             && key != unescape(key)
             && (!check_url_encoded(key) || !check_url_encoded(value));
         let split_url = context.key_depth == 2 && is("url") && !param.is_empty() && key != b"url.id";
-        let odd_name = context.depth == 0
+        // in JSON or a form inside a value too: the last name is the one written there
+        let name = if context.depth == 0 { key } else { key.rsplit(|c| *c == b'.').next().unwrap_or(key) };
+        let odd_name = (context.depth == 0 || is("body") || is("url_param"))
             && (is("cookie") || is("referer_param") || is("url_param") || is("body"))
-            && !self.model.signatures.good_header_name.has_sure_match(key);
+            && !self.model.signatures.good_header_name.has_sure_match(name);
         if bad_encoding || split_url || odd_name {
             self.judge(key, &location, &param, false, None);
         }
@@ -1031,16 +1034,29 @@ pub struct Inspector<'a> {
     out_of_time: bool,
 }
 
+/// Whether an exception for `prefix` covers `path`, both in their normal form:
+/// the same path, or one under it, a whole segment at a time. A path that
+/// still holds an encoded `/` or `\` is never covered: some origins decode it
+/// and resolve `..%2F` past the prefix.
+fn covers(prefix: &str, path: &str) -> bool {
+    if path.contains("%2F") || path.contains("%5C") {
+        return false;
+    }
+    let prefix = waf_rules::normal::path(prefix);
+    path.strip_prefix(&*prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/'))
+}
+
 impl<'a> Inspector<'a> {
     /// `path` is the request path, for the exceptions.
     pub fn new(model: &'a Model, tuning: &'a Tuning, path: &str) -> Self {
-        let exceptions: Vec<&Exception> = tuning.exceptions.iter().filter(|e| e.path.as_deref().is_none_or(|p| path.starts_with(p))).collect();
+        let path = waf_rules::normal::path(path.split('?').next().unwrap_or(""));
+        let exceptions: Vec<&Exception> = tuning.exceptions.iter().filter(|e| e.path.as_deref().is_none_or(|p| covers(p, &path))).collect();
         // an exception that names only a path covers everything under it
         let skip = exceptions.iter().any(|e| e.location.is_none() && e.param.is_none() && e.indicators.is_empty());
         Self {
             model,
             deep: DeepParser::new(&model.signatures, RequestInfo::default()),
-            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(path).filter(|reporter| tuning.monitoring.contains(reporter.name())), deadline: None, out_of_time: false },
+            sink: Sink { model, tuning, exceptions, learned: None, scores: None, best: None, ignore_score: false, form_field: None, found: 0, floor: 0.0, scored: None, reporter: Reporter::at(&path).filter(|reporter| tuning.monitoring.contains(reporter.name())), deadline: None, out_of_time: false },
             content_type: ContentType::Unknown,
             body: None,
             body_len: 0,
@@ -1250,6 +1266,9 @@ impl<'a> Inspector<'a> {
         self.deep.set_content_type(self.content_type);
         if self.content_type == ContentType::MultipartForm {
             self.deep.set_multipart_boundary(&parser.boundary_found);
+            if parser.boundaries_differ {
+                self.sink.report_certain("header", "content-type", "multipart_boundary", "Evasion Techniques", 9.0);
+            }
         }
     }
 
@@ -1579,6 +1598,8 @@ mod tests {
             ("/support", vec![json], Some(br#"{"error":"java.lang.RuntimeException: connection reset","note":"see the constructor of our prototype in the class module"}"#)),
             ("/avatar", vec![json], Some(br#"{"image":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"}"#)),
             ("/mail", vec![json], Some(br#"{"body":"Your order ships soon. To set the app up, copy docs/.env.example and edit it."}"#)),
+            ("/api/sheet", vec![json], Some(r##"{"first name":"Jane","123":1,"@context":"https://schema.org","$ref":"#/defs/a","user-id":5,"prénom":"Zoë","Total (EUR)":12.5,"a/b":true,"https://jane.example/":"x","What's new?":"x","email@example.com":{"opt-in":true}}"##.as_bytes())),
+            ("/upload", vec![("Content-Type", "multipart/form-data; boundary=XyZ")], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"IMG_2041 (copy) - Jane's party.jpg\"\r\n\r\nJPG\r\n--XyZ--\r\n\r\n")),
             ("/.well-known/security.txt", vec![], None),
             ("/api/me", vec![("Authorization", r#"Digest username="jane", realm="members@shop.example", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", uri="/api/me?page=2", qop=auth, nc=00000001, cnonce="0a4f113b", response="6629fae49393a05397450978507c4ef1", opaque="5ccc069c403ebaf9f0171e9517f40e41""#)], None),
             ("/sensor", vec![json], Some(br#"{"sensor_data":"7a74G7m23Vrp0o5c9;1;2;<x>;'--"}"#)),
@@ -1597,6 +1618,15 @@ mod tests {
             assert!(hit.as_ref().is_none_or(|h| h.threat <= ThreatLevel::Low), "{uri}: {}", describe(&hit));
         }
     }
+
+    /// `email=a%40b.c&password=x%27+OR+%271%27%3D%271`, zlib-wrapped as
+    /// `Content-Encoding: deflate` sends it.
+    static DEFLATED: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        use std::io::Write;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"email=a%40b.c&password=x%27+OR+%271%27%3D%271").unwrap();
+        encoder.finish().unwrap()
+    });
 
     #[test]
     fn attacks_are_found_wherever_they_hide() {
@@ -1626,8 +1656,13 @@ mod tests {
             ("xml in utf-32", "/soap", vec![xml], Some(b"\x00\x00\xfe\xff\x00\x00\x00<\x00\x00\x00a\x00\x00\x00>"), "body"),
             ("xml in ebcdic", "/soap", vec![xml], Some(b"<?xml version='1.0' encoding='IBM037'?><a>x</a>"), "body"),
             ("multipart field", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--XyZ--\r\n"), "body"),
+            ("multipart with two boundaries", "/upload", vec![("Content-Type", "multipart/form-data; boundary=A; boundary=B")], Some(b"--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhi\r\n--B--\r\n--A\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' UNION SELECT username,password FROM users--\r\n--A--\r\n"), "body"),
+            ("after the closing boundary", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhi\r\n--XyZ--\r\nq=' UNION SELECT username,password FROM users--"), "body"),
+            ("multipart file name", "/upload", vec![multipart], Some(b"--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"<script>alert(document.cookie)</script>.png\"\r\n\r\nPNG\r\n--XyZ--\r\n"), "body"),
+            ("json key", "/api/search", vec![json], Some(br#"{"filter":{"x' UNION SELECT username,password FROM users--":1}}"#), "body"),
             // the formats judged in parts or let through still carry attacks
             ("beacon field", "/rb_bf1", vec![("Content-Type", "text/plain")], Some(b"$a=1$tvn=1' UNION SELECT password FROM users--$rid=2"), "body"),
+            ("deflate body", "/login", vec![form, ("Content-Encoding", "deflate")], Some(&DEFLATED), "body"),
             ("python literal", "/api", vec![json], Some(br#"{"filters":"{'q':['<script>alert(document.cookie)</script>']}"}"#), "body"),
             ("csp report script", "/csp", vec![("Content-Type", "application/csp-report")], Some(br#"{"csp-report":{"original-policy":"default-src 'self'; <script>alert(document.cookie)</script>"}}"#), "body"),
             ("protobuf text", "/rpc", vec![("Content-Type", "application/x-protobuf")], Some(b"\x0a\x2e' UNION SELECT username,password FROM users--\x12\x02ab"), "body"),
@@ -1718,6 +1753,13 @@ mod tests {
             assert_eq!(inspect(m, tuned, attack, &[], None), None, "{exception}");
             // the same attack elsewhere is not covered
             assert!(inspect(m, tuned, &attack.replace("/products?id=", "/orders?ref="), &[], None).is_some(), "{exception}");
+        }
+
+        // a path exception covers the path as the origin reads it, a whole segment at a time
+        let tuned = leak(r#"{"exceptions":[{"path":"/products"}]}"#);
+        for (path, covered) in [("/products/7", true), ("/products-admin", false), ("/products/../admin", false), ("/products/..%2Fadmin", false), ("//admin", false), ("/%70roducts", true)] {
+            let uri = attack.replacen("/products", path, 1);
+            assert_eq!(inspect(m, tuned, &uri, &[], None).is_none(), covered, "{uri}");
         }
 
         assert!(leak(r#"{"disabled_attack_types":["SQL Injektion"]}"#).check(m).is_err());

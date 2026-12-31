@@ -316,6 +316,7 @@ struct Analyzer<'a> {
     seen_content_type: &'a mut bool,
     content_type_detected: &'a mut Vec<u8>,
     boundary_found: &'a mut Vec<u8>,
+    boundaries_differ: &'a mut bool,
 }
 
 impl Receiver for Analyzer<'_> {
@@ -325,6 +326,7 @@ impl Receiver for Analyzer<'_> {
             *self.content_type_detected = key.to_vec();
             *self.seen_content_type = true;
         } else if eq_ignore_case(key, b"boundary") {
+            *self.boundaries_differ |= !self.boundary_found.is_empty() && self.boundary_found != value;
             *self.boundary_found = value.to_vec();
         }
         0
@@ -344,12 +346,15 @@ pub struct ContentTypeParser {
     pub content_type_detected: Vec<u8>,
     /// The value of the `boundary` parameter, if there is one.
     pub boundary_found: Vec<u8>,
+    /// Two `boundary` parameters with different values: the origin may split
+    /// the body at the other one.
+    pub boundaries_differ: bool,
     hvp: HdrValue,
 }
 
 impl ContentTypeParser {
     pub fn new() -> Self {
-        Self { seen_content_type: false, content_type_detected: Vec::new(), boundary_found: Vec::new(), hvp: HdrValue::new() }
+        Self { seen_content_type: false, content_type_detected: Vec::new(), boundary_found: Vec::new(), boundaries_differ: false, hvp: HdrValue::new() }
     }
 
     fn analyzer(&mut self) -> (&mut HdrValue, Analyzer<'_>) {
@@ -357,6 +362,7 @@ impl ContentTypeParser {
             seen_content_type: &mut self.seen_content_type,
             content_type_detected: &mut self.content_type_detected,
             boundary_found: &mut self.boundary_found,
+            boundaries_differ: &mut self.boundaries_differ,
         };
         (&mut self.hvp, analyzer)
     }

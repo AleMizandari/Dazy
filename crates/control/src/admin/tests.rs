@@ -184,3 +184,18 @@ fn tasks_are_numbered_and_bounded_and_development_mode_ends() {
     admin.apply(&dev("c", 200), 60, None).unwrap();
     assert_eq!(admin.development.keys().collect::<Vec<_>>(), ["c"], "an ended one is forgotten");
 }
+
+#[test]
+fn a_new_password_ends_every_other_session() {
+    let mut admin = Admin::default();
+    invite(&mut admin, "ann", Role::Owner, false).unwrap();
+    activate(&mut admin, "ann").unwrap();
+    open(&mut admin, "laptop", 30, Some(5), None).unwrap();
+    open(&mut admin, "stolen", 32, None, Some("r1")).unwrap();
+    let change = Op::SetPassword { name: "ann".into(), password: "p2".into(), keep: Some("laptop".into()) };
+    admin.apply(&change, 40, None).unwrap();
+    assert_eq!(admin.sessions.keys().collect::<Vec<_>>(), ["laptop"]);
+    // set by another way in, such as a key: no session stays
+    admin.apply(&Op::SetPassword { name: "ann".into(), password: "p3".into(), keep: None }, 41, None).unwrap();
+    assert!(admin.sessions.is_empty());
+}

@@ -318,7 +318,7 @@ pub async fn password(State(api): State<Api>, caller: Caller, Json(body): Json<P
     valid_password(&body.password)?;
     let password = body.password.clone();
     let hashed = api.hashing(move || crypto::hash_password(&password)).await?;
-    api.submit(Op::SetPassword { name: caller.user.clone(), password: hashed }, caller.audit(&api, "user.password", &caller.user, "")).await?;
+    api.submit(Op::SetPassword { name: caller.user.clone(), password: hashed, keep: caller.session.clone() }, caller.audit(&api, "user.password", &caller.user, "")).await?;
     ok(json!({ "changed": true }))
 }
 
