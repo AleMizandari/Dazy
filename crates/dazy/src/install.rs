@@ -87,6 +87,7 @@ pub fn install(source: &Path) -> Result<(), String> {
     setup::folders()?;
     let release = Release::import(source)?;
     let first_configuration = setup::configuration(&release)?;
+    setup::complete_configuration()?;
     // The tuning unit, started with the proxy, runs it. An upgrade replaces it
     // only once the new release serves.
     if !Path::new(paths::CLI).exists() {
