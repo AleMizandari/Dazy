@@ -20,6 +20,7 @@ pub const SYSCTL: &str = "/etc/sysctl.d/90-dazy.conf";
 pub const SYSCTL_BEFORE: &str = "/var/lib/dazy/sysctl.before";
 pub const MODULES: &str = "/etc/modules-load.d/dazy.conf";
 pub const TMPFILES: &str = "/etc/tmpfiles.d/dazy.conf";
+pub const NEEDRESTART: &str = "/etc/needrestart/conf.d/dazy.conf";
 pub const PROXY_UNIT: &str = "/etc/systemd/system/dazy@.service";
 pub const TUNE_UNIT: &str = "/etc/systemd/system/dazy-tune.service";
 pub const AGENT_UNIT: &str = "/etc/systemd/system/dazy-agent.service";
