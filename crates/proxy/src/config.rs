@@ -261,6 +261,9 @@ pub struct ServerSection {
     pub pid_file: Option<String>,
     /// Where a new instance takes the listening sockets over from this one.
     pub upgrade_sock: Option<String>,
+    /// Where the shield keeps the usual load it has learned, so that a reload
+    /// or restart goes on from it instead of learning it again.
+    pub shield_state: Option<String>,
     pub error_log: Option<String>,
     /// Drop privileges to this user/group after binding (daemon mode only).
     pub user: Option<String>,
@@ -280,6 +283,7 @@ impl Default for ServerSection {
             graceful_shutdown_timeout_seconds: 10,
             pid_file: None,
             upgrade_sock: None,
+            shield_state: None,
             error_log: None,
             user: None,
             group: None,

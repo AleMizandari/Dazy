@@ -865,6 +865,16 @@ impl SiteHistory {
         }
     }
 
+    /// Hands the hour under way over as it stands, the minute under way with it.
+    fn hand_over_now(&mut self, cfg: &StatsConfig, site: &str, done: &mut Vec<HourDone>) {
+        self.hand_over(self.current.at / 60, cfg, site, done);
+        let at = self.current.at;
+        let minute = std::mem::replace(&mut self.current, Minute { at, ..Minute::default() });
+        self.hour.tally.merge(minute.tally.clone(), cfg.top);
+        self.hour.points.push(minute.point());
+        self.hand_over(u64::MAX, cfg, site, done);
+    }
+
     fn second(&mut self, now: u64, tally: Tally, cfg: &StatsConfig, site: &str, hours: &mut Vec<HourDone>) {
         let minute = now / 60;
         if minute != self.current.at {
@@ -1224,6 +1234,18 @@ impl Stats {
         }
     }
 
+    /// For a proxy that is stopping: the hours under way are handed over as
+    /// they stand, to be written with [`Stats::take_hours`]. The next instance
+    /// adds the rest of the hour to them.
+    pub fn finish(&self, now: u64) {
+        self.tick(now);
+        let mut history = lock(&self.history);
+        let history = &mut *history;
+        for (site, h) in history.sites.iter_mut() {
+            h.hand_over_now(&self.cfg, site, &mut history.hours);
+        }
+    }
+
     /// The hours that are over, for [`hours::write`].
     pub fn take_hours(&self) -> Vec<HourDone> {
         std::mem::take(&mut lock(&self.history).hours)
@@ -1285,7 +1307,8 @@ impl Stats {
             let hours = if range == Range::Day { 24 } else { 168 };
             let this_hour = now / 3600 * 3600;
             let from = this_hour - (hours - 1) * 3600;
-            let mut past = hours::read(&self.cfg, site, from, this_hour);
+            // with what an instance stopped within this hour wrote of it
+            let mut past = hours::read(&self.cfg, site, from, this_hour + 3600);
             past.sites.clear();
             report.merge(past, keep);
             report.from = from;
@@ -1293,7 +1316,7 @@ impl Stats {
             let key = site.unwrap_or(hours::ALL);
             report.previous = totals.get(key).cloned();
             if site.is_none() {
-                for (name, t) in hours::totals(&self.cfg, from, this_hour) {
+                for (name, t) in hours::totals(&self.cfg, from, this_hour + 3600) {
                     if name != hours::ALL && name != NETWORK {
                         report.sites.entry(name).or_default().add(&t);
                     }
