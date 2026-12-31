@@ -441,7 +441,8 @@ fn run(cli: Cli) -> Result<(), String> {
         None => Default::default(),
     };
     let reload_secs = cfg.rules.as_ref().map_or(2, |rc| rc.reload_secs);
-    if reload_secs > 0 && (cfg.rules.is_some() || cfg.shared.is_some()) {
+    let renewed = routes::certificate_files(Some(&cfg)).next().is_some();
+    if reload_secs > 0 && (cfg.rules.is_some() || cfg.shared.is_some() || renewed) {
         let reloader = routes::Reloader {
             config: cli.config.clone(),
             rules: cfg.rules.as_ref().map(|rc| rc.path.clone()),
@@ -452,6 +453,7 @@ fn run(cli: Cli) -> Result<(), String> {
             sensor_enabled: sensor.is_some(),
             fixed,
             seen,
+            local: std::fs::read_to_string(&cli.config).map_err(|e| format!("{}: {e}", cli.config))?,
         };
         server.add_service(background_service("reload", reloader));
     }

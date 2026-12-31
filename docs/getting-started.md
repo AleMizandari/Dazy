@@ -33,7 +33,8 @@ In `config/waf.yaml`, at least:
 - `listeners`: the addresses and ports to serve on;
 - TLS certificates for your domains, ECDSA (P-256) rather than RSA: a new
   connection costs the proxy about 2.5 times as much with RSA. certbot issues
-  ECDSA by default since 2.0 (`--key-type ecdsa`). Installed with `dazy`, a
+  ECDSA by default since 2.0 (`--key-type ecdsa`). A certificate renewed in
+  place is served within seconds, without a reload. Installed with `dazy`, a
   fleet obtains and renews them itself: `tls: { auto: true }`
   ([Fleet](fleet.md#automatic-certificates));
 - `waap.model`: `training/models/waap.data`, Dazy's own detection model.

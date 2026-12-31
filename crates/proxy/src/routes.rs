@@ -170,10 +170,20 @@ fn modified(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// When the rules file, the shared settings and the shared files last changed.
+/// When the rules file, the shared settings and the shared files last changed,
+/// then each certificate and key file the sites name.
 pub fn watched(rules: Option<&str>, cfg: Option<&Config>) -> Vec<Option<SystemTime>> {
     let shared = cfg.and_then(|c| c.shared.as_ref());
-    [rules, shared.map(|s| s.config.as_str()), shared.map(|s| s.files.as_str())].into_iter().map(|p| p.and_then(modified)).collect()
+    let fixed = [rules, shared.map(|s| s.config.as_str()), shared.map(|s| s.files.as_str())];
+    fixed.into_iter().map(|p| p.and_then(modified)).chain(certificate_files(cfg).map(modified)).collect()
+}
+
+/// The certificate and key files the sites and the dashboard name: what
+/// certbot and the like renew in place.
+pub fn certificate_files(cfg: Option<&Config>) -> impl Iterator<Item = &str> {
+    let sites = cfg.into_iter().flat_map(|c| c.sites.iter().filter_map(|s| s.tls.as_ref()));
+    let dashboard = cfg.and_then(|c| c.dashboard.as_ref()).map(|d| &d.tls);
+    sites.chain(dashboard).flat_map(|tls| [tls.cert.as_str(), tls.key.as_str()]).filter(|path| !path.is_empty() && !path.starts_with("file:"))
 }
 
 /// What the proxy reads while it runs: the rules file, the shared settings and
@@ -193,6 +203,8 @@ pub struct Reloader {
     /// `watched` as the process read its settings: a version written while it
     /// was starting is one it does not run yet.
     pub seen: Vec<Option<SystemTime>>,
+    /// This server's own settings file as the process read it.
+    pub local: String,
 }
 
 impl Reloader {
@@ -204,17 +216,30 @@ impl Reloader {
         Ok((without_sites(&text)? == self.fixed).then_some(cfg))
     }
 
-    fn reload(&self, sites_too: bool) -> Result<(), String> {
-        let routes = match sites_too {
-            false => None,
-            true => {
+    /// The settings this process runs, to take renewed certificates from: an
+    /// edit of the settings file waits for `dazy reload`.
+    fn running(&self) -> Result<Option<Config>, String> {
+        let running = Config::load_text(&self.config, &self.local, None)?;
+        if running.shared.is_some() {
+            return self.load();
+        }
+        Ok(Some(running))
+    }
+
+    fn reload(&self, sites_too: bool, certificates: bool) -> Result<(), String> {
+        let cfg = match (sites_too, certificates) {
+            (true, _) => {
                 let Some(cfg) = self.load()? else {
                     info!("the shared settings changed beyond the sites: the agent starts a new process for them");
                     return Ok(());
                 };
-                Some(Routes::build(&cfg, self.waap)?)
+                Some(cfg)
             }
+            // the sites as they run, with what their certificate files hold now
+            (false, true) => self.running()?,
+            (false, false) => None,
         };
+        let routes = cfg.as_ref().map(|cfg| Routes::build(cfg, self.waap)).transpose()?;
         let current = self.routes.load_full();
         let policy = Policy::load(self.rules.as_deref(), &routes.as_ref().unwrap_or(&current).made)?;
         if policy.uses_challenge() && !self.sensor_enabled {
@@ -224,7 +249,7 @@ impl Reloader {
             if let Some(waap) = self.waap {
                 waap.set_sites(routes.inspections.clone());
             }
-            info!("sites reloaded: {}", routes.named.len());
+            info!("sites and certificates reloaded: {}", routes.named.len());
             self.routes.store(Arc::new(routes));
         }
         info!("rules reloaded: {} active", policy.len());
@@ -242,15 +267,21 @@ impl BackgroundService for Reloader {
                 _ = tokio::time::sleep(self.interval) => {}
                 _ = shutdown.changed() => return,
             }
-            let cfg = Config::load(&self.config).ok();
+            // a settings file being edited still names the certificates that run
+            let cfg = Config::load(&self.config).ok().or_else(|| Config::load_text(&self.config, &self.local, None).ok());
             let now = watched(self.rules.as_deref(), cfg.as_ref());
             if now == seen {
                 continue;
             }
             // remembered either way: a broken file is reported once, not every tick
-            let sites_too = now[1..] != seen[1..];
+            let sites_too = now[1..3] != seen[1..3];
+            let certificates = now.len() != seen.len() || now[3..] != seen[3..];
+            let rules = now[0] != seen[0];
             seen = now;
-            if let Err(e) = self.reload(sites_too) {
+            if !rules && !sites_too && !certificates {
+                continue;
+            }
+            if let Err(e) = self.reload(sites_too, certificates) {
                 warn!("not reloaded, keeping what runs: {e}");
             }
         }
@@ -290,6 +321,21 @@ mod tests {
         std::fs::write(&c, cert.build().to_pem().unwrap()).unwrap();
         std::fs::write(&k, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         (c.display().to_string(), k.display().to_string())
+    }
+
+    #[test]
+    fn renewed_certificate_files_are_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = cert_files(dir.path(), "shop.test");
+        let cfg = config(&format!(
+            "  - {{ hosts: [shop.test], upstreams: [\"127.0.0.1:2\"], tls: {{ cert: {cert}, key: {key} }} }}\n  - {{ hosts: [auto.test], upstreams: [\"127.0.0.1:2\"], tls: {{ auto: true }} }}\n"
+        ));
+        assert_eq!(certificate_files(Some(&cfg)).collect::<Vec<_>>(), [cert.as_str(), key.as_str()]);
+        let before = watched(None, Some(&cfg));
+        std::thread::sleep(Duration::from_millis(20));
+        let (renewed, _) = cert_files(dir.path(), "shop.test");
+        assert_eq!(renewed, cert);
+        assert_ne!(watched(None, Some(&cfg)), before, "a renewal is seen");
     }
 
     #[test]
