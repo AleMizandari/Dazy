@@ -1,10 +1,10 @@
 //! Where cached objects are kept: memory in front of disk.
 //!
-//! A response fetched from the origin goes to disk when there is a disk tier,
-//! and to memory only when there is not. The first time it is asked for again
-//! it is read from disk and copied into memory, so memory holds what is asked
-//! for more than once, and a crawl through a site's files cannot push out what
-//! is popular.
+//! A response fetched from the origin goes to memory, and to disk the first
+//! time it is asked for again: what is asked for once, such as addresses made
+//! up to bust the cache, never costs a file. One too large for memory goes to
+//! disk at once. An object found on disk only (after a restart, or pushed out
+//! of memory) is copied back into memory when it is read.
 //!
 //! Both tiers have a size limit and make room with the clock algorithm: an
 //! object asked for since the hand last passed it gets another round, the
@@ -177,6 +177,11 @@ impl Storage for Store {
     async fn lookup(&'static self, key: &CacheKey, _trace: &SpanHandle) -> Result<Option<(CacheMeta, HitHandler)>> {
         let hash = key.combined_bin();
         if let Some(object) = self.memory.get(&hash) {
+            if let Some(disk) = &self.disk {
+                if !object.on_disk.swap(true, Ordering::Relaxed) {
+                    self.keep_on_disk(disk, hash, &object).await;
+                }
+            }
             let meta = CacheMeta::deserialize(&object.meta.0, &object.meta.1)?;
             let end = object.body.len();
             return Ok(Some((meta, Box::new(MemoryHit { body: object.body.clone(), start: 0, end, done: false }))));
@@ -184,26 +189,35 @@ impl Storage for Store {
         let Some(disk) = &self.disk else {
             return Ok(None);
         };
-        let Some((entry, meta, file)) = disk.open_object(&hash).await else {
+        let Some((entry, meta, mut file)) = disk.open_object(&hash).await else {
             return Ok(None);
         };
+        // A small object is copied into memory at once: a lookup that only wants
+        // its head (Pingora's first lookup of a varied object, which then finds
+        // another variant) would otherwise open its files again every time.
+        if entry.size as usize <= READ_PIECE {
+            let mut body = Vec::with_capacity(entry.size as usize);
+            file.read_to_end(&mut body).await.or_err(ErrorType::InternalError, "reading a cache file")?;
+            let body = Bytes::from(body);
+            if disk.current(&hash, entry.id) {
+                self.memory.insert(hash, entry.kept.clone(), meta.clone(), body.clone(), true);
+            }
+            let end = body.len();
+            return Ok(Some((CacheMeta::deserialize(&meta.0, &meta.1)?, Box::new(MemoryHit { body, start: 0, end, done: false }))));
+        }
         let promote = (entry.size as usize <= self.memory.max_object).then(|| Vec::with_capacity(entry.size as usize));
         let hit = DiskHit { store: self, hash, entry, meta: meta.clone(), file, pos: 0, end: None, seek_to: None, promote };
         Ok(Some((CacheMeta::deserialize(&meta.0, &meta.1)?, Box::new(hit))))
     }
 
     async fn get_miss_handler(&'static self, key: &CacheKey, meta: &CacheMeta, _trace: &SpanHandle) -> Result<MissHandler> {
-        let temp = match &self.disk {
-            Some(disk) => Some(disk.temp_file().await?),
-            None => None,
-        };
         Ok(Box::new(Miss {
             store: self,
             hash: key.combined_bin(),
             kept: Arc::new(Kept::new(key.primary_bin(), &String::from_utf8_lossy(key.primary_key()), meta)),
             meta: meta.serialize()?,
-            buffer: self.disk.is_none().then(Vec::new),
-            temp,
+            buffer: Some(Vec::new()),
+            temp: None,
             written: 0,
         }))
     }
@@ -236,6 +250,25 @@ impl Storage for Store {
     }
 }
 
+impl Store {
+    /// Writes an object so far kept in memory only to disk, now that it was
+    /// asked for again.
+    async fn keep_on_disk(&self, disk: &Disk, hash: Hash, object: &MemObject) {
+        let Ok((mut file, path)) = disk.temp_file().await else { return };
+        let written = file.write_all(&object.body).await.is_ok() && file.flush().await.is_ok();
+        drop(file);
+        let entry = DiskEntry { id: 0, size: (object.body.len() + object.meta.0.len() + object.meta.1.len()) as u64, kept: object.kept.clone() };
+        if !written || disk.insert(hash, entry, &object.meta, &path).await.is_err() {
+            let _ = tokio::fs::remove_file(&path).await;
+            return;
+        }
+        // a newer version came while this one was written
+        if self.memory.id(&hash).is_some_and(|id| id != object.id) {
+            disk.remove(&hash).await;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- memory
 
 struct MemObject {
@@ -246,6 +279,8 @@ struct MemObject {
     weight: usize,
     /// Asked for since the clock hand last passed.
     used: AtomicBool,
+    /// On disk too, or being written there.
+    on_disk: AtomicBool,
 }
 
 #[derive(Default)]
@@ -291,13 +326,17 @@ impl Memory {
         Some(object)
     }
 
-    fn insert(&self, hash: Hash, kept: Arc<Kept>, meta: Meta, body: Bytes) {
+    fn id(&self, hash: &Hash) -> Option<u64> {
+        self.shard(hash).objects.get(hash).map(|object| object.id)
+    }
+
+    fn insert(&self, hash: Hash, kept: Arc<Kept>, meta: Meta, body: Bytes, on_disk: bool) {
         let weight = body.len() + meta.0.len() + meta.1.len() + kept.weight() + OVERHEAD;
         if weight > self.max_object {
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let object = Arc::new(MemObject { id, meta, body, kept, weight, used: AtomicBool::new(false) });
+        let object = Arc::new(MemObject { id, meta, body, kept, weight, used: AtomicBool::new(false), on_disk: AtomicBool::new(on_disk) });
         {
             let mut shard = self.shard(&hash);
             if let Some(old) = shard.objects.insert(hash, object) {
@@ -373,6 +412,7 @@ impl Memory {
             kept,
             weight,
             used: AtomicBool::new(true),
+            on_disk: AtomicBool::new(old.on_disk.load(Ordering::Relaxed)),
         };
         shard.objects.insert(*hash, Arc::new(object));
         self.size.fetch_add(weight, Ordering::Relaxed);
@@ -610,9 +650,11 @@ impl Disk {
             }
             removed.is_some()
         };
-        let (meta, body) = self.paths(hash);
-        let _ = tokio::fs::remove_file(meta).await;
-        let _ = tokio::fs::remove_file(body).await;
+        if removed {
+            let (meta, body) = self.paths(hash);
+            let _ = tokio::fs::remove_file(meta).await;
+            let _ = tokio::fs::remove_file(body).await;
+        }
         removed
     }
 
@@ -739,7 +781,7 @@ impl HandleHit for DiskHit {
             // unless a newer version was written while this one was read
             let current = self.store.disk.as_ref().is_some_and(|disk| disk.current(&self.hash, self.entry.id));
             if let Some(body) = self.promote.take().filter(|_| current) {
-                self.store.memory.insert(self.hash, self.entry.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body));
+                self.store.memory.insert(self.hash, self.entry.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body), true);
             }
             return Ok(None);
         }
@@ -781,9 +823,9 @@ struct Miss {
     hash: Hash,
     kept: Arc<Kept>,
     meta: Meta,
-    /// The body, when it goes to memory (no disk tier).
+    /// The body, while it fits in memory.
     buffer: Option<Vec<u8>>,
-    /// The body's file while it is written, when it goes to disk.
+    /// The body's file, once it is too large for memory.
     temp: Option<(tokio::fs::File, PathBuf)>,
     written: u64,
 }
@@ -793,11 +835,20 @@ impl HandleMiss for Miss {
     async fn write_body(&mut self, data: Bytes, _eof: bool) -> Result<()> {
         self.written += data.len() as u64;
         if let Some(buffer) = &mut self.buffer {
-            if buffer.len() + data.len() > self.store.memory.max_object {
+            let room = self.store.memory.max_object.saturating_sub(self.meta.0.len() + self.meta.1.len() + self.kept.weight() + OVERHEAD);
+            if buffer.len() + data.len() <= room {
+                buffer.extend_from_slice(&data);
+                return Ok(());
+            }
+            let Some(disk) = &self.store.disk else {
                 self.buffer = None;
                 return Error::e_explain(ErrorType::InternalError, "object too large for the cache");
-            }
-            buffer.extend_from_slice(&data);
+            };
+            let (mut file, path) = disk.temp_file().await?;
+            let written = file.write_all(buffer).await;
+            self.buffer = None;
+            self.temp = Some((file, path));
+            written.or_err(ErrorType::InternalError, "writing a cache file")?;
         }
         if let Some((file, _)) = &mut self.temp {
             if self.store.disk.as_ref().is_some_and(|disk| self.written > disk.max_object) {
@@ -824,7 +875,11 @@ impl HandleMiss for Miss {
             self.store.memory.remove(&self.hash);
         }
         if let Some(body) = self.buffer.take() {
-            self.store.memory.insert(self.hash, self.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body));
+            // an older version on disk would come back once this one left memory
+            if let Some(disk) = &self.store.disk {
+                disk.remove(&self.hash).await;
+            }
+            self.store.memory.insert(self.hash, self.kept.clone(), std::mem::take(&mut self.meta), Bytes::from(body), false);
         }
         Ok(MissFinishType::Created(size))
     }
@@ -906,14 +961,15 @@ mod tests {
         let config = StoreConfig { memory_bytes: 1 << 20, max_memory_object: 1 << 16, disk: Some(root.clone()), disk_bytes: 1 << 20, max_disk_object: 1 << 19 };
         let store = leak(config.clone());
         put(store, "https://a/x.css", b"body { color: red }").await;
-        // first written to disk only
-        assert_eq!(store.usage().0 .0, 0);
-        assert_eq!(store.usage().1 .0, 1);
-        assert_eq!(get(store, "https://a/x.css").await.as_deref(), Some(&b"body { color: red }"[..]));
-        // read once from disk, now in memory too
+        // first kept in memory only
         assert_eq!(store.usage().0 .0, 1);
-        // a new version replaces the one copied into memory
+        assert_eq!(store.usage().1 .0, 0);
+        assert_eq!(get(store, "https://a/x.css").await.as_deref(), Some(&b"body { color: red }"[..]));
+        // asked for again: now on disk too
+        assert_eq!(store.usage().1 .0, 1);
+        // a new version replaces both copies
         put(store, "https://a/x.css", b"body { color: blue }").await;
+        assert_eq!(store.usage().1 .0, 0);
         assert_eq!(get(store, "https://a/x.css").await.as_deref(), Some(&b"body { color: blue }"[..]));
         // a new process finds it again
         let again = leak(config);
@@ -927,6 +983,34 @@ mod tests {
         again.purge_by(&Purge::Everything).await;
         assert_eq!(get(again, "https://b/z.css").await, None);
         assert_eq!(again.usage().1, (0, 0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn too_large_for_memory_goes_to_disk_at_once() {
+        let root = folder("large");
+        let store = leak(StoreConfig { memory_bytes: 1 << 20, max_memory_object: 1 << 16, disk: Some(root.clone()), disk_bytes: 1 << 20, max_disk_object: 1 << 19 });
+        let body = vec![7; 100_000];
+        put(store, "https://a/big.js", &body).await;
+        assert_eq!(store.usage().0 .0, 0);
+        assert_eq!(store.usage().1 .0, 1);
+        assert_eq!(get(store, "https://a/big.js").await, Some(body));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_small_object_looked_up_for_its_head_goes_to_memory() {
+        let root = folder("head");
+        let config = StoreConfig { memory_bytes: 1 << 20, max_memory_object: 1 << 16, disk: Some(root.clone()), disk_bytes: 1 << 20, max_disk_object: 1 << 19 };
+        let first = leak(config.clone());
+        put(first, "https://a/x.css", b"body { color: red }").await;
+        get(first, "https://a/x.css").await;
+        // on disk only; the body is never read, as when another variant is wanted
+        let store = leak(config);
+        assert_eq!(store.usage().0 .0, 0);
+        assert!(store.lookup(&CacheKey::new("https://a/x.css", ""), &span()).await.unwrap().is_some());
+        assert_eq!(store.usage().0 .0, 1);
+        assert_eq!(get(store, "https://a/x.css").await.as_deref(), Some(&b"body { color: red }"[..]));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -991,9 +1075,11 @@ mod tests {
         put_tagged(store, "https://shop.example/p/43", "product-43, catalog").await;
         put_tagged(store, "https://blog.example/post", "catalog").await;
         put_tagged(store, "http://shop.example/a.css", "").await;
-        // one copy in memory as well
-        get(store, "https://shop.example/p/42").await;
-        assert_eq!(store.usage().0 .0, 1);
+        // each asked for again, so on disk too
+        for url in ["https://shop.example/p/42", "https://shop.example/p/43", "https://blog.example/post", "http://shop.example/a.css"] {
+            get(store, url).await;
+        }
+        assert_eq!(store.usage().1 .0, 4);
 
         // tags come back with what is on disk
         let store = leak(config.clone());

@@ -144,6 +144,16 @@ pub fn vary_on_encoding(resp: &mut ResponseHeader) -> Result<()> {
 /// Brotli's window: 1 MB, as much as a page or bundle needs, without each
 /// response in flight holding more.
 const BROTLI_WINDOW: u32 = 20;
+/// The least window brotli has.
+const BROTLI_MIN_WINDOW: u32 = 10;
+
+/// A window as large as the body when its length is known: every encoder's
+/// memory is cleared before use, and a megabyte cleared for a 5 KB page cost
+/// more than compressing it.
+fn brotli_window(resp: &ResponseHeader) -> u32 {
+    let length = resp.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    length.map_or(BROTLI_WINDOW, |length| (u64::BITS - length.max(1).leading_zeros()).clamp(BROTLI_MIN_WINDOW, BROTLI_WINDOW))
+}
 
 /// What brotli's working memory kept for reuse may come to, per thread.
 const SPARE_BYTES: usize = 16 << 20;
@@ -219,7 +229,7 @@ impl Encoder {
             "br" => {
                 let level = if cached { settings.brotli_level_cached } else { settings.brotli_level };
                 let buffer = <Reuse as Allocator<u8>>::alloc_cell(&mut Reuse, 4096);
-                Inner::Brotli(Some(Box::new(BrotliWriter::new(Vec::new(), buffer, Reuse, level, BROTLI_WINDOW))))
+                Inner::Brotli(Some(Box::new(BrotliWriter::new(Vec::new(), buffer, Reuse, level, brotli_window(resp)))))
             }
             "gzip" => Inner::Gzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(settings.gzip_level))),
             _ => return Ok(None),
@@ -376,6 +386,22 @@ mod tests {
         let mut resp = response("text/css", Some(text.len()));
         assert!(Encoder::start(&mut resp, "", &settings, false).unwrap().is_none());
         assert!(resp.headers.get("content-encoding").is_none());
+    }
+
+    #[test]
+    fn the_brotli_window_fits_the_body_even_when_its_length_is_wrong() {
+        let window = |length: Option<usize>| brotli_window(&response("text/html", length));
+        assert_eq!((window(Some(0)), window(Some(5500)), window(Some(8192)), window(Some(50 << 20)), window(None)), (10, 13, 14, 20, 20));
+        let text = "<p>a page longer than its origin said</p>".repeat(500);
+        let mut resp = response("text/html", Some(100));
+        let mut encoder = Encoder::start(&mut resp, "br", &Compression::default(), false).unwrap().expect("an encoder");
+        let (mut body, mut end) = (Some(Bytes::from(text.clone())), None);
+        encoder.feed(&mut body, false).unwrap();
+        encoder.feed(&mut end, true).unwrap();
+        let out = [body.unwrap_or_default(), end.unwrap_or_default()].concat();
+        let mut plain = String::new();
+        brotli::Decompressor::new(out.as_slice(), 4096).read_to_string(&mut plain).unwrap();
+        assert_eq!(plain, text);
     }
 
     #[test]
