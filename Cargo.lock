@@ -5166,6 +5166,7 @@ dependencies = [
  "bytes",
  "flate2",
  "http",
+ "libc",
  "log",
  "pingora-cache",
  "pingora-error",
@@ -5190,6 +5191,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "waf-fleet",
+ "zstd",
 ]
 
 [[package]]
@@ -5350,6 +5352,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tikv-jemallocator",
+ "waf-rules",
 ]
 
 [[package]]

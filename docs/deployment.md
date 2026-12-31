@@ -4,7 +4,8 @@
 virtual machine, no containers. It checks the machine, tunes the kernel, keeps
 the proxy running, and upgrades it without dropping connections.
 
-It needs systemd and Linux 5.4 or later; it is tested on Debian 12.
+It needs systemd, Linux 5.4 or later and glibc 2.35 or later (Debian 12,
+Ubuntu 22.04, RHEL 10 and newer); it is tested on Debian 12 and Ubuntu 24.04.
 
 ## Install
 

@@ -668,7 +668,13 @@ impl Config {
 
     /// Loads `path`, with the shared settings from `shared` instead of where it says.
     pub fn load_with(path: &str, shared: Option<&SharedConfig>) -> Result<Self, String> {
-        let mut doc = read_mapping(path)?;
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        Self::load_text(path, &raw, shared)
+    }
+
+    /// The settings `raw` holds, as if read from `path`.
+    pub fn load_text(path: &str, raw: &str, shared: Option<&SharedConfig>) -> Result<Self, String> {
+        let mut doc = mapping(path, raw)?;
         let named = match doc.get("shared") {
             Some(value) => Some(serde_yaml::from_value::<SharedConfig>(value.clone()).map_err(|e| format!("{path}: shared: {e}"))?),
             None => None,
@@ -822,7 +828,11 @@ impl Config {
 
 fn read_mapping(path: &str) -> Result<serde_yaml::Mapping, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    match serde_yaml::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))? {
+    mapping(path, &raw)
+}
+
+fn mapping(path: &str, raw: &str) -> Result<serde_yaml::Mapping, String> {
+    match serde_yaml::from_str(raw).map_err(|e| format!("parse {path}: {e}"))? {
         serde_yaml::Value::Mapping(map) => Ok(map),
         serde_yaml::Value::Null => Ok(Default::default()),
         _ => Err(format!("{path}: not a mapping of settings")),

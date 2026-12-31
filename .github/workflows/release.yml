@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake clang
-      - run: cargo build --release -p waf-proxy -p dazy
+      - run: cargo build --release --locked -p waf-proxy -p dazy -p waf-events
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: cd sensor && npm ci && npm run build

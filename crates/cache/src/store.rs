@@ -494,11 +494,23 @@ struct Disk {
     next_id: AtomicU64,
 }
 
+/// Whether the process `pid` still runs.
+fn running(pid: i32) -> bool {
+    // Safety: signal 0 only asks whether the process exists.
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 impl Disk {
     fn open(root: &Path, capacity: u64, max_object: u64) -> std::result::Result<Self, String> {
         let temp = root.join("tmp");
-        // what was being written when the process stopped is no object
-        let _ = std::fs::remove_dir_all(&temp);
+        // What a stopped process was writing is no object. A reload starts
+        // this one while the one before still writes here: its files stay.
+        for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
+            let writer = entry.file_name().to_str().and_then(|name| name.split('-').next()?.parse::<i32>().ok());
+            if !writer.is_some_and(running) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         std::fs::create_dir_all(&temp).map_err(|e| format!("cache folder {}: {e}", temp.display()))?;
         let disk = Self { root: root.to_path_buf(), capacity, max_object, index: Mutex::default(), next_id: AtomicU64::new(1) };
         disk.load()?;
@@ -953,6 +965,21 @@ mod tests {
         assert!(bytes <= 64 * 1024, "{bytes}");
         assert!(get(store, "https://a/1").await.is_some());
         assert!(get(store, "https://a/fill/0").await.is_none());
+    }
+
+    #[test]
+    fn opening_keeps_what_a_running_process_writes() {
+        let root = folder("temp");
+        let temp = root.join("tmp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let (ours, stopped) = (temp.join(format!("{}-1.part", std::process::id())), temp.join(format!("{}-1.part", i32::MAX)));
+        for file in [&ours, &stopped] {
+            std::fs::write(file, b"half").unwrap();
+        }
+        Disk::open(&root, 1 << 20, 1 << 19).unwrap();
+        assert!(ours.exists(), "the instance a reload replaces is still writing it");
+        assert!(!stopped.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

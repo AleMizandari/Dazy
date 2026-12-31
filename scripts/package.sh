@@ -4,7 +4,7 @@ set -eu
 build=$1
 out=$2
 mkdir -p "$out/model"
-cp "$build/waf-proxy" "$build/dazy" LICENSE NOTICE "$out/"
+cp "$build/waf-proxy" "$build/dazy" "$build/waf-events" LICENSE NOTICE "$out/"
 cp training/models/waap.data training/models/waap-trees.json "$out/model/"
 # the browser sensor and the dashboard's pages, when built
 # (cd sensor && npm ci && npm run build; the same in dashboard)

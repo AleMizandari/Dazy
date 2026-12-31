@@ -2151,7 +2151,11 @@ impl ProxyHttp for WafProxy {
             let encoding = waf_cache::compress::upstream_encoding(waf_cache::policy::encoding(session.req_header()));
             upstream_request.insert_header(http::header::ACCEPT_ENCODING, encoding)?;
         }
-        // what would change the answer without being part of its key
+        for name in waf_cache::policy::REWRITING_HEADERS {
+            upstream_request.remove_header(*name);
+        }
+        // what would change the answer without being part of its key; an API
+        // client may need it on what is not cached
         if session.cache.enabled() {
             for name in waf_cache::policy::UNKEYED_HEADERS {
                 upstream_request.remove_header(*name);

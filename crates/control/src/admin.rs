@@ -230,7 +230,14 @@ pub enum Op {
     Activate { name: String, invite_hash: String, password: String, totp: Option<String>, passkey: Option<Passkey>, recovery: Vec<String> },
     RemoveUser { name: String },
     SetRole { name: String, role: Role },
-    SetPassword { name: String, password: String },
+    /// Signs the user out everywhere but in the session `keep`, the one the
+    /// change was made from.
+    SetPassword {
+        name: String,
+        password: String,
+        #[serde(default)]
+        keep: Option<String>,
+    },
     SetTotp { name: String, totp: Option<String> },
     AddPasskey { name: String, passkey: Passkey },
     RemovePasskey { name: String, id: String },
@@ -388,8 +395,9 @@ impl Admin {
                 }
                 Ok(())
             }
-            Op::SetPassword { name, password } => {
+            Op::SetPassword { name, password, keep } => {
                 self.user_mut(name)?.password = password.clone();
+                self.sessions.retain(|id, s| s.user != *name || keep.as_ref() == Some(id));
                 Ok(())
             }
             Op::SetTotp { name, totp } => {

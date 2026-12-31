@@ -82,6 +82,17 @@ pub fn is_gzipped(stream: &[u8]) -> bool {
     stream.len() >= 2 && stream[0] == 0x1f && stream[1] == 0x8b
 }
 
+/// The value starts like gzip, or like zlib, the wrapper `Content-Encoding:
+/// deflate` is sent in. Some text starts like zlib too: what does not unpack
+/// is read as it is.
+pub fn may_be_compressed(stream: &[u8]) -> bool {
+    match stream {
+        [0x1f, 0x8b, ..] => true,
+        [first, second, ..] => first & 0x0f == 8 && first >> 4 <= 7 && (u16::from(*first) << 8 | u16::from(*second)).is_multiple_of(31),
+        _ => false,
+    }
+}
+
 /// `text` is what follows a `<`. True when it is the name of an HTML tag
 /// followed by white space, `>` or `/`.
 pub fn starts_with_html_tag_name(text: &[u8]) -> bool {

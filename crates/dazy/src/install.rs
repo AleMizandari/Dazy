@@ -65,12 +65,18 @@ fn kept() -> Vec<Release> {
     links.filter_map(|link| Release::linked(&link)).collect()
 }
 
-/// Replaces the program in one step: it may be the one running.
+/// Replaces the programs in one step each: one may be running.
 fn install_cli(release: &Release) -> Result<(), String> {
-    let fresh = format!("{}.new", paths::CLI);
-    fs::copy(release.dir().join("dazy"), &fresh)
-        .and_then(|_| fs::rename(&fresh, paths::CLI))
-        .map_err(|e| format!("{}: {e}", paths::CLI))
+    for (name, path) in [("dazy", paths::CLI), ("waf-events", paths::EVENTS_CLI)] {
+        let program = release.dir().join(name);
+        // releases before 0.4.1 have no waf-events
+        if name != "dazy" && !program.exists() {
+            continue;
+        }
+        let fresh = format!("{path}.new");
+        fs::copy(program, &fresh).and_then(|_| fs::rename(&fresh, path)).map_err(|e| format!("{path}: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn install(source: &Path) -> Result<(), String> {
@@ -129,7 +135,7 @@ pub fn uninstall(purge: bool) -> Result<(), String> {
     crate::fleet::leave_quietly();
     service::remove_units()?;
     tune::undo()?;
-    let mut removed = vec![paths::ROOT, paths::CLI, paths::RUN, crate::fleet::DIR, paths::CONTROL, paths::SHARED];
+    let mut removed = vec![paths::ROOT, paths::CLI, paths::EVENTS_CLI, paths::RUN, crate::fleet::DIR, paths::CONTROL, paths::SHARED];
     if purge {
         removed.extend([paths::ETC, paths::STATE, paths::CACHE]);
     }

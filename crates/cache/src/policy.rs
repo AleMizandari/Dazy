@@ -210,7 +210,13 @@ const STATIC_TYPES: &[(&[&str], &[&str])] = &[
 /// Headers that would change what the origin answers but are not part of the
 /// key: a cached answer to a request that carried one would be served to
 /// everyone (cache poisoning). They are taken off requests that may be cached.
-pub const UNKEYED_HEADERS: &[&str] = &["x-forwarded-host", "x-forwarded-server", "x-host", "x-original-url", "x-rewrite-url", "x-http-method-override", "x-method-override", "forwarded",
+pub const UNKEYED_HEADERS: &[&str] = &["x-http-method-override", "x-method-override"];
+
+/// Headers by which a client would tell the origin another path, host or
+/// scheme than the one the proxy checked: rules and inspection would judge one
+/// request and the origin serve another. Only the proxy may say these, so they
+/// are taken off every request.
+pub const REWRITING_HEADERS: &[&str] = &["x-forwarded-host", "x-forwarded-server", "x-host", "x-original-url", "x-rewrite-url", "forwarded",
     // what makes an origin answer with a redirect to another scheme, port or folder
     "x-forwarded-scheme", "x-forwarded-ssl", "x-forwarded-port", "x-forwarded-prefix", "x-forwarded-path", "x-original-host", "x-url-scheme", "front-end-https",
 ];
