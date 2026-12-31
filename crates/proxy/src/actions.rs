@@ -6,13 +6,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use waf_ratelimit::{Limit, RateLimiter};
-use waf_rules::{Facts, RuleFile, RuleSet, RuleSource};
+use waf_rules::{Facts, Flow, RuleFile, RuleSet, RuleSource, Stage};
 use waf_security::challenge::Mode;
 
 pub enum Action {
     /// Refuse the request. Later rules are not checked.
     Block(Block),
-    /// Let the request through and skip the remaining rules.
+    /// Let the request through and skip the remaining rules. With `skip` it is
+    /// an exception instead: decided before anything else (see [`Rules::exceptions`]).
     Allow,
     /// Write a log line and carry on.
     Log,
@@ -33,7 +34,7 @@ fn params_schema<T: schemars::JsonSchema>() -> serde_json::Value {
 pub fn catalogue() -> serde_json::Value {
     serde_json::json!([
         { "name": "block", "doc": "Refuse the request. Later rules are not checked.", "params": params_schema::<BlockParams>() },
-        { "name": "allow", "doc": "Let the request through and skip the remaining rules.", "params": null },
+        { "name": "allow", "doc": "Let the request through and skip the remaining rules; with `skip`, whatever else would stop it, decided before all other rules.", "params": params_schema::<AllowParams>() },
         { "name": "log", "doc": "Record the match and carry on.", "params": null },
         { "name": "rate_limit", "doc": "Count the request; refuse it if its counter is over the limit.", "params": params_schema::<RateLimitParams>() },
         { "name": "challenge", "doc": "Make the browser pass a check first. Once it has, later rules carry on.", "params": params_schema::<ChallengeParams>() },
@@ -45,7 +46,7 @@ impl Action {
     fn compile(name: &str, params: &serde_yaml::Value) -> Result<Self, String> {
         match name {
             "block" => Block::from_params(params).map(Action::Block),
-            "allow" => no_params(name, params).map(|_| Action::Allow),
+            "allow" => Skip::from_params(params).map(|_| Action::Allow),
             "log" => no_params(name, params).map(|_| Action::Log),
             "rate_limit" => RateLimit::from_params(params).map(Action::RateLimit),
             "challenge" => challenge_mode(params).map(Action::Challenge),
@@ -59,6 +60,49 @@ impl Action {
 fn no_params(action: &str, params: &serde_yaml::Value) -> Result<(), String> {
     let empty = params.is_null() || params.as_mapping().is_some_and(|m| m.is_empty());
     empty.then_some(()).ok_or_else(|| format!("{action} takes no params"))
+}
+
+#[derive(Deserialize, Default, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct AllowParams {
+    /// What the request is spared, wherever the rule stands: `shield` (limits, bans and
+    /// challenges against floods), `rules` (every rule that would block, challenge or limit
+    /// it, those of all sites too) and `inspection`. Left out: the rules after this one, and
+    /// inspection.
+    skip: Option<Vec<Skippable>>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Skippable {
+    Shield,
+    Rules,
+    Inspection,
+}
+
+/// What an exception spares a request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Skip {
+    pub shield: bool,
+    pub rules: bool,
+    pub inspection: bool,
+}
+
+impl Skip {
+    /// `None` for an `allow` that is no exception, but acts in its place among the rules.
+    fn from_params(params: &serde_yaml::Value) -> Result<Option<Self>, String> {
+        let p: AllowParams = if params.is_null() { AllowParams::default() } else { serde_yaml::from_value(params.clone()).map_err(|e| format!("allow params: {e}"))? };
+        let Some(skip) = p.skip else { return Ok(None) };
+        if skip.is_empty() {
+            return Err("allow: `skip` names nothing (use shield, rules, inspection)".into());
+        }
+        let has = |what| skip.contains(&what);
+        Ok(Some(Self { shield: has(Skippable::Shield), rules: has(Skippable::Rules), inspection: has(Skippable::Inspection) }))
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self { shield: self.shield || other.shield, rules: self.rules || other.rules, inspection: self.inspection || other.inspection }
+    }
 }
 
 #[derive(Deserialize, Default, schemars::JsonSchema)]
@@ -165,15 +209,74 @@ pub struct Rules {
     /// What each rule's rate-limit counters are kept under: a site's own
     /// rules count apart from another site's of the same id.
     pub counters: Vec<String>,
+    pub exceptions: Exceptions,
+}
+
+/// The `allow` rules with a `skip`: decided before the shield and before every
+/// other rule, whatever their place, so that nothing stops a request first.
+pub struct Exceptions {
+    rules: RuleSet,
+    /// Parallel to `rules.rules()`.
+    skips: Vec<Skip>,
+}
+
+impl Exceptions {
+    fn compile(sources: Vec<RuleSource>) -> Result<Self, String> {
+        let rules = RuleSet::compile(sources)?;
+        let mut skips = Vec::new();
+        for rule in rules.rules() {
+            let err = |e: &str| format!("rule '{}': {e}", rule.id);
+            if rule.needs == Stage::Inspection {
+                return Err(err("allow with `skip` is decided before content inspection, so it cannot ask about waf.*"));
+            }
+            skips.push(Skip::from_params(&rule.params).map_err(|e| err(&e))?.unwrap_or_default());
+        }
+        Ok(Self { rules, skips })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Whether some of them wait for the client to be judged.
+    pub fn need_verdict(&self) -> bool {
+        self.rules.rules().iter().any(|r| r.needs == Stage::Verdict)
+    }
+
+    /// What the request is spared, by all that match; each one's id goes to `matched`.
+    pub fn of(&self, facts: &Facts<'_>, mut matched: impl FnMut(&str)) -> Skip {
+        let mut skip = Skip::default();
+        self.rules.evaluate(facts, |index, rule| {
+            matched(&rule.id);
+            skip = skip.and(self.skips[index]);
+            Flow::Continue
+        });
+        skip
+    }
+
+    /// Whether a handshake must go on, since the request behind it is or may
+    /// be one that is let past the shield.
+    pub fn spare_handshake(&self, facts: &Facts<'_>) -> bool {
+        let past_shield = || self.rules.rules().iter().zip(&self.skips).filter(|(_, skip)| skip.shield);
+        past_shield().any(|(rule, _)| rule.needs > Stage::Handshake) || (past_shield().next().is_some() && self.of(facts, |_| ()).shield)
+    }
 }
 
 impl Rules {
     fn compile(sources: Vec<(RuleSource, String)>) -> Result<Self, String> {
         let counters_of: std::collections::HashMap<String, String> = sources.iter().map(|(r, counter)| (r.id.clone(), counter.clone())).collect();
-        let rules = RuleSet::compile(sources.into_iter().map(|(r, _)| r))?;
+        if counters_of.len() < sources.len() {
+            let mut seen = std::collections::HashSet::new();
+            let twice = sources.iter().find(|(r, _)| !seen.insert(&r.id)).map_or("", |(r, _)| &r.id);
+            return Err(format!("rule id '{twice}' is used more than once"));
+        }
+        let is_exception = |r: &RuleSource| r.action == "allow" && r.params.get("skip").is_some();
+        let (exceptions, others): (Vec<_>, Vec<_>) = sources.into_iter().map(|(r, _)| r).partition(is_exception);
+        let exceptions = Exceptions::compile(exceptions)?;
+        let rules = RuleSet::compile(others)?;
         let actions = rules.rules().iter().map(|rule| Action::compile(&rule.action, &rule.params).map_err(|e| format!("rule '{}': {e}", rule.id))).collect::<Result<_, _>>()?;
         let counters = rules.rules().iter().map(|rule| counters_of[&rule.id].clone()).collect();
-        Ok(Self { rules, actions, counters })
+        Ok(Self { rules, actions, counters, exceptions })
     }
 }
 
@@ -231,7 +334,7 @@ impl Policy {
 
     /// Rules in force, across all sites, each counted once.
     pub fn len(&self) -> usize {
-        std::iter::once(&self.all).chain(self.sites.values()).flat_map(|r| r.rules.rules()).map(|r| &r.id).collect::<std::collections::HashSet<_>>().len()
+        std::iter::once(&self.all).chain(self.sites.values()).flat_map(|r| r.rules.rules().iter().chain(r.exceptions.rules.rules())).map(|r| &r.id).collect::<std::collections::HashSet<_>>().len()
     }
 }
 
@@ -499,6 +602,52 @@ mod tests {
         assert!(Policy::compile(wrong, &sites).err().unwrap().contains("rate_limits take rate_limit"));
         let twice = parse("rules: [{ id: x, expression: ssl, action: log }]\nsites:\n  a.test:\n    custom: [{ id: x, expression: ssl, action: log }]\n");
         assert!(Policy::compile(twice, &sites).err().unwrap().contains("more than once"));
+    }
+
+    #[test]
+    fn an_allow_with_skip_is_decided_first_wherever_it_stands() {
+        let compile = |rules: &str| Rules::compile(RuleFile::parse(rules).unwrap().rules.into_iter().map(|r| (r.clone(), r.id)).collect());
+        let rules = compile(
+            r#"rules:
+  - { id: block, expression: ssl, action: block }
+  - { id: in-place, expression: ssl, action: allow }
+  - { id: scanner, expression: 'tls.ja4 eq "ours"', action: allow, params: { skip: [shield, rules] } }
+  - { id: uploads, expression: 'http.host eq "up.test"', action: allow, params: { skip: [inspection] } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(rules.rules.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["block", "in-place"]);
+        let of = |host, ja4| {
+            let mut ids = Vec::new();
+            let skip = rules.exceptions.of(&Facts::of_handshake(host, "", ja4, None), |id| ids.push(id.to_string()));
+            (skip, ids.join(","))
+        };
+        assert_eq!(of("a.test", "theirs"), (Skip::default(), String::new()));
+        assert_eq!(of("a.test", "ours"), (Skip { shield: true, rules: true, inspection: false }, "scanner".into()));
+        assert_eq!(of("up.test", "ours"), (Skip { shield: true, rules: true, inspection: true }, "scanner,uploads".into()));
+
+        for bad in ["{ skip: [] }", "{ skip: [firewall] }", "{ skpi: [rules] }"] {
+            assert!(compile(&format!("rules: [{{ id: x, expression: ssl, action: allow, params: {bad} }}]")).is_err(), "{bad}");
+        }
+        let late = compile("rules: [{ id: x, expression: 'waf.score lt 5', action: allow, params: { skip: [rules] } }]");
+        assert!(late.err().unwrap().contains("before content inspection"));
+        let twice = "rules: [{ id: x, expression: ssl, action: block }, { id: x, expression: ssl, action: allow, params: { skip: [rules] } }]";
+        assert!(compile(twice).err().unwrap().contains("more than once"));
+    }
+
+    #[test]
+    fn a_handshake_goes_on_when_its_request_may_be_let_past_the_shield() {
+        let spared = |expression: &str, skip: &str, ja4| {
+            let rule = format!("rules: [{{ id: x, expression: '{expression}', action: allow, params: {{ skip: [{skip}] }} }}]");
+            let rules = Policy::compile(RuleFile::parse(&rule).unwrap(), &[]).unwrap();
+            rules.all.exceptions.spare_handshake(&Facts::of_handshake("a.test", "", ja4, None))
+        };
+        assert!(spared(r#"tls.ja4 eq "ours""#, "shield", "ours"));
+        assert!(!spared(r#"tls.ja4 eq "ours""#, "shield", "theirs"));
+        assert!(!spared(r#"tls.ja4 eq "ours""#, "rules", "ours"));
+        // not known until the request is here
+        assert!(spared(r#"http.request.uri.path eq "/hook""#, "shield", "theirs"));
+        assert!(!spared(r#"http.request.uri.path eq "/hook""#, "rules", "theirs"));
     }
 
     #[test]

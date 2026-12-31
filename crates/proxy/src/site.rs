@@ -244,6 +244,9 @@ fn country(code: &str) -> Result<String, String> {
     }
 }
 
+/// The block list's rule, which no exception of the rules lifts.
+pub const BLOCK_LIST: &str = "site.access.block";
+
 impl MadeRules {
     /// Every value goes into an expression only once it is known to be what it
     /// should: an address, a country code, a category from the list.
@@ -251,6 +254,7 @@ impl MadeRules {
         let mut made = Self::default();
         let rule = |id: &str, expression: String, response: Response| {
             let (action, params) = match response {
+                Response::Allow if id == "access.allow" => ("allow", serde_yaml::from_str("skip: [shield, rules, inspection]").expect("plain")),
                 Response::Allow => ("allow", serde_yaml::Value::Null),
                 Response::Log => ("log", serde_yaml::Value::Null),
                 Response::Block => ("block", serde_yaml::Value::Null),
@@ -281,11 +285,12 @@ impl MadeRules {
                     .map(|e| network(e.ip()))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("access: {e}"))?;
-                made.first.push(rule(
-                    id,
-                    format!("ip.src in {{{}}}", networks.join(" ")),
-                    response,
-                ));
+                let mut expression = format!("ip.src in {{{}}}", networks.join(" "));
+                // exceptions do not lift this block, so the allow list says so itself
+                if let (Response::Block, Some(allow)) = (response, made.first.first()) {
+                    expression = format!("{expression} and not {}", allow.expression);
+                }
+                made.first.push(rule(id, expression, response));
             }
         }
 
@@ -424,6 +429,7 @@ mod tests {
             "ip.src in {10.0.0.0/8 192.0.2.10}"
         );
         assert_eq!(made.first[1].action, "block");
+        assert_eq!(made.first[1].expression, "ip.src in {2001:db8::/32} and not ip.src in {10.0.0.0/8 192.0.2.10}");
         let ids: Vec<&str> = made.last.iter().map(|r| r.id.as_str()).collect();
         assert!(
             ids.contains(&"site.bots.category") && ids.contains(&"site.bots.category.2"),

@@ -169,6 +169,9 @@ impl Decision {
     }
 }
 
+/// Addresses whose requests a rule lets past the shield, tracked for their one limit.
+const EXCEPTED_TRACKED: usize = 50_000;
+
 /// What the shield needs to know about a request.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
@@ -194,6 +197,9 @@ pub struct Request<'a> {
     /// challenge, so an attack alone does not refuse them: the tightened limits,
     /// the heavy hitters' throttling and bans hold for them as for anyone.
     pub api: bool,
+    /// A rule lets it past the shield: no limit, ban or attack holds for it, and it
+    /// counts towards none, save for `requests.excepted_per_ip`.
+    pub excepted: bool,
 }
 
 /// A TLS handshake, as far as the shield cares, when its ClientHello arrives.
@@ -556,6 +562,8 @@ pub struct Shield {
     paths: Cache<u64, Arc<PathMisses>>,
     /// Handshakes per TLS fingerprint known not to be a browser.
     fingerprints: Cache<u64, Arc<Bucket>>,
+    /// Requests let past the shield by a rule, per address.
+    excepted: Cache<u128, Arc<Bucket>>,
     /// Randomly seeded, so clients cannot make their values collide on purpose.
     hasher: RandomState,
     clock: Mutex<Clock>,
@@ -601,6 +609,7 @@ impl Shield {
             any_attack: AtomicBool::new(false),
             paths: Cache::new(cap.paths),
             fingerprints: Cache::new(cap.fingerprints.max(1)),
+            excepted: Cache::new(EXCEPTED_TRACKED),
             hasher: RandomState::new(),
             clock: Mutex::new(Clock {
                 last_ms: 0,
@@ -736,6 +745,15 @@ impl Shield {
         }
         let net = self.prefixes.network(addr);
         let addr = net::client(addr);
+        if req.excepted {
+            let rate = &self.cfg.requests.excepted_per_ip;
+            let fresh = || Ok::<_, std::convert::Infallible>(Arc::<Bucket>::default());
+            let Ok(bucket) = self.excepted.get_or_insert_with(&addr, fresh);
+            return match bucket.take(now_ms, rate.per_sec, rate.burst, 1.0) {
+                Ok(_) => Decision::Allow,
+                Err(retry_after) => Decision::Throttle { retry_after, reason: Reason::IpRate },
+            };
+        }
 
         let sites = self.sites.load();
         let added;

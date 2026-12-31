@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+form_urlencoded = "1"
 schemars = "1"
 http = "1"
 serde = { version = "1", features = ["derive"] }

@@ -207,6 +207,7 @@ shield:
   requests:
     per_ip: { per_sec: 50, burst: 250 }  # over this: 429, and repeated offences ban
     per_network: { per_sec: 500, burst: 2500 }
+    excepted_per_ip: { per_sec: 1000, burst: 5000 }  # requests a rule lets past the shield (allow with skip)
   bans: { strikes: 5, strike_window_secs: 60, base_secs: 60, max_secs: 21600 }
                                       # a strike is a second in which the address went over a
                                       # limit, held a request body back, or opened a connection

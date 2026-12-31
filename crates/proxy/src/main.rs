@@ -346,6 +346,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     info!("rules: {} active", policy.len());
     let policy = Arc::new(arc_swap::ArcSwap::from_pointee(policy));
+    let handshake_policy = policy.clone();
 
     let opt = Opt {
         upgrade: cli.upgrade,
@@ -504,7 +505,7 @@ fn run(cli: Cli) -> Result<(), String> {
     for addr in &cfg.listeners.http {
         service.endpoints().add_listener(ListenerConfig::tcp(addr).tcp_socket_options(sock_opt.clone()).l4_buffer(read_buffer()));
     }
-    let guard = |private| tls::HandshakeGuard { shield: shield.clone(), routes: routes.clone(), private, stats: stats.clone() };
+    let guard = |private| tls::HandshakeGuard { shield: shield.clone(), routes: routes.clone(), policy: handshake_policy.clone(), private, stats: stats.clone() };
     for addr in &cfg.listeners.https {
         let mut settings = TlsSettings::with_callbacks(Box::new(tls::SniResolver { routes: routes.clone(), private: false }))
             .map_err(|e| format!("tls setup: {e}"))?;

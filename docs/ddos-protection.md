@@ -30,7 +30,8 @@ off. Every field is explained in `config/waf.example.yaml` and
   never does count against the address too.
 - **IPv6** clients count per /64, whatever address in their block they take.
 - `allow` lists networks that are never limited: your monitoring, your own
-  services.
+  services. For anything but an address (a fingerprint, a header, a path), or
+  for one site only, use a rule: see [Exceptions](rules.md#exceptions).
 
 ## Under attack
 

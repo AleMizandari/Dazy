@@ -5269,6 +5269,7 @@ dependencies = [
 name = "waf-rules"
 version = "0.4.0"
 dependencies = [
+ "form_urlencoded",
  "http",
  "schemars 1.2.3",
  "serde",

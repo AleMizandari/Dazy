@@ -204,6 +204,9 @@ pub struct RequestConfig {
     /// usually cost the backend more, and floods of POSTs to search or login forms are
     /// the cheapest way to hurt it.
     pub unsafe_method_cost: u32,
+    /// Requests per address that a rule lets past the shield. All that is left to hold
+    /// back someone who copies what the rule asks for; going over it is never a strike.
+    pub excepted_per_ip: Rate,
 }
 
 impl Default for RequestConfig {
@@ -212,6 +215,7 @@ impl Default for RequestConfig {
             per_ip: Rate::new(50.0, 250.0),
             per_network: Rate::new(500.0, 2500.0),
             unsafe_method_cost: 2,
+            excepted_per_ip: Rate::new(1000.0, 5000.0),
         }
     }
 }
@@ -444,6 +448,7 @@ impl ShieldConfig {
         let r = &self.requests;
         r.per_ip.validate("requests.per_ip")?;
         r.per_network.validate("requests.per_network")?;
+        r.excepted_per_ip.validate("requests.excepted_per_ip")?;
         if r.unsafe_method_cost == 0 || r.unsafe_method_cost > 1000 {
             return Err("requests.unsafe_method_cost must be within 1..=1000".into());
         }

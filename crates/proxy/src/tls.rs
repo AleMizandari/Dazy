@@ -1,7 +1,9 @@
 //! Downstream TLS: certificates are picked per connection from the ClientHello SNI.
 
+use crate::actions::Policy;
 use crate::handshakes::{ended_by, Ending};
 use crate::hostmap::HostMap;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use boring::ssl::{Ssl3AlertLevel, SslAlert, SslInfoCallbackMode, SslInfoCallbackValue};
 use log::{debug, error, warn};
@@ -151,6 +153,7 @@ pub struct HandshakeGuard {
     pub shield: Option<Arc<Shield>>,
     /// Site name by host, for the SNI.
     pub routes: crate::routes::Live,
+    pub policy: Arc<ArcSwap<Policy>>,
     /// As in [`SniResolver`].
     pub private: bool,
     pub stats: Option<Arc<Stats>>,
@@ -180,7 +183,11 @@ impl HandshakeGuard {
                 browser: ja4db::db().browser_like(&info.ja4),
                 tool: info.known.is_some_and(|known| known.kind != Kind::Browser),
             };
-            if let Decision::Drop { reason } = shield.check_handshake(&handshake, Instant::now()) {
+            let refused = match shield.check_handshake(&handshake, Instant::now()) {
+                Decision::Drop { reason } if !self.excepted(site, sni, &info) => Some(reason),
+                _ => None,
+            };
+            if let Some(reason) = refused {
                 debug!("handshake refused ({}): ja4={} sni={}", reason.as_str(), info.ja4, sni.unwrap_or("-"));
                 if let Some(stats) = &self.stats {
                     stats.handshake(site.unwrap_or(""), Some(reason.as_str()));
@@ -193,6 +200,15 @@ impl HandshakeGuard {
         }
         hello.ssl_mut().set_ex_data(*INFO_INDEX, Arc::new(Connection::new(info)));
         Ok(())
+    }
+
+    /// A rule lets what this client sends past the shield, or may.
+    fn excepted(&self, site: Option<&str>, sni: Option<&str>, info: &ClientInfo) -> bool {
+        let policy = self.policy.load();
+        let exceptions = &policy.of(site).exceptions;
+        let host = waf_rules::normal::host(sni.unwrap_or(""));
+        let client = info.known.map(|known| (known.kind.name(), &*known.name));
+        !exceptions.is_empty() && exceptions.spare_handshake(&waf_rules::Facts::of_handshake(&host, &info.ja3, &info.ja4, client))
     }
 }
 

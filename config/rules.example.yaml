@@ -38,6 +38,8 @@
 #   raw.http.request.uri  raw.http.request.uri.path      as the client wrote them
 #   http.user_agent  http.referer  http.cookie
 #   http.request.headers["name"][0]      any(http.request.headers["name"][*] eq "x")
+#   any(http.request.cookies["name"][*] eq "x")
+#   any(http.request.uri.args["name"][*] eq "x")      a query parameter, decoded
 #   ip.src  ip.src.known  ip.src.country  ip.src.asnum  ip.src.threat_score
 #   ip.src.is_tor  ip.src.is_proxy  ip.src.is_vpn  ip.src.is_relay
 #   ip.src.is_datacenter  ip.src.is_attacker  ip.src.is_bot  ip.src.is_verified_bot
@@ -84,6 +86,13 @@ rules:
     description: Monitoring from our own network skips everything below
     expression: ip.src in {10.0.0.0/8 192.168.0.0/16} and http.request.uri.path eq "/health"
     action: allow
+
+  # An exception: with `skip` an allow is decided before the shield and before
+  # every other rule, wherever it stands. Skips any of shield, rules, inspection.
+  # - id: our-app
+  #   expression: tls.ja4 eq "t13d1516h2_8daaf6152771_02713d6af862" and http.request.headers["x-app-key"][0] eq "secret"
+  #   action: allow
+  #   params: { skip: [shield, rules, inspection] }
 
   - id: scanner-paths
     description: Probing for files that should never be requested
