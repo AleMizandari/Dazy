@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 const TUNE_UNIT_NAME: &str = "dazy-tune.service";
 pub const AGENT_UNIT_NAME: &str = "dazy-agent.service";
 const APPLY_PATH_NAME: &str = "dazy-apply.path";
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     (paths::PROXY_UNIT, include_str!("../files/dazy@.service")),
     (paths::TUNE_UNIT, include_str!("../files/dazy-tune.service")),
     (paths::AGENT_UNIT, include_str!("../files/dazy-agent.service")),
     (paths::APPLY_PATH_UNIT, include_str!("../files/dazy-apply.path")),
     (paths::APPLY_UNIT, include_str!("../files/dazy-apply.service")),
     (paths::TMPFILES, include_str!("../files/tmpfiles.conf")),
+    (paths::NEEDRESTART, include_str!("../files/needrestart.conf")),
 ];
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
@@ -41,6 +42,9 @@ fn wait(what: &str, limit: Duration, done: impl Fn() -> Result<bool, String>) ->
 
 pub fn install_units() -> Result<(), String> {
     for (path, content) in FILES {
+        if let Some(parent) = Path::new(path).parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
         fs::write(path, content).map_err(|e| format!("{path}: {e}"))?;
     }
     cmd::run("systemd-tmpfiles", &["--create", paths::TMPFILES])?;
