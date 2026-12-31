@@ -24,7 +24,7 @@
   const quote = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
   function createRule() {
-    const expression = e.ip ? `ip.src eq ${e.ip}` : `http.request.uri.path eq ${quote(e.path)}`;
+    const expression = e.ip ? `ip.src in {${e.ip}}` : `http.request.uri.path eq ${quote(e.path)}`;
     navigate(`${base}/rules/custom/new?expression=${encodeURIComponent(expression)}`);
   }
 

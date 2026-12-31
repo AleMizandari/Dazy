@@ -191,11 +191,11 @@ class Config {
     this.rev++;
   }
 
-  /// The rules file as it would be with `value` at `path`; the draft stays as it is.
-  rulesWith(path: Path, value: unknown): string {
+  /// The rules file as it would be with each value at its path; the draft stays as it is.
+  rulesWith(changes: [Path, unknown][]): string {
     void this.rev;
     const doc = this.draft.rules.clone();
-    edit(doc, path, value);
+    for (const [path, value] of changes) edit(doc, path, value);
     return doc.toString({ lineWidth: 0 });
   }
 

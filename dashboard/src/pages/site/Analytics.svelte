@@ -1,7 +1,7 @@
 <script lang="ts">
   import { message } from "../../lib/api";
   import { action, ACTIONS, BARS, change, chart, choice, compact, country, events, live, ms, network, report, size, top, why, type EventsPage, type Report } from "../../lib/analytics.svelte";
-  import { rulesOf, type List } from "../../lib/rules";
+  import { rulesOf, SITE_LISTS } from "../../lib/rules";
   import { session } from "../../lib/session.svelte";
   import { SiteSettings } from "../../lib/sites";
   import Area from "../../components/analytics/Area.svelte";
@@ -89,7 +89,7 @@
       series: [{ name: "Events", color: ORANGE, values: page.steps }],
     },
   );
-  const described = $derived(Object.fromEntries((["custom", "rate_limits", "bots", "cache"] as List[]).flatMap((l) => rulesOf(site, l)).map((rule) => [rule.id, rule.description ?? rule.id])));
+  const described = $derived(Object.fromEntries([...SITE_LISTS, "all" as const].flatMap((l) => rulesOf(site, l)).map((rule) => [rule.id, rule.description ?? rule.id])));
 
   async function more() {
     const last = shown[shown.length - 1];

@@ -12,7 +12,7 @@ mod fields;
 mod functions;
 pub mod normal;
 
-pub use fields::{field_names, fields, Facts, IpFacts};
+pub use fields::{field_names, fields, Facts, IpFacts, Stage};
 pub use functions::{FUNCTIONS, OPERATORS};
 
 use fields::{FieldDef, FIELDS, SCHEME};
@@ -106,9 +106,8 @@ pub struct Rule {
     pub action: String,
     /// Action settings, passed through as written in the rule file.
     pub params: serde_yaml::Value,
-    /// The expression asks about content inspection (`waf.*`), so the rule can
-    /// only be decided once the request has been inspected.
-    pub uses_waf: bool,
+    /// When all the expression asks about is known.
+    pub needs: Stage,
     filter: Filter,
 }
 
@@ -154,18 +153,20 @@ impl RuleSet {
             if !src.enabled {
                 continue;
             }
-            let mut uses_waf = false;
+            let mut needs = Stage::Handshake;
             for (i, def) in FIELDS.iter().enumerate() {
                 let uses = ast.uses(def.name).unwrap_or(false);
                 used[i] |= uses;
-                uses_waf |= uses && def.name.starts_with("waf.");
+                if uses {
+                    needs = needs.max(def.stage());
+                }
             }
             rules.push(Rule {
                 id: src.id,
                 description: src.description,
                 action: src.action,
                 params: src.params,
-                uses_waf,
+                needs,
                 filter: ast.compile(),
             });
         }
@@ -232,11 +233,11 @@ mod tests {
             path: "/login",
             raw_uri: "//login?next=%2Fadmin",
             raw_path: "//login",
-            query: "next=%2Fadmin",
+            query: "next=%2Fadmin&tag=a&tag=b+c",
             version: "HTTP/2",
             user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
             referer: "",
-            cookie: "session=abc",
+            cookie: "session=abc; theme=dark=er",
             headers,
             ssl: true,
             is_api: true,
@@ -403,13 +404,39 @@ rules:
     }
 
     #[test]
-    fn rules_know_whether_they_need_inspection() {
+    fn rules_know_what_they_wait_for() {
         let set = RuleSet::from_yaml(
-            "rules:\n  - { id: a, action: block, expression: 'bot.score lt 10' }\n  - { id: b, action: block, expression: 'bot.score lt 10 and waf.score ge 50' }\n",
+            "rules:\n  - { id: a, action: block, expression: 'bot.score lt 10' }\n  - { id: b, action: block, expression: 'bot.score lt 10 and waf.score ge 50' }\n  - { id: c, action: block, expression: 'tls.ja4 eq \"x\" and ssl' }\n  - { id: d, action: block, expression: 'tls.ja4 eq \"x\" and ip.src.country eq \"DE\"' }\n",
         )
         .unwrap();
-        let flags: Vec<bool> = set.rules().iter().map(|r| r.uses_waf).collect();
-        assert_eq!(flags, [false, true]);
+        let needs: Vec<Stage> = set.rules().iter().map(|r| r.needs).collect();
+        assert_eq!(needs, [Stage::Verdict, Stage::Inspection, Stage::Handshake, Stage::Request]);
+    }
+
+    /// The forms the dashboard's rule builder writes.
+    #[test]
+    fn values_by_name() {
+        for (expression, expected) in [
+            (r#"any(http.request.uri.args["next"][*] eq "/admin")"#, true),
+            (r#"any(http.request.uri.args["tag"][*] eq "b c")"#, true),
+            (r#"any(http.request.cookies["session"][*] eq "abc")"#, true),
+            (r#"any(http.request.cookies["theme"][*] eq "dark=er")"#, true),
+            (r#"any(http.request.headers["x-tag"][*] eq "two")"#, true),
+            (r#"any(http.request.headers["x-tag"][*] in {"two" "three"})"#, true),
+            (r#"any(http.request.headers["x-tag"][*] contains "tw")"#, true),
+            (r#"any(http.request.headers["x-tag"][*] matches "^tw")"#, true),
+            (r#"any(http.request.headers["x-tag"][*] wildcard "TW*")"#, true),
+            (r#"any(starts_with(http.request.headers["x-tag"][*], "tw"))"#, true),
+            (r#"any(ends_with(http.request.headers["x-tag"][*], "wo"))"#, true),
+            (r#"not any(http.request.headers["x-tag"][*] eq "two")"#, false),
+            (r#"not any(http.request.headers["x-none"][*] eq "two")"#, true),
+            (r#"any(http.request.headers["x-none"][*] eq "two")"#, false),
+            (r#"any(http.request.headers["x-tag"][*] ge "")"#, true),
+            (r#"any(http.request.headers["x-none"][*] ge "")"#, false),
+            (r#"not any(http.request.headers["x-none"][*] ge "")"#, true),
+        ] {
+            assert_eq!(matches(expression), expected, "{expression}");
+        }
     }
 
     #[test]

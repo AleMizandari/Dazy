@@ -1,88 +1,109 @@
 <script lang="ts">
   // When a rule matches: conditions built from fields, joined by and or or,
-  // or the expression as text for anything else.
-  import { expressionOf, fieldOf, OPERATORS, parseExpression, type Condition } from "../lib/expression";
-  import FieldPicker from "./FieldPicker.svelte";
-  import Choice from "./Choice.svelte";
+  // some in groups of their own; or the expression as text for anything else.
+  import { expressionOf, folded, isGroup, newCondition, parseExpression, problemIn, type Built, type Condition, type Join } from "../lib/expression";
+  import ConditionRow from "./ConditionRow.svelte";
   import Icon from "./Icon.svelte";
   import Segmented from "./Segmented.svelte";
 
-  let { expression, onchange }: { expression: string; onchange: (expression: string) => void } = $props();
+  /// `problem` says what the conditions still lack.
+  let { expression, onchange }: { expression: string; onchange: (expression: string, problem: string) => void } = $props();
+
+  const JOINS: [Join, string][] = [["and", "And"], ["or", "Or"]];
+  const orNew = (built: Built | null): Built => (built?.items.length ? built : { join: "and", items: [newCondition()] });
 
   // the expression as the rule had it: from here on the builder holds it
   // svelte-ignore state_referenced_locally
   const parsed = parseExpression(expression);
-  // svelte-ignore state_referenced_locally
-  let text = $state(!parsed && expression.trim() !== "");
-  let conditions = $state<Condition[]>(parsed?.conditions.length ? parsed.conditions : [{ field: "http.request.uri.path", op: "eq", value: "" }]);
-  let join = $state<"and" | "or">(parsed?.join ?? "and");
+  let text = $state(!parsed);
+  let built = $state<Built>(orNew(parsed));
   // svelte-ignore state_referenced_locally
   let raw = $state(expression);
+  const simple = $derived(built.items.length === 1 && !isGroup(built.items[0]));
 
-  function built() {
-    const full = conditions.filter((c) => c.value.trim() || ["is", "not"].includes(c.op));
-    raw = expressionOf(full, join);
-    onchange(raw);
+  function changed() {
+    raw = expressionOf(built);
+    onchange(raw, problemIn(built));
   }
 
-  function setField(c: Condition, name: string) {
-    const kind = fieldOf(name).kind;
-    c.field = name;
-    if (!OPERATORS[kind].some((o) => o.op === c.op)) c.op = OPERATORS[kind][0].op;
-    built();
+  function change(c: Condition, to: Partial<Condition>) {
+    Object.assign(c, to);
+    changed();
   }
 
-  function toText() {
-    text = true;
+  function remove<T>(from: T[], index: number) {
+    from.splice(index, 1);
+    built.items = built.items.filter((item) => !isGroup(item) || item.conditions.length);
+    changed();
+  }
+
+  function add<T>(to: T[], item: T) {
+    to.push(item);
+    changed();
   }
 
   function toBuilder() {
     const back = parseExpression(raw);
     if (!back) return;
-    conditions = back.conditions.length ? back.conditions : [{ field: "http.request.uri.path", op: "eq", value: "" }];
-    join = back.join;
+    built = orNew(back);
     text = false;
+    changed();
   }
 </script>
+
+{#snippet joiner(join: Join, set: (join: Join) => void)}
+  <div><Segmented options={JOINS} value={join} onchange={(v) => (set(v), changed())} /></div>
+{/snippet}
 
 <div class="card padded">
   <div class="spread">
     <span class="label">When requests match</span>
     {#if text}
-      <button class="btn ghost" disabled={!parseExpression(raw)} title={parseExpression(raw) ? "" : "Only simple expressions open in the builder"} onclick={toBuilder}><Icon name="sliders" />Use the builder</button>
+      {@const known = parseExpression(raw) !== null}
+      <button class="btn ghost" disabled={!known} title={known ? "" : "Only simpler expressions open in the builder"} onclick={toBuilder}><Icon name="sliders" />Use the builder</button>
     {:else}
-      <button class="btn ghost" onclick={toText}><Icon name="code" />Edit expression</button>
+      <button class="btn ghost" onclick={() => ((text = true), onchange(raw, ""))}><Icon name="code" />Edit expression</button>
     {/if}
   </div>
   {#if text}
-    <textarea class="input mono" rows="4" bind:value={raw} oninput={() => onchange(raw)}></textarea>
+    <textarea class="input mono" rows="4" aria-label="Expression" bind:value={raw} oninput={() => onchange(raw, "")}></textarea>
     <span class="hint">The rule language: fields, operators like eq, contains, matches and in, joined by and, or and not.</span>
   {:else}
-    {#each conditions as c, i}
-      {#if i > 0}
-        <div><Segmented options={[["and", "And"], ["or", "Or"]]} value={join} onchange={(v) => ((join = v), built())} /></div>
+    {#each built.items as item, i}
+      {#if i > 0}{@render joiner(built.join, (v) => (built.join = v))}{/if}
+      {#if isGroup(item)}
+        <div class="group">
+          {#each item.conditions as c, j}
+            {#if j > 0}{@render joiner(item.join, (v) => (item.join = v))}{/if}
+            <ConditionRow condition={c} onchange={(to) => change(c, to)} onremove={built.items.length > 1 || item.conditions.length > 1 ? () => remove(item.conditions, j) : undefined} />
+          {/each}
+          <div><button class="btn ghost" onclick={() => add(item.conditions, newCondition())}><Icon name="plus" />Add condition</button></div>
+        </div>
+      {:else}
+        <ConditionRow condition={item} onchange={(to) => change(item, to)} onremove={simple ? undefined : () => remove(built.items, i)} />
       {/if}
-      {@const field = fieldOf(c.field)}
-      <div class="inline">
-        <FieldPicker value={c.field} onchange={(name) => setField(c, name)} />
-        {#if field.named}<input class="input mono" style="width: 120px" placeholder="Header name" bind:value={c.name} oninput={built} />{/if}
-        <Choice width={140} options={OPERATORS[field.kind].map((o) => [o.op, o.label])} value={c.op} onchange={(op) => ((c.op = op), built())} />
-        {#if !["is", "not"].includes(c.op)}
-          {#if field.values && ["eq", "ne"].includes(c.op)}
-            <Choice width={160} options={[["", "—"], ...field.values.map((v) => [v, v] as [string, string])]} value={c.value} onchange={(v) => ((c.value = v), built())} />
-          {:else}
-            <input class="input grow" class:mono={field.kind !== "int"} placeholder={["in", "not_in"].includes(c.op) ? (field.kind === "ip" ? "10.0.0.0/8, 192.0.2.1" : "DE, NL") : field.kind === "int" ? "30" : ""} bind:value={c.value} oninput={built} />
-          {/if}
-        {:else}<span class="grow"></span>{/if}
-        <button class="btn icon" aria-label="Remove" disabled={conditions.length === 1} onclick={() => (conditions.splice(i, 1), built())}><Icon name="x" /></button>
-      </div>
     {/each}
-    <button class="btn ghost" style="align-self: flex-start" onclick={() => conditions.push({ field: "http.request.uri.path", op: "eq", value: "" })}><Icon name="plus" />Add condition</button>
-    <div class="preview">{expressionOf(conditions.filter((c) => c.value.trim() || ["is", "not"].includes(c.op)), join) || "—"}</div>
+    <div class="inline">
+      <button class="btn ghost" onclick={() => add(built.items, newCondition())}><Icon name="plus" />Add condition</button>
+      {#if !simple}<button class="btn ghost" onclick={() => add(built.items, { join: built.join === "and" ? "or" : "and", conditions: [newCondition()] })}><Icon name="plus" />Add group</button>{/if}
+    </div>
+    {#if !simple}<div class="preview">{folded(expressionOf(built))}</div>{/if}
   {/if}
 </div>
 
 <style>
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--subtle);
+  }
+  .group :global(.segmented) {
+    background: var(--border);
+  }
   .preview {
     padding: 8px 10px;
     border-radius: 6px;

@@ -1,33 +1,46 @@
 <script lang="ts">
-  import { FIELDS } from "../lib/expression";
+  import { COMMON, FIELDS, type Field } from "../lib/expression";
   import Icon from "./Icon.svelte";
   import { focus } from "../lib/focus";
 
   let { value, onchange }: { value: string; onchange: (name: string) => void } = $props();
   let open = $state(false);
   let search = $state("");
-  const groups = $derived(
-    [...new Set(FIELDS.map((f) => f.group))].map((group) => ({ group, fields: FIELDS.filter((f) => f.group === group && f.label.toLowerCase().includes(search.toLowerCase())) })).filter((g) => g.fields.length),
-  );
+  let opened = $state("");
+  const wanted = $derived(search.trim().toLowerCase());
+  const found = $derived(FIELDS.filter((f) => `${f.label} ${f.name} ${f.group}`.toLowerCase().includes(wanted)));
+  const groups = [...new Set(FIELDS.map((f) => f.group))].map((group) => ({ group, fields: FIELDS.filter((f) => f.group === group) }));
   const current = $derived(FIELDS.find((f) => f.name === value));
 </script>
 
 <svelte:window onclick={() => (open = false)} />
 
+{#snippet option(field: Field)}
+  <button role="option" aria-selected={field.name === value} title={field.name} onclick={() => ((open = false), onchange(field.name))}>
+    <span class="grow">{field.label}</span>
+    {#if field.name === value}<span class="mark tick"><Icon name="check" /></span>{/if}
+  </button>
+{/snippet}
+
 <div class="picker">
-  <button class="select" onclick={(e) => (e.stopPropagation(), (open = !open), (search = ""))}>{current?.label ?? value}</button>
+  <button class="select" onclick={(e) => (e.stopPropagation(), (open = !open), (search = opened = ""))}>{current?.label ?? value}</button>
   {#if open}
     <div class="list" role="listbox" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && (open = false)}>
-      <input class="input" placeholder="Search fields" bind:value={search} use:focus />
-      {#each groups as { group, fields }}
-        <span class="group">{group}</span>
-        {#each fields as field}
-          <button role="option" aria-selected={field.name === value} onclick={() => ((open = false), onchange(field.name))}>
-            <span class="grow">{field.label}</span>
-            {#if field.name === value}<span class="tick"><Icon name="check" /></span>{/if}
+      <input class="input" placeholder="Search {FIELDS.length} fields" bind:value={search} use:focus />
+      {#if wanted}
+        {#each found as field}{@render option(field)}{:else}<span class="group">No field matches.</span>{/each}
+      {:else}
+        <span class="group">Common</span>
+        {#each COMMON as field}{@render option(field)}{/each}
+        <span class="group">All {FIELDS.length} fields</span>
+        {#each groups as { group, fields }}
+          <button aria-expanded={opened === group} onclick={() => (opened = opened === group ? "" : group)}>
+            <span class="grow">{group} · {fields.length}</span>
+            <span class="mark muted"><Icon name={opened === group ? "chevron-down" : "chevron-right"} /></span>
           </button>
+          {#if opened === group}<div class="inside">{#each fields as field}{@render option(field)}{/each}</div>{/if}
         {/each}
-      {/each}
+      {/if}
     </div>
   {/if}
 </div>
@@ -45,8 +58,8 @@
     top: 36px;
     left: 0;
     z-index: 30;
-    width: 196px;
-    max-height: 420px;
+    width: 240px;
+    max-height: 560px;
     overflow-y: auto;
     padding: 6px;
     border: 1px solid var(--border);
@@ -79,6 +92,12 @@
   .list button:hover,
   .list button[aria-selected="true"] {
     background: var(--subtle);
+  }
+  .inside {
+    padding-left: 12px;
+  }
+  .mark {
+    display: flex;
   }
   .tick {
     color: var(--primary);

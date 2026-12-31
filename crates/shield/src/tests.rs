@@ -39,6 +39,7 @@ fn get(ip: IpAddr) -> Request<'static> {
         verified: false,
         page: true,
         api: false,
+        excepted: false,
     }
 }
 
@@ -1307,6 +1308,37 @@ fn a_flood_on_one_sites_path_leaves_the_same_path_of_others_alone() {
     let refused = |site, first: u32| (0..200).filter(|n| !s.check(&on(site, "/", first + n * 256), sim.at(706_100)).is_allow()).count();
     assert!(refused("shop.test", 0xc000_0000) > 100);
     assert_eq!(refused("dash.test", 0xc100_0000), 0);
+}
+
+#[test]
+fn what_a_rule_lets_past_is_not_limited_banned_or_counted() {
+    let sim = Sim::new();
+    let s = sim.shield(ShieldConfig::default());
+    let friend = ip("192.0.2.1");
+    let excepted = Request { excepted: true, page: false, ..get(friend) };
+    s.ban(friend, false, None, sim.at(0));
+    for sec in 0..700u64 {
+        for n in 0..500 {
+            assert!(s.check(&excepted, sim.at(sec * 1000 + n * 2)).is_allow(), "far over the limits, and banned");
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+    assert!(!s.under_attack(Some("example.com")) && !s.under_attack(None), "it is not load");
+    // the flood that others make does not touch it
+    for sec in 700..706u64 {
+        for n in 0..3000u32 {
+            s.check(&get(v4(0x0a00_0000 + n * 256)), sim.at(sec * 1000 + u64::from(n) / 3));
+        }
+        s.tick(sim.at((sec + 1) * 1000));
+    }
+    assert!(s.under_attack(Some("example.com")));
+    assert!(s.check(&excepted, sim.at(706_100)).is_allow());
+    assert!(!s.check(&get(v4(0xc000_0000)), sim.at(706_100)).is_allow());
+    // whoever copies what the rule asks for still has a limit, and is not banned for it
+    let copies = Request { excepted: true, ..get(ip("192.0.2.9")) };
+    let through = (0..20_000).filter(|_| s.check(&copies, sim.at(706_200)).is_allow()).count();
+    assert_eq!(through, 5000);
+    assert!(s.client_status(copies.ip, sim.at(706_200)).banned_for.is_none());
 }
 
 #[test]
