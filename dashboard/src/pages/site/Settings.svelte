@@ -1,7 +1,7 @@
 <script lang="ts">
   import { config } from "../../lib/config.svelte";
   import { navigate } from "../../lib/router.svelte";
-  import { rulesOf, saveRules, type List } from "../../lib/rules";
+  import { rulesOf, saveRules, SITE_LISTS } from "../../lib/rules";
   import { session } from "../../lib/session.svelte";
   import { allSites, SiteSettings } from "../../lib/sites";
   import Chips from "../../components/Chips.svelte";
@@ -26,7 +26,6 @@
   });
 
   const used = $derived(new Set(others.flatMap((x) => x.hosts)));
-  const LISTS: List[] = ["custom", "rate_limits", "bots", "cache"];
 
   function setHosts(hosts: string[]) {
     if (!hosts.length) return;
@@ -53,7 +52,7 @@
       const value = s.get([key]);
       to.set([key], value === undefined ? undefined : structuredClone(value), `${key} from ${s.site?.title}`, "Settings");
     }
-    for (const list of LISTS) saveRules(target, list, structuredClone(rulesOf(site, list)));
+    for (const list of SITE_LISTS) saveRules(target, list, structuredClone(rulesOf(site, list)));
     copying = false;
     navigate(`/sites/${encodeURIComponent(target)}`);
   }
@@ -62,7 +61,7 @@
     const index = s.site!.index;
     const title = s.site!.title;
     config.set(["sites", index], undefined, { label: title, where: "Sites" }, { untracked: true });
-    for (const list of LISTS) saveRules(site, list, []);
+    for (const list of SITE_LISTS) saveRules(site, list, []);
     // a site added in this draft and removed again is no change at all
     const added = config.changes.some((c) => c.key === `site:${site}` && c.kind === "added");
     config.note({ key: `site:${site}`, label: title, where: "Sites", kind: "removed" }, `site:${site}:`);

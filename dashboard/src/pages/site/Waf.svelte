@@ -12,6 +12,7 @@
   import NumberInput from "../../components/NumberInput.svelte";
   import Row from "../../components/Row.svelte";
   import RuleCells from "../../components/RuleCells.svelte";
+  import { rulesOf } from "../../lib/rules";
   import RuleTable from "../../components/RuleTable.svelte";
   import Segmented from "../../components/Segmented.svelte";
   import SitePage from "../../components/SitePage.svelte";
@@ -154,10 +155,17 @@
         <input class="input" style="width: 280px" placeholder="Search rules" bind:value={search} />
         {#if session.may("rules")}<a class="btn primary" href="/sites/{encodeURIComponent(site)}/rules/custom/new"><Icon name="plus" />Create rule</a>{/if}
       </div>
+      {#if rulesOf(site, "all").length}
+        <div class="heading"><h2>All sites</h2><p class="muted small">Run first, on every site. Changing one here changes it everywhere.</p></div>
+        <RuleTable {site} list="all" {search} numbered heads={["Expression", "Action"]}>
+          {#snippet cells(rule)}<RuleCells {rule} />{/snippet}
+        </RuleTable>
+        <div class="heading"><h2>{s.site?.title ?? site}</h2><p class="muted small">Run after those. A rule that skips others is decided before both.</p></div>
+      {/if}
       <RuleTable {site} list="custom" {search} numbered heads={["Expression", "Action"]}>
         {#snippet cells(rule)}<RuleCells {rule} />{/snippet}
       </RuleTable>
-      <p class="note">Rules run top to bottom, before content inspection unless they ask what it found. Allow skips the rest, and inspection too.</p>
+      <p class="note">Rules run top to bottom. Allow rules that skip something are decided first, wherever they stand.</p>
     {:else}
       <div class="spread">
         <input class="input" style="width: 280px" placeholder="Search exceptions" bind:value={search} />
@@ -256,6 +264,11 @@
 {/if}
 
 <style>
+  .heading {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
   .left :global(.chips) {
     justify-content: flex-start;
   }

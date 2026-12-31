@@ -235,7 +235,7 @@
         {/each}
       </div>
       {#if accessError}<p class="error-text">{accessError}</p>{/if}
-      <p class="note">Allowed addresses skip every rule and content inspection on this site; blocked ones get 403. The shield's limits still apply to both.</p>
+      <p class="note">Allowed addresses skip the shield's request limits, every rule and content inspection on this site; blocked ones get 403.</p>
       <div class="section"><h2>Bans in force</h2>{#if bans}<span class="small muted">{bansTotal.toLocaleString()} active</span>{/if}</div>
       <div class="card">
         <table class="table">
