@@ -473,6 +473,15 @@ fn random() -> u32 {
     })
 }
 
+/// What attack detection has learned of the usual load, in requests (and new
+/// connections) per second.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Baselines {
+    pub all: f64,
+    pub connections: f64,
+    pub sites: HashMap<String, f64>,
+}
+
 /// One site, or all of them.
 struct Scope {
     hits: Striped,
@@ -558,6 +567,8 @@ pub struct Shield {
     sites: ArcSwap<HashMap<Box<str>, Arc<Scope>>>,
     adding_site: Mutex<()>,
     any_attack: AtomicBool,
+    /// Sites' usual loads from before a restart, taken as each site is first seen.
+    resumed_sites: Mutex<HashMap<Box<str>, f64>>,
     /// Misses with a query string per site and path, for cache busting.
     paths: Cache<u64, Arc<PathMisses>>,
     /// Handshakes per TLS fingerprint known not to be a browser.
@@ -607,6 +618,7 @@ impl Shield {
             sites: ArcSwap::from_pointee(HashMap::new()),
             adding_site: Mutex::new(()),
             any_attack: AtomicBool::new(false),
+            resumed_sites: Mutex::default(),
             paths: Cache::new(cap.paths),
             fingerprints: Cache::new(cap.fingerprints.max(1)),
             excepted: Cache::new(EXCEPTED_TRACKED),
@@ -964,6 +976,9 @@ impl Shield {
         }
         let calm_sample = if self.cfg.heavy_hitters.enabled { self.cfg.heavy_hitters.calm_sample } else { 0 };
         let scope = Arc::new(Scope::new(now_ms, calm_sample));
+        if let Some(baseline) = self.resumed_sites.lock().unwrap_or_else(|e| e.into_inner()).remove(name) {
+            scope.state().detector.resume(baseline);
+        }
         let mut next = HashMap::clone(&sites);
         next.insert(name.into(), scope.clone());
         self.sites.store(Arc::new(next));
@@ -1221,6 +1236,32 @@ impl Shield {
         if let Some(n) = global {
             sample[Dimension::Path as usize].1 = Label::joined(req.site.as_bytes(), path.as_bytes());
             self.global.tracker.record(stripe, slots, &sample, n as u64);
+        }
+    }
+
+    /// The usual loads attack detection has learned, to carry over a restart.
+    pub fn baselines(&self) -> Baselines {
+        let baseline = |scope: &Scope| scope.state().detector.baseline;
+        Baselines {
+            all: baseline(&self.global),
+            connections: baseline(&self.connections),
+            sites: self.sites.load().iter().map(|(name, scope)| (name.to_string(), baseline(scope))).collect(),
+        }
+    }
+
+    /// Takes the usual loads learned before a restart instead of learning them
+    /// again: a flood in the first minute would otherwise be taken for one.
+    pub fn resume(&self, baselines: Baselines) {
+        self.global.state().detector.resume(baselines.all);
+        self.connections.state().detector.resume(baselines.connections);
+        let mut resumed = self.resumed_sites.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, baseline) in baselines.sites.into_iter().take(self.cfg.capacity.sites) {
+            match self.sites.load().get(name.as_str()) {
+                Some(scope) => scope.state().detector.resume(baseline),
+                None => {
+                    resumed.insert(name.into(), baseline);
+                }
+            }
         }
     }
 

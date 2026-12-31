@@ -302,8 +302,11 @@ fn run(cli: Cli) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("shield: {e}"))?
         .map(Arc::new);
-    if shield.is_some() {
+    if let Some(shield) = &shield {
         info!("shield: on");
+        if let Some(path) = &cfg.server.shield_state {
+            services::resume_shield(shield, path);
+        }
     }
     let behaviour = cfg.behaviour.as_ref().map(|c| Arc::new(waf_security::behaviour::Behaviour::new(c)));
     // Lives as long as the process: requests keep the bot they name
@@ -361,7 +364,7 @@ fn run(cli: Cli) -> Result<(), String> {
     server.add_service(background_service("health-checks", routes::HealthChecks(routes.clone())));
 
     if let Some(shield) = &shield {
-        server.add_service(background_service("shield", services::ShieldTicker { shield: shield.clone(), routes: routes.clone() }));
+        server.add_service(background_service("shield", services::ShieldTicker { shield: shield.clone(), routes: routes.clone(), state: cfg.server.shield_state.clone() }));
     }
     match (&cfg.firewall, &shield) {
         (Some(fc), Some(shield)) => {

@@ -62,6 +62,8 @@ pub(crate) struct Detector {
     attack_threshold: f64,
     /// How long the warm-up has stood still for traffic not worth learning from.
     warmup_paused_ms: u64,
+    /// The usual load was carried over from before a restart: no warm-up.
+    resumed: bool,
 }
 
 /// What changed in one update.
@@ -92,6 +94,12 @@ impl Detector {
         self.attack_since.is_some() || self.above_since.is_some() || self.fast > 0.5 * self.threshold(t)
     }
 
+    /// Takes the usual load learned before a restart, in place of the warm-up.
+    pub fn resume(&mut self, baseline: f64) {
+        self.baseline = baseline;
+        self.resumed = true;
+    }
+
     /// Feeds the requests counted over the last `dt_secs`. `now_ms` is time since the
     /// shield started, which is also what the warm-up is measured from. It stands still
     /// during an attack: that is not the load a restart has to learn.
@@ -103,7 +111,7 @@ impl Detector {
         } else {
             self.fast += (rate - self.fast) * smoothing(dt_secs, t.fast_secs);
         }
-        let warming = now_ms.saturating_sub(self.warmup_paused_ms) < t.warmup_ms;
+        let warming = !self.resumed && now_ms.saturating_sub(self.warmup_paused_ms) < t.warmup_ms;
         let too_much = warming && t.ceiling > 0.0 && self.fast > t.ceiling;
         // An attack, or what may be the start of one, must not become the new normal
         if self.attack_since.is_some() || self.above_since.is_some() || too_much {
@@ -260,6 +268,21 @@ mod tests {
             // a smaller one later is seen as if there had been no restart
             assert_eq!(run(&mut d, calm + 320, 30, |_| 400)[0].1, Change::Started);
         }
+    }
+
+    #[test]
+    fn a_flood_right_after_a_restart_is_measured_against_the_load_before() {
+        let mut d = Detector::default();
+        d.resume(50.0);
+        // well below the ceiling, but eight times the usual load
+        let changes = run(&mut d, 0, 30, |_| 400);
+        assert_eq!(changes[0].1, Change::Started);
+        assert!(changes[0].0 <= 5, "slow to detect: {}", changes[0].0);
+        assert!(d.baseline < 51.0, "learned {} from the flood", d.baseline);
+        // and the usual load is no attack
+        let mut d = Detector::default();
+        d.resume(50.0);
+        assert!(run(&mut d, 0, 600, |_| 60).is_empty());
     }
 
     #[test]

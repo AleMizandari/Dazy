@@ -4,6 +4,7 @@
 
 server:
   upgrade_sock: /run/dazy/upgrade.sock
+  shield_state: /var/lib/dazy/shield-state.json
 
 listeners:
   http: ["0.0.0.0:80"]

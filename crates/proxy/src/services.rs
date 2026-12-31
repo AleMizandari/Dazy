@@ -47,9 +47,47 @@ pub struct ShieldTicker {
     pub shield: Arc<waf_shield::Shield>,
     /// The sites, to report on each.
     pub routes: crate::routes::Live,
+    /// Where the usual load learned is kept across restarts.
+    pub state: Option<String>,
+}
+
+/// A saved usual load older than this is not taken: the traffic may have changed.
+const SHIELD_STATE_FRESH: Duration = Duration::from_secs(600);
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShieldState {
+    saved_at: u64,
+    baselines: waf_shield::Baselines,
+}
+
+/// Has the shield go on from the usual load saved at `path`, if it is recent.
+pub fn resume_shield(shield: &waf_shield::Shield, path: &str) {
+    let Ok(text) = std::fs::read(path) else { return };
+    match serde_json::from_slice::<ShieldState>(&text) {
+        Ok(state) if unix_now().saturating_sub(state.saved_at) <= SHIELD_STATE_FRESH.as_secs() => {
+            info!("shield: going on from the usual load saved {}s ago", unix_now().saturating_sub(state.saved_at));
+            shield.resume(state.baselines);
+        }
+        Ok(_) => {}
+        Err(e) => warn!("shield: {path}: {e}"),
+    }
 }
 
 impl ShieldTicker {
+    fn save(&self) {
+        let Some(path) = &self.state else { return };
+        let state = ShieldState { saved_at: unix_now(), baselines: self.shield.baselines() };
+        let tmp = format!("{path}.tmp");
+        let written = serde_json::to_vec(&state).map_err(std::io::Error::other).and_then(|json| std::fs::write(&tmp, json)).and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = written {
+            warn!("shield: {path} not written: {e}");
+        }
+    }
+
     fn report(&self, scope: Option<&str>, was: &mut Option<std::time::Instant>) {
         let Some(status) = self.shield.status(scope) else { return };
         let name = scope.unwrap_or("all sites");
@@ -94,12 +132,19 @@ impl BackgroundService for ShieldTicker {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         let (mut all, mut connections) = (None, None);
         let mut sites: std::collections::HashMap<String, Option<std::time::Instant>> = Default::default();
+        // often enough that the instance a reload starts, before this one stops, finds it fresh
+        const SAVE_EVERY: u32 = 10;
+        let mut ticks = 0u32;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = shutdown.changed() => return,
+                _ = shutdown.changed() => break,
             }
             self.shield.tick(std::time::Instant::now());
+            ticks += 1;
+            if ticks.is_multiple_of(SAVE_EVERY) {
+                self.save();
+            }
             self.report(None, &mut all);
             self.report_connections(&mut connections);
             let routes = self.routes.load();
@@ -108,6 +153,7 @@ impl BackgroundService for ShieldTicker {
                 self.report(Some(&site.name), sites.entry(site.name.clone()).or_default());
             }
         }
+        self.save();
     }
 }
 
@@ -298,12 +344,17 @@ impl BackgroundService for StatsWriter {
         let mut every = tokio::time::interval(Duration::from_secs(1));
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = every.tick() => {}
-                _ = shutdown.changed() => return,
+            let stopping = tokio::select! {
+                _ = every.tick() => false,
+                _ = shutdown.changed() => true,
+            };
+            let now = unix_now();
+            if stopping {
+                // the hour under way is not lost with this instance
+                self.stats.finish(now);
+            } else {
+                self.stats.tick(now);
             }
-            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            self.stats.tick(now);
             let hours = self.stats.take_hours();
             if !hours.is_empty() {
                 let cfg = self.stats.config().clone();
@@ -313,6 +364,9 @@ impl BackgroundService for StatsWriter {
                     Ok(Err(e)) => warn!("stats: the hour not written to {}: {e}", self.stats.config().dir.as_deref().unwrap_or("")),
                     Err(e) => warn!("stats: {e}"),
                 }
+            }
+            if stopping {
+                return;
             }
             let Some(path) = &self.stats.config().file else { continue };
             match self.write(path) {

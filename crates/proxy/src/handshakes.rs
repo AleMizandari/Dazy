@@ -77,6 +77,16 @@ pub fn reset_on_close(fd: RawFd) {
     }
 }
 
+/// Whether the client has closed or reset the connection: the end of what it
+/// sent is there to read, or the reset.
+fn client_left(fd: RawFd) -> bool {
+    let mut byte = 0u8;
+    // Safety: `fd` is an open socket and `byte` outlives the call; MSG_PEEK
+    // leaves what is there to be read.
+    let n = unsafe { libc::recv(fd, std::ptr::addr_of_mut!(byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    n == 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNRESET))
+}
+
 /// One connection whose handshake is under way.
 #[derive(Debug)]
 pub struct Pending {
@@ -89,6 +99,8 @@ pub struct Pending {
     /// The client sent something: a probe that connects and leaves without a
     /// word, as monitors and health checks do, costs nothing and is no strike.
     spoke: AtomicBool,
+    /// The client closed the connection before its handshake was done.
+    left: AtomicBool,
 }
 
 impl Pending {
@@ -105,9 +117,13 @@ impl Pending {
         }
     }
 
-    /// The socket is about to be closed.
+    /// The socket is about to be closed. One whose handshake is not done is
+    /// looked at first: whether the client closed it, or is still there.
     fn closed(&self) {
-        lock(&self.fd).take();
+        let Some(fd) = lock(&self.fd).take() else { return };
+        if !self.done.load(Relaxed) && client_left(fd) {
+            self.left.store(true, Relaxed);
+        }
     }
 }
 
@@ -152,8 +168,9 @@ impl Handshakes {
     }
 
     /// The client turned our certificate down, as a browser does with one that
-    /// has expired. That costs no more than a finished handshake nothing is
-    /// asked on, and counts like one: only during a flood.
+    /// has expired, or hung up without a word partway through. That costs no
+    /// more than a finished handshake nothing is asked on, and counts like
+    /// one: only during a flood.
     fn turned_down(&self, pending: &Pending, now: Instant) {
         if let (Some(shield), Some(ip)) = (&self.shield, pending.ip) {
             shield.empty_connection(ip, now);
@@ -171,7 +188,7 @@ impl Handshakes {
     /// A connection just accepted. When this is one too many, the one that has
     /// waited longest is closed.
     fn begin(&self, fd: RawFd, ip: Option<IpAddr>, now: Instant) -> Arc<Pending> {
-        let pending = Arc::new(Pending { since: now, ip, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false), spoke: AtomicBool::new(false) });
+        let pending = Arc::new(Pending { since: now, ip, fd: Mutex::new(Some(fd)), done: AtomicBool::new(false), spoke: AtomicBool::new(false), left: AtomicBool::new(false) });
         let mut queue = lock(&self.queue);
         queue.push_back(pending.clone());
         let waiting = self.waiting.fetch_add(1, Relaxed) + 1;
@@ -280,6 +297,8 @@ impl Drop for Held {
             match ending {
                 Some(Ending::CertificateRefused) => self.handshakes.turned_down(&self.pending, now),
                 Some(Ending::Nameless) => self.handshakes.nameless(&self.pending, now),
+                // as a browser does with a connection it opened ahead and did not need
+                None if self.pending.left.load(Relaxed) => self.handshakes.turned_down(&self.pending, now),
                 None => self.handshakes.failed(&self.pending, now),
             }
         }
@@ -404,6 +423,22 @@ mod tests {
             drop(Held { pending, handshakes: handshakes.clone(), _open: None });
         }
         assert_eq!(shield.client_status(leaves, Instant::now()).strikes, 1);
+
+        // one that hangs up partway through, as a browser may, is not struck;
+        // one we gave up on while it was still there is
+        let browser: IpAddr = "192.0.2.5".parse().unwrap();
+        for (hangs_up, strikes) in [(true, 0), (false, 1)] {
+            let (gone, client) = pair();
+            let pending = handshakes.begin(gone.as_raw_fd(), Some(browser), Instant::now());
+            pending.spoke.store(true, Relaxed);
+            if hangs_up {
+                drop(client);
+            }
+            let held = Held { pending, handshakes: handshakes.clone(), _open: None };
+            held.on_disconnected();
+            drop(held);
+            assert_eq!(shield.client_status(browser, Instant::now()).strikes, strikes, "hangs up: {hangs_up}");
+        }
 
         // one that would not have our certificate is not struck, and the next
         // to go on this thread is not taken for another

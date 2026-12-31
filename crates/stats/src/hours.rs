@@ -65,7 +65,8 @@ pub fn write(cfg: &StatsConfig, done: Vec<HourDone>, now: u64) -> io::Result<()>
         by_hour.entry(hour.at).or_default().push(hour);
     }
     for (at, sites) in by_hour {
-        let aside = dir.join(format!(".{at}"));
+        // the instance a reload starts may write the same hour as the one stopping
+        let aside = dir.join(format!(".{at}.{}", std::process::id()));
         let _ = fs::remove_dir_all(&aside);
         fs::create_dir_all(&aside)?;
         // an hour written before (the proxy restarted within it) is added to
@@ -107,6 +108,14 @@ pub fn write(cfg: &StatsConfig, done: Vec<HourDone>, now: u64) -> io::Result<()>
 /// what is left fits.
 fn prune(cfg: &StatsConfig, dir: &Path, now: u64) {
     let oldest = now.saturating_sub(u64::from(cfg.days) * 86_400);
+    // hours being written are set aside as `.HOUR.PID`; one left by a crash is long over
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let at = name.to_str().and_then(|n| n.strip_prefix('.')).and_then(|n| n.split('.').next()).and_then(|n| n.parse::<u64>().ok());
+        if at.is_some_and(|at| at + 7200 < now) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
     let mut kept: Vec<(u64, PathBuf, u64)> = Vec::new();
     for (at, path) in hours(dir) {
         if at < oldest {

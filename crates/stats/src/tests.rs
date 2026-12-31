@@ -240,6 +240,32 @@ fn hours_go_to_disk_and_come_back_for_the_day() {
 }
 
 #[test]
+fn a_restart_keeps_the_hour_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StatsConfig { top: 5, dir: Some(dir.path().to_string_lossy().into()), ..StatsConfig::default() };
+    let start = 1_000 * 3600;
+    let stopping = Stats::new(cfg.clone());
+    for minute in [5u64, 20] {
+        stopping.record(&request("shop", "203.0.113.1", "/"));
+        stopping.tick(start + minute * 60);
+    }
+    // counted in the second the proxy stops, and not yet ticked
+    stopping.record(&request("shop", "203.0.113.1", "/"));
+    stopping.finish(start + 20 * 60 + 30);
+    hours::write(&cfg, stopping.take_hours(), start + 20 * 60 + 30).unwrap();
+
+    let started = Stats::new(cfg.clone());
+    started.record(&request("shop", "203.0.113.2", "/"));
+    started.tick(start + 21 * 60);
+    assert_eq!(started.report(Some("shop"), Range::Day).requests, 4, "what the stopped instance saw of the hour, and since");
+    assert_eq!(started.report(None, Range::Day).sites.get("shop").map(|t| t.requests), Some(4));
+    started.tick(start + 3600);
+    hours::write(&cfg, started.take_hours(), start + 3600).unwrap();
+    assert_eq!(hours::totals(&cfg, start, start + 3600).get(hours::ALL).map(|t| t.requests), Some(4));
+    assert_eq!(started.report(Some("shop"), Range::Day).requests, 4, "the hour is not counted twice once it is over");
+}
+
+#[test]
 fn reports_of_two_servers_add_up() {
     let a = stats();
     let b = stats();

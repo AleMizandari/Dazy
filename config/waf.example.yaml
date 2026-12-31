@@ -6,6 +6,8 @@ server:
   upstream_keepalive_pool_size: 4096
   access_log: false         # a text line per request in the process log; slow, for debugging (see `events`)
   # upgrade_sock: /run/dazy/upgrade.sock   # where `--upgrade` takes the sockets over
+  # shield_state: /var/lib/dazy/shield-state.json   # the usual load learned, kept
+  #                                  # across reloads so a flood right after one is seen
   # user: nobody            # drop privileges after binding :80/:443 (with --daemon)
   # group: nogroup
 
