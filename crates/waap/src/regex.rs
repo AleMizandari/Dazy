@@ -65,6 +65,11 @@ impl Single {
             });
             return Ok(1);
         }
+        // Most values hold no match: a plain test, with match data the crate
+        // keeps for reuse, saves making a set of capture locations each time.
+        if let Ok(false) = self.re.is_match(subject) {
+            return Ok(0);
+        }
         let mut locations = self.re.capture_locations();
         let mut start = 0;
         let mut count = 0;

@@ -576,8 +576,8 @@ impl Indicators {
 
 /// Something a request showed, waiting to be recorded.
 enum Observation {
-    Keywords { key: String, keywords: BTreeSet<String>, sample_types: BTreeSet<String>, seen: u128 },
-    Sample { key: String, sample_types: BTreeSet<String>, seen: u128 },
+    Keywords { key: String, keywords: BTreeSet<String>, sample_types: Arc<BTreeSet<String>>, seen: u128 },
+    Sample { key: String, sample_types: Arc<BTreeSet<String>>, seen: u128 },
 }
 
 impl Observation {
@@ -629,7 +629,7 @@ impl Transaction<'_> {
     /// every value the deep parser hands over, before it is scanned, with the
     /// unescaped value.
     pub fn log_param_hit(&self, location: &str, param: &str, sample: &[u8]) {
-        let sample_types = (*self.model.sample_types(sample)).clone();
+        let sample_types = self.model.sample_types(sample);
         self.observe(Observation::Keywords { key: self.key(location, param), keywords: BTreeSet::new(), sample_types, seen: 0 });
     }
 
@@ -666,7 +666,7 @@ impl Transaction<'_> {
     /// taken out.
     pub fn apply_learning(&self, location: &str, param: &str, sample: &[u8], keywords: &mut BTreeSet<String>) -> Vec<String> {
         let key = self.key(location, param);
-        let sample_types = (*self.model.sample_types(sample)).clone();
+        let sample_types = self.model.sample_types(sample);
         self.observe(Observation::Keywords { key: key.clone(), keywords: keywords.clone(), sample_types, seen: 0 });
         let mut filtered = Vec::new();
         self.indicators.filter_keywords(&key, keywords, &mut filtered, &self.model.keyword_types, &self.ignored_keywords);
@@ -676,7 +676,7 @@ impl Transaction<'_> {
     /// Records the kinds of content of a value that is about to be split at
     /// `|` or `;` (`pushSample`).
     pub fn push_sample(&self, location: &str, param: &str, sample: &[u8]) {
-        let sample_types = (*self.model.sample_types(sample)).clone();
+        let sample_types = self.model.sample_types(sample);
         self.observe(Observation::Sample { key: self.key(location, param), sample_types, seen: 0 });
     }
 

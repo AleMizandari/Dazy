@@ -5342,6 +5342,7 @@ dependencies = [
  "aho-corasick",
  "flate2",
  "log",
+ "parking_lot 0.12.5",
  "pcre2",
  "quick_cache",
  "regex",

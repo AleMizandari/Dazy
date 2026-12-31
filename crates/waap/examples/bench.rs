@@ -1,6 +1,6 @@
 //! Speed of content inspection on recorded traffic.
 //!
-//!     cargo run --release -p waf-waap --example bench -- <model> <dir-or-file>... [--threads N] [--rounds N] [--learning]
+//!     cargo run --release -p waf-waap --example bench -- <model> [<dir-or-file>...] [--synthetic N] [--threads N] [--rounds N] [--learning]
 //!
 //! Every request is judged as the proxy judges it: the headers, then the body
 //! on its own. With several threads, all of them share one model and, with
@@ -46,6 +46,39 @@ fn load(file: &PathBuf) -> Vec<Request> {
         .collect()
 }
 
+/// Traffic in which no request part repeats, as an attacker would send it, so
+/// the clean cache cannot help; one request in twenty carries an attack.
+fn synthetic(count: usize) -> Vec<Request> {
+    const ATTACKS: [&str; 5] = [
+        "1' OR '1'='1' -- ",
+        "<script>alert(document.cookie)</script>",
+        "../../../../etc/passwd",
+        "1;cat /etc/shadow",
+        "%27%20UNION%20SELECT%20password%20FROM%20users--",
+    ];
+    (0..count)
+        .map(|i| {
+            let attack = (i % 20 == 0).then(|| ATTACKS[i / 20 % ATTACKS.len()]);
+            let headers = vec![
+                ("Host".into(), "shop.example".into()),
+                ("User-Agent".into(), format!("Mozilla/5.0 (X11; Linux x86_64) Gecko/{i} Firefox/{}", 100 + i % 40)),
+                ("Accept".into(), "text/html,application/json;q=0.9".into()),
+                ("Cookie".into(), format!("session={:016x}; cart={}", i.wrapping_mul(0x9e3779b97f4a7c15), i % 977)),
+            ];
+            if i % 4 == 0 {
+                let note = attack.unwrap_or("leave at the door");
+                let body = serde_json::json!({ "product": i, "quantity": i % 9, "note": format!("{note} {i}") }).to_string();
+                let mut headers = headers;
+                headers.push(("Content-Type".into(), "application/json".into()));
+                Request { method: "POST".into(), url: format!("/cart/items/{i}"), headers, body }
+            } else {
+                let search = attack.map_or_else(|| format!("blue+shirt+{i}"), |a| format!("{a}{i}"));
+                Request { method: "GET".into(), url: format!("/catalog/{i}?q={search}&page={}", i % 50), headers, body: String::new() }
+            }
+        })
+        .collect()
+}
+
 fn judge(model: &Model, tuning: &Tuning, learning: Option<&Learning>, source: &str, r: &Request) -> bool {
     let header = |name: &str| r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or("", |(_, v)| v.as_str());
     let origin = Origin { site: "site", source, user_agent: header("user-agent"), uri: &r.url, host: header("host"), cookie: header("cookie"), ..Default::default() };
@@ -61,17 +94,24 @@ fn judge(model: &Model, tuning: &Tuning, learning: Option<&Learning>, source: &s
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let model = Model::load(&args.next().ok_or("usage: bench <model> <dir-or-file>... [--threads N] [--rounds N] [--learning]")?)?;
-    let (mut inputs, mut threads, mut rounds, mut learn) = (Vec::new(), 1usize, 1usize, false);
+    let model = Model::load(&args.next().ok_or("usage: bench <model> [<dir-or-file>...] [--synthetic N] [--threads N] [--rounds N] [--learning]")?)?;
+    let (mut inputs, mut threads, mut rounds, mut learn, mut generated) = (Vec::new(), 1usize, 1usize, false, 0usize);
+    let number = |args: &mut dyn Iterator<Item = String>, flag: &str| args.next().and_then(|n| n.parse().ok()).ok_or(format!("{flag} needs a number"));
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--threads" => threads = args.next().and_then(|n| n.parse().ok()).ok_or("--threads needs a number")?,
-            "--rounds" => rounds = args.next().and_then(|n| n.parse().ok()).ok_or("--rounds needs a number")?,
+            "--threads" => threads = number(&mut args, "--threads")?,
+            "--rounds" => rounds = number(&mut args, "--rounds")?,
+            "--synthetic" => generated = number(&mut args, "--synthetic")?,
             "--learning" => learn = true,
-            path => files(&PathBuf::from(path), &mut inputs),
+            path if std::path::Path::new(path).exists() => files(&PathBuf::from(path), &mut inputs),
+            path => return Err(format!("no such file: {path}")),
         }
     }
-    let requests: Vec<Request> = inputs.iter().flat_map(load).collect();
+    let mut requests: Vec<Request> = inputs.iter().flat_map(load).collect();
+    requests.extend(synthetic(generated));
+    if requests.is_empty() {
+        return Err("no requests: give recorded traffic or --synthetic N".into());
+    }
     let bytes: usize = requests.iter().map(|r| r.url.len() + r.body.len() + r.headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>()).sum();
     let tuning = Tuning::default();
     let learning = learn.then(|| Learning::new(&model, Config::default()).expect("default config"));

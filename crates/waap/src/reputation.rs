@@ -37,6 +37,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+// Keyed by what senders send, so seeded at random: collisions cannot be planned.
+pub type Map<V> = HashMap<String, V, ahash::RandomState>;
+type Texts = HashSet<String, ahash::RandomState>;
+
 /// Declared next to the counters in the original and never used there: the
 /// number of senders is not limited by it, but by [`MAX_SENDERS`].
 pub const MAX_NUM_OF_KEYS_IN_COUNTER: usize = 100;
@@ -140,7 +144,7 @@ pub struct Output {
 /// The shared stage 2 state of all assets. One call per request, from any thread.
 #[derive(Debug, Default)]
 pub struct Reputation {
-    sites: Mutex<HashMap<String, D2Main>>,
+    sites: Mutex<Map<D2Main>>,
 }
 
 impl Reputation {
@@ -168,12 +172,12 @@ impl Reputation {
     }
 
     /// A copy of everything learned, per asset, for saving.
-    pub fn snapshot(&self) -> HashMap<String, D2Main> {
+    pub fn snapshot(&self) -> Map<D2Main> {
         self.lock().clone()
     }
 
     /// Replaces everything learned with a saved copy.
-    pub fn restore(&self, mut sites: HashMap<String, D2Main>) {
+    pub fn restore(&self, mut sites: Map<D2Main>) {
         for site in sites.values_mut() {
             site.fp_mitigation.bound();
             for bucket in site.behavior_analyzer.buckets.values_mut() {
@@ -187,7 +191,7 @@ impl Reputation {
         *self.lock() = sites;
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, D2Main>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Map<D2Main>> {
         // The state is plain counters, usable even if a holder of the lock panicked.
         self.sites.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -256,7 +260,7 @@ struct Counters {
 /// The senders of one kind: by source identifier, by User-Agent or by both.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Source {
-    sources: HashMap<String, Counters>,
+    sources: Map<Counters>,
 }
 
 impl Source {
@@ -401,12 +405,12 @@ struct BehaviorAnalyzer {
     count: u64,
     variance: f64,
     reputation_mean: f64,
-    buckets: HashMap<String, TopBucket>,
+    buckets: Map<TopBucket>,
 }
 
 impl Default for BehaviorAnalyzer {
     fn default() -> Self {
-        Self { count: INITIAL_COUNT, variance: INITIAL_VARIANCE, reputation_mean: INITIAL_MEAN, buckets: HashMap::new() }
+        Self { count: INITIAL_COUNT, variance: INITIAL_VARIANCE, reputation_mean: INITIAL_MEAN, buckets: Map::default() }
     }
 }
 
@@ -652,15 +656,15 @@ impl PolicyDataCounter {
 /// False-positive mitigation of one asset.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FpMitigationScore {
-    policy_data_url: HashMap<String, PolicyDataCounter>,
-    policy_data_param: HashMap<String, PolicyDataCounter>,
+    policy_data_url: Map<PolicyDataCounter>,
+    policy_data_param: Map<PolicyDataCounter>,
     /// What has already been counted once: URL+parameter pairs as true
     /// positives, User-Agent+source pairs as false positives. Both kinds of key
     /// share the one set, as in the original, where it only grows; here it is
     /// the newer half of [`MAX_HISTORY`], and `history_before` the older.
-    history: HashSet<String>,
+    history: Texts,
     #[serde(default)]
-    history_before: HashSet<String>,
+    history_before: Texts,
     counter: usize,
 }
 
@@ -742,7 +746,7 @@ fn bounded(name: &str) -> &str {
 }
 
 /// Keeps the `keep` entries of `map` that weigh most.
-fn keep_heaviest<V>(map: &mut HashMap<String, V>, keep: usize, weight: impl Fn(&V) -> f64) {
+fn keep_heaviest<V>(map: &mut Map<V>, keep: usize, weight: impl Fn(&V) -> f64) {
     if map.len() <= keep {
         return;
     }
@@ -1159,7 +1163,7 @@ mod tests {
         bucket.ips.sources = (0..MAX_SENDERS + 10).map(|i| (i.to_string(), Counters::default())).collect();
 
         let rep = Reputation::new();
-        rep.restore(HashMap::from([("s".to_string(), site)]));
+        rep.restore(Map::from_iter([("s".to_string(), site)]));
         let sites = rep.snapshot();
         let fp = &sites["s"].fp_mitigation;
         assert!(fp.policy_data_url.len() <= MAX_PLACES);
