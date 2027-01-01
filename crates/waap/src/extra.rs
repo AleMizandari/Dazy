@@ -26,6 +26,10 @@
 //!   stored procedures called by name, server variables printed, quotes built
 //!   from character codes, grants and new users, and always-true comparisons
 //!   followed by a comment; LDAP filters that match every entry.
+//! - What the test sets of other firewalls showed to be missed: commands for the
+//!   mail server behind a form, a machine's administrative Windows shares,
+//!   MongoDB's shell, scripts that time a query by keeping it busy, and
+//!   functions called the long way round (`alert?.(1)`).
 
 use crate::regex::Single;
 use std::sync::LazyLock;
@@ -183,7 +187,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
         calls_for: Vec<u64>,
     }
     static TABLE: LazyLock<Table> = LazyLock::new(|| {
-        let table: [(Construct, &[&str], &str); 35] = [
+        let table: [(Construct, &[&str], &str); 56] = [
             // -- addresses a server must not be made to fetch
             // the metadata services of the clouds, however the address is written around them
             (("ssrf_cloud_metadata", SSRF, 9.0), &["169.254.", "100.100.100.200", "metadata.google", "fd00:ec2", "a9fe:a9fe", "/meta-data", "/computemetadata", "kubernetes.default", "metadata.packet"], r"(?i)\b169\.254\.169\.254\b|\b169\.254\.170\.2\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b|\bfd00:ec2::254\b|::ffff:a9fe:a9fe|/latest/meta-data\b|/computeMetadata/v1\b|\bkubernetes\.default\.svc\b|\bmetadata\.packet\.net\b"),
@@ -256,6 +260,40 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
             (("ldap_filter", LDAP, 6.0), &[")(", "(&", "(|"], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&!]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)|^\s*\(\s*[&|]\s*\(\s*[\w-]+\s*[~<>]?=[^)]*\)\s*\("),
             // an LDAP filter that matches every entry
             (("ldap_true_filter", LDAP, 6.0), &[")(", "=*"], r"(?i)\)\s*\(\s*[&|]\s*\)|\(\s*(?:objectclass|cn|uid|mail|samaccountname|userpassword|sn|givenname|member)\s*=\s*\*\s*\)"),
+            // -- seen missed in GoTestWAF, OWASP CRS's tests and SecLists
+            // the shell of MongoDB called by name, and JavaScript that keeps a query busy to time it
+            (("nosql_script", "NoSQL Injection", 5.0), &["db."], r"(?:^|[;'\x22}/\s])db\.[\w$]{1,60}\.(?:insert|insertOne|insertMany|remove|drop|deleteOne|deleteMany|update|updateOne|updateMany|find|findOne|aggregate|mapReduce|save)\s*\(\s*[{\[)]"),
+            (("script_delay_loop", RCE, 7.0), &["while"], r"(?is)\bdo\s*\{[^}]{0,120}\bnew\s+date\b[^}]{0,60}\}\s*while\s*\(|^\s*while\s*\(\s*(?:true|1|!null|new\s+date(?:\(\))?|\+?infinity)\s*\)\s*(?:;|\{\s*\})?\s*$"),
+            // a line break, then a command for the mail server behind a contact form. Only
+            // near the start: somebody may paste a mail server's log into a long message.
+            (("mail_command", "Mail Injection", 7.0), &["rcpt", "mail from", "ehlo", "helo", "quit", "auth ", "capability", "fetch", "search", "top "], r"^[^\r\n]{0,80}[\r\n]+\s*(?:(?i:rcpt\s+to\s*:|mail\s+from\s*:\s*<?\S+@|(?:ehlo|helo)\s+[\w-]+(?:\.[\w-]+)+\s*(?:[\r\n]|$))|AUTH\s+(?:PLAIN|LOGIN|CRAM-MD5|\w+\s+[A-Za-z0-9+/]{12,}={0,2}\s*$)|TOP\s+\d+\s+\d+\s*$|[A-Z]\d{1,5}\s+(?:CAPABILITY|FETCH|LOGIN|EXAMINE|SEARCH|LOGOUT)\b)|^/?[\r\n]+\s*(?i:quit)\s*$"),
+            // the administrative shares of a Windows machine; an ordinary share is somebody's document
+            (("windows_admin_share", FILES, 7.0), &["$\\", "$/", "admin$", "ipc$", "ntuser.dat"], r"(?i)^\s*(?:\\\\|//)[^\\/\s]{1,100}[\\/](?:[a-z]|admin|ipc)\$(?:[\\/]|\s*$)|[\\/]ntuser\.dat\s*$"),
+            (("os_command_chain", RCE, 8.0), &["getent", "set /a", "regedit", "reg query", "reg add", "reg save", "iwmi", "invoke-"], r"(?i)^[^\r\n;|&]{0,80}(?:;|\|\|?|&&?|\n|`|\$\()\s*(?:getent\s+(?:hosts|passwd|group|shadow)\b|set\s+/a\s+\S|regedit(?:\.exe)?\s+/[a-z]\b|reg(?:\.exe)?\s+(?:query|add|save)\s+\S|iwmi\s+-|invoke-(?:expression|webrequest|restmethod|wmimethod|command)\b)"),
+            (("windows_batch_loop", RCE, 6.0), &["for /"], r"(?i)\bfor\s+/[dflr]\b.{0,120}%{1,2}[a-z]\s+in\s*\(.{0,200}\)\s*do\b"),
+            (("fork_bomb", RCE, 8.0), &["(){", "() {"], r":\s*\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}"),
+            // Perl code inside a string, and Node's own module loader
+            (("perl_interpolation", RCE, 8.0), &["@{"], r"(?i)@\{\s*\[\s*(?:system|exec|qx|open|eval|keys\s+%env|&\s*core::)"),
+            (("node_internals", RCE, 8.0), &["require.main", "_load(", "$$nd_func$$"], r"(?i)\brequire\.main\.constructor\b|\bconstructor\._load\s*\(|_\$\$nd_func\$\$_"),
+            // a dialog or `eval` called the long way round, to get past a filter on `alert(`
+            (("script_indirect_call", "Cross Site Scripting", 7.0), &["alert", "prompt", "confirm", "eval"], r"(?i)\b(?:alert|prompt|confirm|eval)\s*(?:\?\.\s*\(|\.\s*(?:call|apply)\s*\()|\beval\s*\(\s*atob\s*\("),
+            // `<` and `>` as the characters that become them in another character set
+            (("script_disguised_tag", "Cross Site Scripting", 7.0), &["%u00ab", "%u00bc", "«", "¼"], r"(?is)(?:%u00ab|%u00bc|«|¼)\s*script\b.{1,300}?(?:%u00ab|%u00bc|«|¼)\s*/\s*script\b"),
+            (("xml_include", "XML External Entity", 7.0), &["xinclude", "xi:include"], r"(?i)<\s*xi:include\b|xmlns:\w+\s*=\s*['\x22]https?://www\.w3\.org/2001/xinclude['\x22]"),
+            // more ways to write an address that only a server follows
+            (("ssrf_scheme", SSRF, 7.0), &["url:", "jar:file"], r"(?i)^\s*(?:url:(?:file|https?|ftp|jar)|jar:file):"),
+            (("ssrf_internal_address", SSRF, 5.0), &["://[f"], r"(?i)^\s*https?://\[(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):[0-9a-f:.]*(?:%[\w.-]+)?\](?::\d+)?(?:[/?#]\S*)?\s*$"),
+            (("ldap_password_match", LDAP, 7.0), &["userpassword:"], r"(?i)\buserpassword:\d+(?:\.\d+)+:="),
+            (("system_path", FILES, 7.0), &["proc/"], r"(?i)^\s*/proc/(?:interrupts|loadavg|modules|partitions|filesystems|kallsyms|iomem|ioports|stat|swaps|uptime|devices)\s*$"),
+            // a line break that only appears once the characters are cut down to one byte
+            (("encoded_header", "HTTP Response Splitting", 8.0), &["嘍", "嘊"], r"(?i)(?:嘍|嘊)\s*(?:set-cookie|location|content-type|refresh)\s*:"),
+            // -- more SQL
+            // Oracle's packages that reach other machines, and a delay whatever its argument
+            (("sql_server_access", SQL, 8.0), &["utl_", "httpuritype", "pg_sleep", "dbms_ldap"], r"(?i)\b(?:utl_http|utl_inaddr|utl_smtp|utl_tcp|dbms_ldap)\s*\.\s*\w|\bhttpuritype\s*\(|\bpg_sleep(?:_for|_until)?\s*\(\s*[\w'\[]"),
+            // a thing compared with itself, where a query chooses what to answer
+            (("sql_tautology", SQL, 6.0), &["when", "if(", "if (", "make_set", "elt(", "between"], r"(?i)\bcase\s+when\s*\(?\s*([\w\[\]]{1,24})\s*=\s*\1[\s)]|\b(?:iif|if|make_set|elt)\s*\(\s*([\w\[\]]{1,24})\s*=\s*\2\s*[,)]|^\s*['\x22)]*\s*or\s+\d+\s+between\s+\d+\s+and\s+\d+\s*(?:--.*|#.*)?$"),
+            (("sql_quote_disguised", SQL, 6.0), &["’", "‘"], r"(?i)(?:’|‘)\s*(?:or|and)\s*(?:’|‘)?\w{1,20}(?:’|‘)?\s*="),
+            (("sql_variable_assignment", SQL, 7.0), &["set @"], r"(?i);\s*set\s+@\w{1,40}\s*=\s*(?:b'[01]|0x[0-9a-f]|concat\b|\(?\s*select\b)"),
         ];
         let mut literals: Vec<&str> = Vec::new();
         let mut calls_for: Vec<u64> = Vec::new();
