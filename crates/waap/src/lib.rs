@@ -5,6 +5,7 @@
 //! Nothing here knows about the proxy. Values are bytes, since nothing a client
 //! sends is guaranteed to be text.
 
+pub mod content_encoding;
 pub mod deep_parser;
 pub mod engine;
 pub mod extra;

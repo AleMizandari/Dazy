@@ -212,6 +212,7 @@ export const ACTIONS: Record<string, [string, "danger" | "warning" | "success" |
   "waf-blocked": ["WAF blocked", "danger"],
   "waf-over-time": ["Over time", "danger"],
   "waf-too-large": ["Too large", "danger"],
+  "waf-unreadable": ["Unreadable", "danger"],
   "waf-busy": ["Busy", "warning"],
   "waf-partly-read": ["Partly read", ""],
   "rate-limited": ["Rate limited", "warning"],

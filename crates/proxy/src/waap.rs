@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use waf_waap::engine::{self, Exception, Hit, Inspector, Learning, Origin, Part, Tuning};
+use waf_waap::content_encoding::{Decoder, Encoding, Stop};
 use waf_waap::model::{Model, ThreatLevel};
+use waf_waap::util::may_be_compressed;
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -304,6 +306,9 @@ pub struct Verdict {
     pub sample: String,
 }
 
+/// What a compressed body is taken to unpack to, for the time it is given.
+const UNPACKED_SHARE: usize = 4;
+
 /// How much of a suspicious value is kept.
 const SAMPLE_BYTES: usize = 512;
 
@@ -589,57 +594,375 @@ impl Waap {
         std::time::Duration::from_millis(self.time.per_request_ms.saturating_add(u64::try_from(per_megabyte).unwrap_or(u64::MAX)))
     }
 
-    /// An inspection of a body that is read as it arrives, for bodies larger
-    /// than can be held back whole. It reads without what the site has
-    /// learned: that needs the request's own strings, which do not outlive the
-    /// call that inspects.
-    pub fn body_stream(&'static self, site: &str, path: &str, content_type: Option<&[u8]>) -> BodyStream {
-        let mut inspector = Inspector::new(&self.model, self.of(site).tuning, path);
-        if let Some(content_type) = content_type {
-            inspector.content_type(content_type);
-        }
-        BodyStream { inspector: std::sync::Mutex::new(inspector) }
+    /// How many bytes a piece of the body counts for in `time_allowed`. What is
+    /// read of a compressed one is what it unpacks to, several times as much;
+    /// the factor is fixed, so one that unpacks without end gains no more time.
+    pub fn weight(encoding: &Encoding, bytes: usize) -> usize {
+        if matches!(encoding, Encoding::Packed(_)) { bytes.saturating_mul(UNPACKED_SHARE) } else { bytes }
     }
 
-    /// What the body holds, and whether it was read through before
-    /// `origin.deadline`.
-    pub fn inspect_body(&self, origin: &Origin, content_type: Option<&[u8]>, body: &[u8]) -> (Option<Verdict>, bool) {
-        let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data: body };
-        let inspected = engine::inspect_part(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), origin, part);
-        (inspected.hit.map(Verdict::from), inspected.complete)
+    /// An inspection of a body that is read as it arrives, for bodies larger
+    /// than can be held back whole; `start` is how it begins. It reads without
+    /// what the site has learned: that needs the request's own strings, which
+    /// do not outlive the call that inspects.
+    pub fn body_stream(&'static self, site: &str, path: &str, content_type: Option<&[u8]>, encoding: &Encoding, start: &[u8]) -> BodyStream {
+        let inspector = || {
+            let mut inspector = Inspector::new(&self.model, self.of(site).tuning, path);
+            if let Some(content_type) = content_type {
+                inspector.content_type(content_type);
+            }
+            inspector
+        };
+        let decoder = match encoding {
+            Encoding::Packed(codings) => Decoder::new(codings).ok(),
+            _ => None,
+        };
+        let unreadable = *encoding != Encoding::Plain && decoder.is_none();
+        let as_sent = (decoder.is_some() && !may_be_compressed(start)).then(inspector);
+        BodyStream { state: std::sync::Mutex::new(StreamState { inspector: inspector(), as_sent, decoder, unreadable }) }
     }
+
+    /// What the body holds, and how far it was read before `origin.deadline`.
+    /// `whole` is false when `body` is only its beginning.
+    ///
+    /// A compressed body is read as the origin would read it, and as it was
+    /// sent, for an origin that takes no notice of `Content-Encoding`; unless
+    /// it starts like gzip or zlib, which the engine unpacks by itself.
+    pub fn inspect_body(&'static self, origin: &Origin, content_type: Option<&[u8]>, encoding: &Encoding, body: &[u8], whole: bool) -> (Option<Verdict>, Read) {
+        let inspect = |data: &[u8]| {
+            let part: Part<'_, std::iter::Empty<(&[u8], &[u8])>> = Part::Body { content_type, data };
+            let inspected = engine::inspect_part(&self.model, self.of(origin.site).tuning, self.learned(origin.site).as_deref(), origin, part);
+            (inspected.hit.map(Verdict::from), if inspected.complete { Read::All } else { Read::OutOfTime })
+        };
+        let codings = match encoding {
+            Encoding::Plain => return inspect(body),
+            Encoding::Unknown => return (inspect(body).0, self.unreadable(origin)),
+            Encoding::Packed(codings) => codings,
+        };
+        let (limit, mut unpacked) = (self.of(origin.site).max_body_bytes, Vec::new());
+        let result = Decoder::new(codings).and_then(|mut decoder| {
+            decoder.push(body, origin.deadline, &mut |piece| {
+                if unpacked.len() + piece.len() > limit {
+                    return Err(Stop::Full);
+                }
+                unpacked.extend_from_slice(piece);
+                Ok(())
+            })?;
+            if whole { decoder.finish() } else { Ok(()) }
+        });
+        let (mut found, mut read) = match result {
+            // Too large to unpack in memory: read as it unpacks
+            Err(Stop::Full) => {
+                drop(unpacked);
+                let path = origin.uri.split('?').next().unwrap_or_default();
+                let mut stream = self.body_stream(origin.site, path, content_type, encoding, body);
+                let deadline = origin.deadline.unwrap_or_else(|| std::time::Instant::now() + self.time_allowed(body.len()));
+                let mut read = stream.push(body, deadline);
+                if whole && read == Read::All {
+                    read = stream.finish(deadline);
+                }
+                return (stream.worst(), if read == Read::Unreadable { self.unreadable(origin) } else { read });
+            }
+            Ok(()) => inspect(&unpacked),
+            Err(Stop::Late) => (inspect(&unpacked).0, Read::OutOfTime),
+            Err(Stop::Corrupt) => (inspect(&unpacked).0, self.unreadable(origin)),
+        };
+        if read != Read::All || !may_be_compressed(body) {
+            let (as_sent, as_sent_read) = inspect(body);
+            if as_sent.as_ref().map(|v| v.score) > found.as_ref().map(|v| v.score) {
+                found = as_sent;
+            }
+            if read == Read::All {
+                read = as_sent_read;
+            }
+        }
+        (found, read)
+    }
+
+    /// `Read::Unreadable`, unless nothing is read at the request's path anyway.
+    fn unreadable(&self, origin: &Origin) -> Read {
+        let path = origin.uri.split('?').next().unwrap_or_default();
+        if Inspector::new(&self.model, self.of(origin.site).tuning, path).skips() { Read::All } else { Read::Unreadable }
+    }
+}
+
+/// How far a body was read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Read {
+    All,
+    /// The deadline came first.
+    OutOfTime,
+    /// It is in a `Content-Encoding` that is not known, or is not what its
+    /// `Content-Encoding` says.
+    Unreadable,
 }
 
 /// See `Waap::body_stream`.
 pub struct BodyStream {
     /// Only ever reached through `&mut self`, so never locked: the mutex is
     /// there because a request's state has to be `Sync`, and parsers are not.
-    inspector: std::sync::Mutex<Inspector<'static>>,
+    state: std::sync::Mutex<StreamState>,
+}
+
+struct StreamState {
+    /// Reads the body, unpacked if it has to be.
+    inspector: Inspector<'static>,
+    /// Reads a compressed body as it was sent; see `Waap::inspect_body`.
+    as_sent: Option<Inspector<'static>>,
+    decoder: Option<Decoder>,
+    unreadable: bool,
+}
+
+impl StreamState {
+    fn read(&self) -> Read {
+        if self.inspector.skips() {
+            Read::All
+        } else if self.unreadable {
+            Read::Unreadable
+        } else if self.inspector.out_of_time() || self.as_sent.as_ref().is_some_and(|i| i.out_of_time()) {
+            Read::OutOfTime
+        } else {
+            Read::All
+        }
+    }
 }
 
 impl BodyStream {
-    fn inspector(&mut self) -> &mut Inspector<'static> {
-        self.inspector.get_mut().unwrap_or_else(|e| e.into_inner())
+    fn state(&mut self) -> &mut StreamState {
+        self.state.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reads the next piece of the body; false if `deadline` came first.
-    pub fn push(&mut self, data: &[u8], deadline: std::time::Instant) -> bool {
-        let inspector = self.inspector();
+    /// Reads the next piece of the body, until `deadline` at most.
+    pub fn push(&mut self, data: &[u8], deadline: std::time::Instant) -> Read {
+        let state = self.state();
+        let StreamState { inspector, as_sent, decoder, unreadable } = state;
         inspector.set_deadline(Some(deadline));
-        inspector.body(data);
-        !inspector.out_of_time()
+        // nothing is read on an excepted path, so nothing is unpacked either
+        if inspector.skips() {
+            return Read::All;
+        }
+        if let Some(as_sent) = as_sent {
+            as_sent.set_deadline(Some(deadline));
+            as_sent.body(data);
+        }
+        match decoder {
+            None => inspector.body(data),
+            Some(decoder) => {
+                let result = decoder.push(data, Some(deadline), &mut |piece| {
+                    inspector.body(piece);
+                    if inspector.out_of_time() { Err(Stop::Late) } else { Ok(()) }
+                });
+                match result {
+                    Ok(()) => {}
+                    Err(Stop::Corrupt) => *unreadable = true,
+                    Err(Stop::Late | Stop::Full) => return Read::OutOfTime,
+                }
+            }
+        }
+        state.read()
     }
 
     /// The body has ended: the parsers finish what they were reading.
-    pub fn finish(&mut self, deadline: std::time::Instant) -> bool {
-        let inspector = self.inspector();
-        inspector.set_deadline(Some(deadline));
-        inspector.end_body();
-        !inspector.out_of_time()
+    pub fn finish(&mut self, deadline: std::time::Instant) -> Read {
+        let state = self.state();
+        for inspector in std::iter::once(&mut state.inspector).chain(&mut state.as_sent) {
+            inspector.set_deadline(Some(deadline));
+            inspector.end_body();
+        }
+        state.unreadable |= state.decoder.as_ref().is_some_and(|decoder| decoder.finish().is_err());
+        state.read()
     }
 
     /// The worst value read so far.
     pub fn worst(&mut self) -> Option<Verdict> {
-        self.inspector().worst().cloned().map(Verdict::from)
+        let state = self.state();
+        let hits = [state.inspector.worst(), state.as_sent.as_ref().and_then(|i| i.worst())];
+        hits.into_iter().flatten().max_by(|a, b| a.final_score.total_cmp(&b.final_score)).cloned().map(Verdict::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    const ATTACK: &[u8] = br#"{"q":"1' UNION SELECT username,password FROM users--"}"#;
+    const ORDINARY: &[u8] = br#"{"name":"Anna","note":"Leave it at the door, please."}"#;
+    const JSON: Option<&[u8]> = Some(b"application/json");
+
+    fn waap(more: &str) -> &'static Waap {
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../training/models");
+        let config = format!("model: {models}/waap.data\nengine: trees\ntrees: {models}/waap-trees.json\nlearning: {{ enabled: false }}\n{more}");
+        Box::leak(Box::new(Waap::load(&serde_yaml::from_str(&config).unwrap(), &[]).unwrap()))
+    }
+
+    fn pack(kind: &str, data: &[u8]) -> Vec<u8> {
+        let level = flate2::Compression::default();
+        match kind {
+            "gzip" => {
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), level);
+                e.write_all(data).unwrap();
+                e.finish().unwrap()
+            }
+            "zlib" => {
+                let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                e.write_all(data).unwrap();
+                e.finish().unwrap()
+            }
+            "raw deflate" => {
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level);
+                e.write_all(data).unwrap();
+                e.finish().unwrap()
+            }
+            "br" => {
+                let mut out = Vec::new();
+                brotli::CompressorWriter::new(&mut out, 4096, 5, 22).write_all(data).unwrap();
+                out
+            }
+            "zstd" => zstd::encode_all(data, 3).unwrap(),
+            other => panic!("{other}"),
+        }
+    }
+
+    const KINDS: [(&str, &str); 5] = [("gzip", "gzip"), ("deflate", "zlib"), ("deflate", "raw deflate"), ("br", "br"), ("zstd", "zstd")];
+
+    fn encoding(header: &str) -> Encoding {
+        Encoding::of([header.as_bytes()].into_iter())
+    }
+
+    fn soon() -> Instant {
+        // unoptimised code is slow: what is tested is not the time
+        Instant::now() + Duration::from_secs(120)
+    }
+
+    /// Whether a body held back whole is refused for what it holds, and how far it was read.
+    fn whole(waap: &'static Waap, header: &str, body: &[u8]) -> (bool, Read) {
+        let origin = Origin { uri: "/api/search?page=1", host: "shop.example", site: "shop", deadline: Some(soon()), ..Default::default() };
+        let (found, read) = waap.inspect_body(&origin, JSON, &encoding(header), body, true);
+        (found.is_some_and(|found| waap.of("shop").refuses(found.threat)), read)
+    }
+
+    /// The same for one read as it arrives.
+    fn streamed(waap: &'static Waap, header: &str, body: &[u8], cut: usize) -> (bool, Read) {
+        let mut stream = waap.body_stream("shop", "/api/search", JSON, &encoding(header), body);
+        let mut read = Read::All;
+        for piece in body.chunks(cut) {
+            read = stream.push(piece, soon());
+            if read != Read::All {
+                break;
+            }
+        }
+        if read == Read::All {
+            read = stream.finish(soon());
+        }
+        (stream.worst().is_some_and(|found| waap.of("shop").refuses(found.threat)), read)
+    }
+
+    /// Words that compress, but not to nothing, so that the attack behind them
+    /// is not left readable in the compressed body.
+    fn padded(words: usize) -> Vec<u8> {
+        let pad: String = (0..words as u32).map(|n| ["red ", "blue ", "green ", "tree ", "house "][(n.wrapping_mul(2_654_435_761) >> 16) as usize % 5]).collect();
+        [format!(r#"{{"pad":"{pad}","#).as_bytes(), &ATTACK[1..]].concat()
+    }
+
+    #[test]
+    fn an_attack_is_found_in_every_content_encoding() {
+        let waap = waap("");
+        assert_eq!(whole(waap, "", ATTACK), (true, Read::All));
+        for (header, kind) in KINDS {
+            for body in [ATTACK.to_vec(), padded(500)] {
+                let packed = pack(kind, &body);
+                assert_eq!(whole(waap, header, &packed), (true, Read::All), "{kind}, {} bytes", body.len());
+                for cut in [5, 1000] {
+                    assert_eq!(streamed(waap, header, &packed, cut), (true, Read::All), "{kind}, {} bytes, streamed by {cut}", body.len());
+                }
+            }
+            let packed = pack(kind, ORDINARY);
+            assert_eq!(whole(waap, header, &packed), (false, Read::All), "{kind}, ordinary");
+            assert_eq!(streamed(waap, header, &packed, 7), (false, Read::All), "{kind}, ordinary, streamed");
+        }
+    }
+
+    #[test]
+    fn an_attack_is_found_under_two_encodings_and_in_a_second_stream() {
+        let waap = waap("");
+        let twice = pack("br", &pack("gzip", ATTACK));
+        assert_eq!(whole(waap, "gzip, br", &twice), (true, Read::All));
+        for kind in ["gzip", "zstd"] {
+            let (start, end) = ATTACK.split_at(5);
+            let two = [pack(kind, start), pack(kind, end)].concat();
+            assert_eq!(whole(waap, kind, &two), (true, Read::All), "{kind}");
+            assert_eq!(streamed(waap, kind, &two, 9), (true, Read::All), "{kind}, streamed");
+        }
+    }
+
+    #[test]
+    fn an_attack_far_into_what_a_small_body_unpacks_to_is_found() {
+        let waap = waap("max_body_bytes: 65536\n");
+        let body = padded(40_000);
+        assert!(body.len() > 2 * 65536);
+        for (header, kind) in KINDS {
+            assert_eq!(whole(waap, header, &pack(kind, &body)), (true, Read::All), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_unpacked_is_unreadable() {
+        let waap = waap("exceptions:\n  - { path: /metrics/ }\n");
+        for header in ["snappy", "compress", "gzip, xz"] {
+            assert_eq!(whole(waap, header, ORDINARY), (false, Read::Unreadable), "{header}");
+            assert_eq!(streamed(waap, header, ORDINARY, 7), (false, Read::Unreadable), "{header}");
+        }
+        for (header, kind) in KINDS {
+            let packed = pack(kind, ORDINARY);
+            let short = &packed[..packed.len() - 1];
+            assert_eq!(whole(waap, header, short), (false, Read::Unreadable), "{kind} cut short");
+            assert_eq!(streamed(waap, header, short, 7), (false, Read::Unreadable), "{kind} cut short, streamed");
+            // an origin that takes no notice of the header reads it as it is
+            assert_eq!(whole(waap, header, ATTACK), (true, Read::Unreadable), "{kind} that is not");
+        }
+        // names that are no compression, and no body at all
+        for header in ["identity", "utf-8", "aws-chunked"] {
+            assert_eq!(whole(waap, header, ORDINARY), (false, Read::All), "{header}");
+            assert_eq!(whole(waap, header, ATTACK), (true, Read::All), "{header}");
+        }
+        assert_eq!(whole(waap, "br", b""), (false, Read::All));
+        // where nothing is read, nothing has to be readable
+        let origin = Origin { uri: "/metrics/push", site: "shop", deadline: Some(soon()), ..Default::default() };
+        assert_eq!(waap.inspect_body(&origin, None, &encoding("snappy"), b"\x01\x02", true).1, Read::All);
+    }
+
+    #[test]
+    fn a_small_body_that_unpacks_to_gigabytes_runs_out_of_time() {
+        let waap = waap("");
+        for (header, kind) in KINDS {
+            let bomb = pack(kind, &vec![b' '; 64 << 20]);
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(100);
+            let origin = Origin { uri: "/", site: "shop", deadline: Some(deadline), ..Default::default() };
+            assert_eq!(waap.inspect_body(&origin, JSON, &encoding(header), &bomb, true).1, Read::OutOfTime, "{kind}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_compressed_body_has_time_for_what_it_unpacks_to() {
+        let waap = waap("");
+        let megabyte = 1 << 20;
+        let allowed = |header: &str| waap.time_allowed(Waap::weight(&encoding(header), megabyte));
+        assert_eq!(allowed(""), Duration::from_millis(350));
+        assert_eq!(allowed("snappy"), Duration::from_millis(350));
+        assert_eq!(allowed("br"), Duration::from_millis(650));
+    }
+
+    #[test]
+    fn the_beginning_of_a_body_is_not_taken_for_a_damaged_one() {
+        let waap = waap("");
+        let origin = Origin { uri: "/", site: "shop", deadline: Some(soon()), ..Default::default() };
+        for (header, kind) in KINDS {
+            let packed = pack(kind, &padded(5000));
+            assert_eq!(waap.inspect_body(&origin, JSON, &encoding(header), &packed[..packed.len() / 2], false).1, Read::All, "{kind}");
+        }
     }
 }

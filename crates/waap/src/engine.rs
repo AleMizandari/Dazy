@@ -1399,6 +1399,11 @@ impl<'a> Inspector<'a> {
         self.deep.key.clear();
     }
 
+    /// An exception covers the whole path: nothing of the request is read.
+    pub fn skips(&self) -> bool {
+        self.skip
+    }
+
     /// Keeps every scored value from here on, for [`Inspector::take_scored`].
     pub fn collect_scored(&mut self) {
         self.sink.scored.get_or_insert_with(Vec::new);

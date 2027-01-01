@@ -5230,9 +5230,11 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "boring",
+ "brotli",
  "bytes",
  "clap",
  "env_logger",
+ "flate2",
  "form_urlencoded",
  "futures-util",
  "http",
@@ -5258,6 +5260,7 @@ dependencies = [
  "waf-stats",
  "waf-waap",
  "waf-xdp",
+ "zstd",
 ]
 
 [[package]]
@@ -5342,6 +5345,8 @@ version = "0.4.0"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "alloc-stdlib",
+ "brotli",
  "flate2",
  "log",
  "parking_lot 0.12.5",
@@ -5353,6 +5358,7 @@ dependencies = [
  "serde_json",
  "tikv-jemallocator",
  "waf-rules",
+ "zstd",
 ]
 
 [[package]]

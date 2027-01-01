@@ -232,7 +232,7 @@ impl Preconditions {
             // For the last occurrence looked at, and for single characters, the
             // neighbours are not examined: every variant is assumed present.
             let all = !literal.literal && (seen[id] == MAX_OCCURRENCES - 1 || literal.len == 1);
-            seen[id] = if all { MAX_OCCURRENCES } else { seen[id] + 1 };
+            seen[id] = if all { MAX_OCCURRENCES } else { seen[id].saturating_add(1) };
 
             let before = !all && found.start() > 0 && is_word_char(value[found.start() - 1]);
             let after = !all && found.end() < value.len() && is_word_char(value[found.end()]);
