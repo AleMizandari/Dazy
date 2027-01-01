@@ -9,6 +9,7 @@
   import { allSites } from "../lib/sites";
   import { capitalize } from "../lib/format";
   import Icon from "./Icon.svelte";
+  import Logo from "./Logo.svelte";
   import ReviewDialog from "./ReviewDialog.svelte";
 
   let { crumbs, site, children }: { crumbs: [string | null, string][]; site?: string; children: Snippet } = $props();
@@ -73,7 +74,7 @@
 
 <div class="shell">
   <aside>
-    <a href="/sites" class="logo"><span class="mark"><Icon name="mark" size={14} /></span>Dazy</a>
+    <a href="/sites" class="logo"><Logo height={22} /></a>
     {#if site}
       <div class="gap16"></div>
       <a href="/sites" class="back"><Icon name="chevron-left" />All sites</a>
@@ -159,16 +160,6 @@
     font-size: 15px;
     line-height: 23px;
     font-weight: 600;
-  }
-  .mark {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    background: var(--text);
-    color: white;
   }
   .gap12 {
     height: 12px;

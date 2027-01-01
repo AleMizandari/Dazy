@@ -7,7 +7,7 @@ export interface Series {
 }
 
 /// The charts' colours, by what they show.
-export const BLUE = "#2563eb";
+export const BLUE = "#0153e0";
 export const ORANGE = "#ea6a2f";
 export const GREEN = "#16a37a";
 

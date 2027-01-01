@@ -7,8 +7,8 @@
   --border: #d5dbe3;
   --text: #111827;
   --muted: #5b6472;
-  --primary: #2563eb;
-  --primary-bg: #e9f0fe;
+  --primary: #0153e0;
+  --primary-bg: #e6eefc;
   --on-primary: #ffffff;
   --success: #16a34a;
   --success-bg: #e8f6ee;
@@ -318,7 +318,7 @@ table.table {
 }
 
 .btn.primary:hover {
-  background: #1d4ed8;
+  background: #0143b4;
 }
 
 .btn.ghost {

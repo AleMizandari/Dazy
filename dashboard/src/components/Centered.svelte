@@ -1,14 +1,14 @@
 <script lang="ts">
   // Signing in and taking an invitation: alone in the middle of the page.
   import type { Snippet } from "svelte";
-  import Icon from "./Icon.svelte";
+  import Logo from "./Logo.svelte";
 
   let { title, children }: { title: string; children: Snippet } = $props();
 </script>
 
 <div class="page">
   <div class="box">
-    <div class="logo"><span class="mark"><Icon name="mark" size={14} /></span>Dazy</div>
+    <div class="logo"><Logo height={26} /></div>
     <h1>{title}</h1>
     {@render children()}
   </div>
@@ -35,15 +35,5 @@
     gap: 10px;
     font-size: 15px;
     font-weight: 600;
-  }
-  .mark {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    background: var(--text);
-    color: white;
   }
 </style>
