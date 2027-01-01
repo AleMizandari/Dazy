@@ -325,8 +325,8 @@ cache:
 # client's packets to the proxy's listening ports are dropped on arrival, before
 # the TCP handshake, instead of each connection being accepted and refused. The
 # proxy makes its own table at start and removes it at shutdown; nothing but
-# its ports is filtered, so a ban never cuts off SSH. Needs the nft command
-# (nftables 1.0.8 or later) and CAP_NET_ADMIN, e.g. in the systemd unit:
+# its TCP ports is filtered, so a ban never cuts off SSH, UDP or ping. Needs the
+# nft command and CAP_NET_ADMIN, e.g. in the systemd unit:
 #   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 # If the table cannot be made, the shield refuses banned clients by itself.
 # With `xdp`, bans are dropped at the network card instead, by an XDP program,

@@ -89,6 +89,7 @@ fn setup_script(table: &str, chain: &str, ports: &[u16]) -> String {
          \tset c6 {{ type ipv6_addr; flags timeout; }}\n\
          \tchain {chain} {{\n\
          \t\ttype filter hook prerouting priority raw; policy accept;\n\
+         \t\tmeta l4proto != tcp accept\n\
          \t\ttcp dport != {{ {ports} }} accept\n\
          \t\tip saddr @a4 counter drop\n\
          \t\tip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop\n\
@@ -289,7 +290,8 @@ mod tests {
         let script = setup_script("waf", "banned_7", &[80, 443]);
         assert!(script.contains("chain banned_7 {"));
         assert!(script.starts_with("add table inet waf\ndelete table inet waf\ntable inet waf {"));
-        assert!(script.contains("tcp dport != { 80, 443 } accept"));
+        // without the first, UDP and ping, which have no TCP port, would reach the drops
+        assert!(script.contains("meta l4proto != tcp accept\n\t\ttcp dport != { 80, 443 } accept\n\t\tip saddr"));
         assert!(script.contains("type filter hook prerouting priority raw; policy accept;"));
         assert!(script.contains("set a4 {") && script.contains("ip saddr @a4 counter drop"));
         assert!(script.contains("set c6 {") && script.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop"));
