@@ -89,6 +89,7 @@ fn setup_script(table: &str, chain: &str, ports: &[u16]) -> String {
          \tset c6 {{ type ipv6_addr; flags timeout; }}\n\
          \tchain {chain} {{\n\
          \t\ttype filter hook prerouting priority raw; policy accept;\n\
+         \t\tmeta l4proto != tcp accept\n\
          \t\ttcp dport != {{ {ports} }} accept\n\
          \t\tip saddr @a4 counter drop\n\
          \t\tip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop\n\
@@ -98,7 +99,9 @@ fn setup_script(table: &str, chain: &str, ports: &[u16]) -> String {
 }
 
 /// What the changes do to the table. A ban already there keeps its first
-/// timeout; a ban lifted that already ran out is no error (`destroy`).
+/// timeout. A ban to lift may have run out already, and deleting what is not
+/// there would fail the whole script, new bans included: it is added first.
+/// (`destroy` says the same in one line, but only since nftables 1.0.7.)
 fn changes_script(table: &str, changes: &[BanChange]) -> String {
     let mut out = String::new();
     for change in changes {
@@ -106,7 +109,7 @@ fn changes_script(table: &str, changes: &[BanChange]) -> String {
         let Some((set, elem)) = set_of(addr, prefix) else { continue };
         let _ = match *change {
             BanChange::Imposed { secs, .. } => writeln!(out, "add element inet {table} {set} {{ {elem} timeout {}s }}", secs.max(1)),
-            BanChange::Lifted { .. } => writeln!(out, "destroy element inet {table} {set} {{ {elem} }}"),
+            BanChange::Lifted { .. } => writeln!(out, "add element inet {table} {set} {{ {elem} timeout 1s }}\ndelete element inet {table} {set} {{ {elem} }}"),
         };
     }
     out
@@ -287,7 +290,8 @@ mod tests {
         let script = setup_script("waf", "banned_7", &[80, 443]);
         assert!(script.contains("chain banned_7 {"));
         assert!(script.starts_with("add table inet waf\ndelete table inet waf\ntable inet waf {"));
-        assert!(script.contains("tcp dport != { 80, 443 } accept"));
+        // without the first, UDP and ping, which have no TCP port, would reach the drops
+        assert!(script.contains("meta l4proto != tcp accept\n\t\ttcp dport != { 80, 443 } accept\n\t\tip saddr"));
         assert!(script.contains("type filter hook prerouting priority raw; policy accept;"));
         assert!(script.contains("set a4 {") && script.contains("ip saddr @a4 counter drop"));
         assert!(script.contains("set c6 {") && script.contains("ip6 saddr & ffff:ffff:ffff:ffff:: @c6 counter drop"));
@@ -312,8 +316,10 @@ mod tests {
             script,
             "add element inet waf a4 { 192.0.2.1 timeout 60s }\n\
              add element inet waf c6 { 2001:db8:1:2:: timeout 1s }\n\
-             destroy element inet waf a4 { 192.0.2.1 }\n\
-             destroy element inet waf c6 { 2001:db8:1:2:: }\n"
+             add element inet waf a4 { 192.0.2.1 timeout 1s }\n\
+             delete element inet waf a4 { 192.0.2.1 }\n\
+             add element inet waf c6 { 2001:db8:1:2:: timeout 1s }\n\
+             delete element inet waf c6 { 2001:db8:1:2:: }\n"
         );
     }
 

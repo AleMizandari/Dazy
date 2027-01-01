@@ -60,6 +60,9 @@ rules, and every protection setting. It is changed on any server and put in
 place on all of them. What belongs to one server stays in its own
 `/etc/dazy/waf.yaml`: listeners, the cache's size and folder, the event log,
 stats, the admin and fleet listeners, the firewall table and `ja4_database`.
+The shared settings do not choose where a server writes either: what it learned
+and the bots' lists are kept in `/var/lib/dazy`, whatever path
+`waap.learning.state_file` and `verified_bots.lists_file` name there.
 
 `dazy fleet init` starts it from the first server's settings. A fleet made
 before it existed starts it with `dazy config init` on one server; the others
