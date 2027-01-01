@@ -1049,6 +1049,75 @@ mod tests {
     }
 
     #[test]
+    fn attacks_other_test_sets_showed_us() {
+        let name = |value: &str| construct_or_command(value.as_bytes()).map(|(name, _, _)| name);
+        for (value, expected) in [
+            ("db.injection.insert({success:1});", "nosql_script"),
+            ("0;var date=new Date(); do{curDate = new Date();}while(curDate-date<10000)", "script_delay_loop"),
+            ("while(new Date);", "script_delay_loop"),
+            ("\nRCPT TO: test@evil.com\n", "mail_command"),
+            ("\r\nQUIT\r\n", "mail_command"),
+            ("\r\nV100 CAPABILITY\r\nV101 FETCH 4791", "mail_command"),
+            ("a@b.example\r\nEHLO test.com", "mail_command"),
+            (r"\\::1\c$\users\default\ntuser.dat", "windows_admin_share"),
+            (r"\\10.0.0.5\ADMIN$", "windows_admin_share"),
+            ("| set /a 3482*7301", "os_command_chain"),
+            ("|getent hosts somehost.example.&", "os_command_chain"),
+            (r"; regedit /E c:\ads\file.txt HKEY_CURRENT_USER", "os_command_chain"),
+            ("FOR /D %a IN (dirs) DO abc", "windows_batch_loop"),
+            (":(){ :|:& };:", "fork_bomb"),
+            ("@{[system 'whoami']}", "perl_interpolation"),
+            ("#{require.main.constructor._load(foo)}", "node_internals"),
+            ("alert.call(%20, \"XSS\");", "script_indirect_call"),
+            ("alert?.(document?.cookie)", "script_indirect_call"),
+            ("eval(atob(\"YWxlcnQoKQ==\"))", "script_indirect_call"),
+            ("%u00abscript%u00bballert(1)%u00ab/script%u00bb", "script_disguised_tag"),
+            ("<a xmlns:xi=\"http://www.w3.org/2001/XInclude\"><xi:include href=\"http://x.example/\"/></a>", "xml_include"),
+            ("url:file://foo.bar", "ssrf_scheme"),
+            ("http://[fe80::1%zone1]", "ssrf_internal_address"),
+            ("userPassword:2.5.13.18:=123", "ldap_password_match"),
+            ("/proc/interrupts", "system_path"),
+            ("/嘍Set-cookie:crlf=injection", "encoded_header"),
+            ("'||UTL_HTTP.REQUEST", "sql_server_access"),
+            ("pg_sleep(__TIME__)--", "sql_server_access"),
+            ("(CASE WHEN 51=51 THEN 51 ELSE NULL END)", "sql_tautology"),
+            (" or 2 between 1 and 3", "sql_tautology"),
+            ("1’ OR ’1’=’x’#", "sql_quote_disguised"),
+            ("mod(1,1);SET @a=b'0111001101", "sql_variable_assignment"),
+        ] {
+            assert_eq!(name(value), Some(expected), "{value}");
+        }
+        for ordinary in [
+            "please update the db. insert the new rows first",
+            "my db.find is slow",
+            "do { work } while (waiting)",
+            "I want to\nquit",
+            "Paper sizes:\nA4 list of printers\nA5 search results",
+            "Problems:\nauth login is broken\ntop 10 fixes",
+            "Hi,\nhelo is how he spells hello",
+            "Dear team,\nsearch for the invoice and fetch it",
+            r"\\fileserver\documents\report.docx",
+            "it costs 5$/month or 50$/year",
+            "set /a is how batch files do sums",
+            "waiting for /dev/sda",
+            "the alert calls a function; please confirm. Apply by Friday",
+            "confirm.\nCall me back",
+            "«Script» is a French word for scénario",
+            "https://[2001:db8::1]/",
+            "my userpassword: 12345",
+            "pg_sleep() is a function of PostgreSQL",
+            "3 or 4 between 5 and 6 pm",
+            "the case when a customer = a company",
+            "the boys’ or girls’ team",
+            "reset; set @ 5 o'clock",
+            "follow @{name} or @{[tag]}",
+            "java.lang.NullPointerException at com.example.Main",
+        ] {
+            assert_eq!(name(ordinary), None, "{ordinary}");
+        }
+    }
+
+    #[test]
     fn names_that_are_attacks() {
         let name = |text: &str| name_construct(text).map(|(name, _, score)| (name, score));
         assert_eq!(name("__proto__.isAdmin"), Some(("prototype_key", 8.0)));
