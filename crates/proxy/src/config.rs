@@ -651,6 +651,11 @@ impl AcmeConfig {
 /// Where this server's agent puts the answers to the authorities' challenges.
 pub const AGENT_ACME: &str = "/var/lib/dazy/acme";
 
+/// Where a server of a fleet keeps what it learned and the bots' lists, as
+/// the starter configuration has them.
+const FLEET_LEARNED: &str = "/var/lib/dazy/waap-learning.json";
+const FLEET_BOT_LISTS: &str = "/var/lib/dazy/bot-lists.json";
+
 /// The shared files an automatic certificate is kept in, named after the
 /// site's first name.
 pub fn auto_files(host: &str) -> [String; 2] {
@@ -680,9 +685,11 @@ impl Config {
             None => None,
         };
         let shared = shared.cloned().or(named);
+        let mut from_fleet = Vec::new();
         if let Some(shared) = &shared {
             for (key, value) in read_mapping(&shared.config)? {
                 let name = key.as_str().unwrap_or_default().to_string();
+                from_fleet.push(name.clone());
                 if LOCAL.contains(&name.as_str()) {
                     return Err(format!("{}: `{name}` belongs to each server, not to the fleet", shared.config));
                 }
@@ -697,6 +704,7 @@ impl Config {
         }
         let mut cfg: Config = serde_yaml::from_value(serde_yaml::Value::Mapping(doc)).map_err(|e| format!("parse {path}: {e}"))?;
         cfg.shared = shared;
+        cfg.keep_written_files(&from_fleet);
         cfg.resolve_files()?;
         cfg.add_dashboard();
         cfg.validate()?;
@@ -748,6 +756,26 @@ impl Config {
                 tls: Some(tls),
                 dashboard: Some(reach),
             });
+        }
+    }
+
+    /// The files the proxy writes and the fleet's settings name are kept at
+    /// fixed places: whoever may change the settings could otherwise have
+    /// every server write over its own users, sessions or certificates. A path
+    /// there only says that the file is kept; one in this server's own
+    /// settings is root's to choose.
+    fn keep_written_files(&mut self, from_fleet: &[String]) {
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let learned = self.waap.as_mut().map(|w| ("waap", "learning.state_file", &mut w.learning.state_file, FLEET_LEARNED));
+        let lists = self.verified_bots.as_mut().map(|v| ("verified_bots", "lists_file", &mut v.lists_file, FLEET_BOT_LISTS));
+        for (section, key, path, kept) in learned.into_iter().chain(lists).filter(|(section, ..)| from_fleet.iter().any(|s| s == section)) {
+            if let Some(path) = path.as_mut().filter(|path| *path != kept) {
+                // the settings are read again every few seconds: said once
+                if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+                    log::warn!("{section}.{key}: the fleet's settings do not choose where a server writes; kept in {kept}, not {path}");
+                }
+                *path = kept.into();
+            }
         }
     }
 
@@ -933,6 +961,34 @@ mod tests {
         assert!(Config::load_with(&local, Some(&over)).unwrap_err().contains("belongs to each server"));
         assert!(resolve_file("file:../etc/shadow", Some("/x")).is_err());
         assert!(resolve_file("file:a.key", None).is_err());
+    }
+
+    #[test]
+    fn the_fleets_settings_do_not_choose_where_a_server_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let site = "sites: [ { hosts: [a.test], upstreams: [\"127.0.0.1:1\"] } ]\n";
+        let waap = |path: &str| format!("waap: {{ model: m, learning: {{ state_file: {path} }} }}\n");
+        let bots = |path: &str| format!("verified_bots: {{ lists_file: {path} }}\n");
+        let load = |fleet: &str, own: &str| {
+            let shared = write("shared.yaml", &format!("{site}{fleet}"));
+            let cfg = Config::load(&write("waf.yaml", &format!("listeners: {{ http: [\"127.0.0.1:80\"] }}\nshared: {{ config: {shared}, files: /x }}\n{own}"))).unwrap();
+            (cfg.waap.and_then(|w| w.learning.state_file), cfg.verified_bots.and_then(|v| v.lists_file))
+        };
+        let kept = (Some(FLEET_LEARNED.to_string()), Some(FLEET_BOT_LISTS.to_string()));
+        for path in ["/var/lib/dazy/control/log.json", "/var/lib/dazy/shared/../control/snapshot.json", "log.json"] {
+            assert_eq!(load(&(waap(path) + &bots(path)), ""), kept, "{path}");
+        }
+        assert_eq!(load("waap: { model: m }\n", ""), (None, None), "nothing is kept unasked");
+        let own = "/srv/own.json".to_string();
+        assert_eq!(load("", &(waap(&own) + &bots(&own))), (Some(own.clone()), Some(own)), "a server's own settings still choose");
+
+        let starter: Config = serde_yaml::from_str(include_str!("../../dazy/files/waf.yaml")).unwrap();
+        assert_eq!((starter.waap.unwrap().learning.state_file, starter.verified_bots.unwrap().lists_file), kept);
     }
 
     #[test]
