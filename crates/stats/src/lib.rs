@@ -273,7 +273,7 @@ impl Kind {
 /// What the WAF did, as far as the charts go: whether it stopped the request, and how.
 fn action_kinds(action: &str) -> &'static [Kind] {
     match action {
-        "waf-blocked" | "waf-over-time" | "waf-too-large" | "waf-busy" => &[Kind::Mitigated, Kind::Waf],
+        "waf-blocked" | "waf-over-time" | "waf-too-large" | "waf-unreadable" | "waf-busy" => &[Kind::Mitigated, Kind::Waf],
         "blocked" | "rate-limited" => &[Kind::Mitigated, Kind::Rules],
         "shield-throttled" | "shield-dropped" => &[Kind::Mitigated, Kind::Shield],
         "challenge" => &[Kind::Mitigated, Kind::Challenged],

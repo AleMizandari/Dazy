@@ -7,6 +7,17 @@ template and NoSQL injection, header injection and more. Bodies are taken
 apart first: JSON, XML, GraphQL, forms, multipart, gzip, base64 and nested
 encodings.
 
+A body sent with `Content-Encoding` (gzip, deflate, Brotli or zstd, also one on
+top of the other) is unpacked as the origin would unpack it. One that cannot be
+read, because its encoding is not among these or it is damaged, is refused with
+a 415 in `prevent` mode and let through in `detect` mode: it could hold
+anything. For a program that has to send such bodies (Prometheus remote write
+uses `snappy`), add an exception for its path. In `waap.time`, a compressed
+body counts for four times its size, for what it unpacks to.
+
+Messages sent over a WebSocket are not inspected, only the request that opens
+it.
+
 The engine is a Rust port of [open-appsec](https://github.com/openappsec/openappsec)'s
 WAAP engine (Apache 2.0). It scores what it finds, and the score decides.
 

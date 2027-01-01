@@ -7,7 +7,8 @@ use crate::h2_capture::Admitted;
 use crate::tls::{Closer, Connection};
 use crate::site::BLOCK_LIST;
 use crate::uploads::{Refused, Upload, Uploads};
-use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Selection, Verdict as WaapVerdict, Waap};
+use crate::waap::{BeyondLimit, BodyStream, Exceeded, Mode as WaapMode, Read, Selection, Verdict as WaapVerdict, Waap};
+use waf_waap::content_encoding::{self, Encoding};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -548,48 +549,59 @@ impl WafProxy {
             }
             let req = session.req_header();
             let content_type = req.headers.get(http::header::CONTENT_TYPE).map(|v| v.as_bytes());
+            let encoding = Encoding::of(req.headers.get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.as_bytes()));
             if full && !end_of_stream && site.beyond_limit == BeyondLimit::Scan {
+                // what unpacking keeps in memory meanwhile counts as held
+                if let (Encoding::Packed(codings), Some(upload)) = (&encoding, &mut ctx.upload) {
+                    if let Err(refused) = upload.hold(content_encoding::memory(codings, &held)) {
+                        ctx.action = Some("upload-limit");
+                        // no strike: a few honest uploads at once can come to this
+                        let status = if refused == Refused::Everyone { 503 } else { 429 };
+                        return Error::e_explain(ErrorType::HTTPStatus(status), "too much memory held for unpacking request bodies");
+                    }
+                }
                 // Too large to hold back whole: read as a stream from here on,
                 // each piece forwarded once it has been read
-                let mut stream = waap.body_stream(&ctx.waf_site, req.uri.path(), content_type);
-                let (found, complete) = timed_inspection(ctx, waap, held.len(), |_, deadline| {
-                    let complete = stream.push(&held, deadline);
-                    (stream.worst(), complete)
+                let mut stream = waap.body_stream(&ctx.waf_site, req.uri.path(), content_type, &encoding, &held);
+                let (found, read) = timed_inspection(ctx, waap, Waap::weight(&encoding, held.len()), |_, deadline| {
+                    let read = stream.push(&held, deadline);
+                    (stream.worst(), read)
                 });
                 self.judge_stream(session, ctx, waap, found)?;
-                if !complete {
-                    self.out_of_time(ctx, waap)?;
+                if read != Read::All {
+                    self.not_read(ctx, waap, read)?;
                 } else {
                     ctx.waf_stream = Some(stream);
                 }
                 *body = Some(Bytes::from(held));
                 return Ok(());
             }
-            let (found, complete) = timed_inspection(ctx, waap, held.len(), |ctx, deadline| {
+            let (found, read) = timed_inspection(ctx, waap, Waap::weight(&encoding, held.len()), |ctx, deadline| {
                 let cookies = cookies(req);
                 let origin = waf_waap::engine::Origin { deadline: Some(deadline), ..waf_origin(req, ctx, &cookies) };
-                waap.inspect_body(&origin, content_type, &held)
+                waap.inspect_body(&origin, content_type, &encoding, &held, end_of_stream)
             });
             self.judge_body(session, ctx, waap, found)?;
-            if !complete {
-                self.out_of_time(ctx, waap)?;
+            if read != Read::All {
+                self.not_read(ctx, waap, read)?;
                 *body = Some(Bytes::from(held));
                 return Ok(());
             }
             *body = Some(Bytes::from(held));
         } else if let Some(mut stream) = ctx.waf_stream.take() {
             let chunk = body.as_ref().filter(|chunk| !chunk.is_empty());
-            let len = chunk.map_or(0, |chunk| chunk.len());
-            let (found, complete) = timed_inspection(ctx, waap, len, |_, deadline| {
-                let mut complete = chunk.is_none_or(|chunk| stream.push(chunk, deadline));
-                if end_of_stream && complete {
-                    complete = stream.finish(deadline);
+            let encoding = Encoding::of(session.req_header().headers.get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.as_bytes()));
+            let len = Waap::weight(&encoding, chunk.map_or(0, |chunk| chunk.len()));
+            let (found, read) = timed_inspection(ctx, waap, len, |_, deadline| {
+                let mut read = chunk.map_or(Read::All, |chunk| stream.push(chunk, deadline));
+                if end_of_stream && read == Read::All {
+                    read = stream.finish(deadline);
                 }
-                (stream.worst(), complete)
+                (stream.worst(), read)
             });
             self.judge_stream(session, ctx, waap, found)?;
-            if !complete {
-                return self.out_of_time(ctx, waap);
+            if read != Read::All {
+                return self.not_read(ctx, waap, read);
             }
             if !end_of_stream {
                 ctx.waf_stream = Some(stream);
@@ -836,11 +848,16 @@ impl WafProxy {
         self.judge_body(session, ctx, waap, new)
     }
 
-    /// The body's time for inspection ran out before it was read through:
-    /// refuse it, or let the rest through unread, as configured.
-    fn out_of_time(&self, ctx: &mut Ctx, waap: &Waap) -> Result<()> {
+    /// The body was not read through. In a compression that cannot be undone
+    /// here it may hold anything, and is refused; when the time for inspection
+    /// ran out, it is refused or the rest let through unread, as configured.
+    fn not_read(&self, ctx: &mut Ctx, waap: &Waap, read: Read) -> Result<()> {
         ctx.waf_stream = None;
-        if ctx.waf_prevent && waap.time.when_exceeded == Exceeded::Refuse {
+        if ctx.waf_prevent && read == Read::Unreadable {
+            ctx.action = Some("waf-unreadable");
+            return Error::e_explain(ErrorType::HTTPStatus(415), "request body in an encoding that cannot be inspected");
+        }
+        if ctx.waf_prevent && read == Read::OutOfTime && waap.time.when_exceeded == Exceeded::Refuse {
             ctx.action = Some("waf-over-time");
             return Error::e_explain(ErrorType::HTTPStatus(413), "request body takes too long to inspect");
         }
@@ -1250,13 +1267,13 @@ fn retry_seconds(after: Duration) -> String {
 /// Where a request comes from, for content inspection's learning.
 /// Runs one inspection of the body with what is left of the request's time,
 /// and counts what it took.
-fn timed_inspection<T>(ctx: &mut Ctx, waap: &Waap, bytes: usize, inspect: impl FnOnce(&Ctx, Instant) -> (T, bool)) -> (T, bool) {
+fn timed_inspection<T>(ctx: &mut Ctx, waap: &Waap, bytes: usize, inspect: impl FnOnce(&Ctx, Instant) -> (T, Read)) -> (T, Read) {
     let started = Instant::now();
     ctx.waf_bytes += bytes;
     let left = waap.time_allowed(ctx.waf_bytes).saturating_sub(ctx.waf_spent);
-    let (found, complete) = inspect(ctx, started + left);
+    let (found, read) = inspect(ctx, started + left);
     ctx.waf_spent += started.elapsed();
-    (found, complete && !left.is_zero())
+    (found, if read == Read::All && left.is_zero() { Read::OutOfTime } else { read })
 }
 
 fn waf_origin<'a>(req: &'a RequestHeader, ctx: &'a Ctx, cookies: &'a str) -> waf_waap::engine::Origin<'a> {
@@ -1305,6 +1322,7 @@ fn inspection(ctx: &Ctx) -> &'static str {
     match ctx.action {
         Some("waf-over-time") => return "over-time",
         Some("waf-too-large") => return "too-large",
+        Some("waf-unreadable") => return "unreadable",
         Some("waf-partly-read") => return "partly-read",
         _ => {}
     }
@@ -2123,7 +2141,7 @@ impl ProxyHttp for WafProxy {
 
     fn suppress_error_log(&self, _session: &Session, _ctx: &Ctx, error: &Error) -> bool {
         // Our own body-limit rejections; an attacker must not be able to flood the error log
-        matches!(error.etype(), ErrorType::HTTPStatus(413 | 403 | 408 | 429 | 503))
+        matches!(error.etype(), ErrorType::HTTPStatus(413 | 403 | 408 | 415 | 429 | 503))
     }
 
     async fn upstream_request_filter(

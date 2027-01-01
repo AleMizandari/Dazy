@@ -26,8 +26,8 @@
   const all = $derived((["custom", "rate_limits", "bots", "cache"] as List[]).flatMap((l) => rulesOf(site, l)));
   const described = $derived(Object.fromEntries(all.map((rule) => [rule.id, rule.description ?? rule.id])));
   const actionOf = $derived(Object.fromEntries(all.map((rule) => [rule.id, rule.action])));
-  const SHORT = ["busy", "busy-refused", "over-time", "too-large", "partly-read"];
-  const NOT_FULLY: Record<string, string> = { busy: "Busy, skipped", "busy-refused": "Busy, refused", "over-time": "Over the time limit", "too-large": "Body too large", "partly-read": "Body partly read" };
+  const SHORT = ["busy", "busy-refused", "over-time", "too-large", "unreadable", "partly-read"];
+  const NOT_FULLY: Record<string, string> = { busy: "Busy, skipped", "busy-refused": "Busy, refused", "over-time": "Over the time limit", "too-large": "Body too large", unreadable: "Body in an unreadable encoding", "partly-read": "Body partly read" };
   const inspected = $derived(top(r, "inspection").find((c) => c.value === "inspected")?.count ?? 0);
   const shortOf = $derived(top(r, "inspection").filter((c) => SHORT.includes(c.value)));
   const blockingRules = $derived(top(r, "rule").filter((c) => ["block", "rate_limit"].includes(actionOf[c.value] ?? "")).length);
