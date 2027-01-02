@@ -26,8 +26,13 @@
 //!   stored procedures called by name, server variables printed, quotes built
 //!   from character codes, grants and new users, and always-true comparisons
 //!   followed by a comment; LDAP filters that match every entry.
+//! - What the test sets of other firewalls showed to be missed: commands for the
+//!   mail server behind a form, a machine's administrative Windows shares,
+//!   MongoDB's shell, scripts that time a query by keeping it busy, and
+//!   functions called the long way round (`alert?.(1)`).
 
 use crate::regex::Single;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Lookups resolved before giving up: a real payload needs a handful.
@@ -95,6 +100,32 @@ pub fn unwrap_mysql_comments(value: &[u8]) -> Option<Vec<u8>> {
     Some(COMMENT.sub(value, b" "))
 }
 
+/// The longest run of white space the expressions below are shown.
+const MAX_SPACES: usize = 32;
+
+/// `value` with long runs of white space cut short. Where an expression may
+/// skip white space in two places next to each other, or start at any of it, a
+/// run of n takes it n * n steps: 64 KB of spaces held a worker for a second,
+/// and a single expression cannot be stopped when the time for a request is up.
+/// What an attack says does not depend on how many spaces it says it with.
+fn short_spaces(value: &[u8]) -> Cow<'_, [u8]> {
+    let space = |c: &u8| matches!(c, b' ' | b'\t'..=b'\r');
+    let Some(first) = value.chunk_by(|a, b| space(a) && space(b)).position(|run| run.len() > MAX_SPACES) else {
+        return Cow::Borrowed(value);
+    };
+    let mut out = Vec::with_capacity(value.len());
+    for (at, run) in value.chunk_by(|a, b| space(a) && space(b)).enumerate() {
+        if at < first || run.len() <= MAX_SPACES {
+            out.extend_from_slice(run);
+        } else {
+            // both ends are kept, as a line break at either can be what matters
+            out.extend_from_slice(&run[..MAX_SPACES / 2]);
+            out.extend_from_slice(&run[run.len() - MAX_SPACES / 2..]);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// The SQL construct in `value`, if it holds one of those ordinary text does not.
 pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
     // Cheap test first: every construct holds one of these characters
@@ -118,6 +149,7 @@ pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
         .map(|(name, pattern)| (name, Single::new(pattern).expect("built-in expression compiles")))
         .collect()
     });
+    let value = &*short_spaces(value);
     CONSTRUCTS.iter().find(|(_, re)| re.has_match(value)).map(|(name, _)| *name)
 }
 
@@ -183,7 +215,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
         calls_for: Vec<u64>,
     }
     static TABLE: LazyLock<Table> = LazyLock::new(|| {
-        let table: [(Construct, &[&str], &str); 35] = [
+        let table: [(Construct, &[&str], &str); 56] = [
             // -- addresses a server must not be made to fetch
             // the metadata services of the clouds, however the address is written around them
             (("ssrf_cloud_metadata", SSRF, 9.0), &["169.254.", "100.100.100.200", "metadata.google", "fd00:ec2", "a9fe:a9fe", "/meta-data", "/computemetadata", "kubernetes.default", "metadata.packet"], r"(?i)\b169\.254\.169\.254\b|\b169\.254\.170\.2\b|\b100\.100\.100\.200\b|\bmetadata\.google\.internal\b|\bfd00:ec2::254\b|::ffff:a9fe:a9fe|/latest/meta-data\b|/computeMetadata/v1\b|\bkubernetes\.default\.svc\b|\bmetadata\.packet\.net\b"),
@@ -256,6 +288,40 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
             (("ldap_filter", LDAP, 6.0), &[")(", "(&", "(|"], r"\*\)\(\s*[\w|&!]|\)\(\s*[|&!]\s*\(|\)\(\s*&?\s*\(?\w+=\*\)|^\s*\(\s*[&|]\s*\(\s*[\w-]+\s*[~<>]?=[^)]*\)\s*\("),
             // an LDAP filter that matches every entry
             (("ldap_true_filter", LDAP, 6.0), &[")(", "=*"], r"(?i)\)\s*\(\s*[&|]\s*\)|\(\s*(?:objectclass|cn|uid|mail|samaccountname|userpassword|sn|givenname|member)\s*=\s*\*\s*\)"),
+            // -- seen missed in GoTestWAF, OWASP CRS's tests and SecLists
+            // the shell of MongoDB called by name, and JavaScript that keeps a query busy to time it
+            (("nosql_script", "NoSQL Injection", 5.0), &["db."], r"(?:^|[;'\x22}/\s])db\.[\w$]{1,60}\.(?:insert|insertOne|insertMany|remove|drop|deleteOne|deleteMany|update|updateOne|updateMany|find|findOne|aggregate|mapReduce|save)\s*\(\s*[{\[)]"),
+            (("script_delay_loop", RCE, 7.0), &["while"], r"(?is)\bdo\s*\{[^}]{0,120}\bnew\s+date\b[^}]{0,60}\}\s*while\s*\(|^\s*while\s*\(\s*(?:true|1|!null|new\s+date(?:\(\))?|\+?infinity)\s*\)\s*(?:;|\{\s*\})?\s*$"),
+            // a line break, then a command for the mail server behind a contact form. Only
+            // near the start: somebody may paste a mail server's log into a long message.
+            (("mail_command", "Mail Injection", 7.0), &["rcpt", "mail from", "ehlo", "helo", "quit", "auth ", "capability", "fetch", "search", "top "], r"^[^\r\n]{0,80}[\r\n]+\s*(?:(?i:rcpt\s+to\s*:|mail\s+from\s*:\s*<?\S+@|(?:ehlo|helo)\s+[\w-]+(?:\.[\w-]+)+\s*(?:[\r\n]|$))|AUTH\s+(?:PLAIN|LOGIN|CRAM-MD5|\w+\s+[A-Za-z0-9+/]{12,}={0,2}\s*$)|TOP\s+\d+\s+\d+\s*$|[A-Z]\d{1,5}\s+(?:CAPABILITY|FETCH|LOGIN|EXAMINE|SEARCH|LOGOUT)\b)|^/?[\r\n]+\s*(?i:quit)\s*$"),
+            // the administrative shares of a Windows machine; an ordinary share is somebody's document
+            (("windows_admin_share", FILES, 7.0), &["$\\", "$/", "admin$", "ipc$", "ntuser.dat"], r"(?i)^\s*(?:\\\\|//)[^\\/\s]{1,100}[\\/](?:[a-z]|admin|ipc)\$(?:[\\/]|\s*$)|[\\/]ntuser\.dat\s*$"),
+            (("os_command_chain", RCE, 8.0), &["getent", "set /a", "regedit", "reg query", "reg add", "reg save", "iwmi", "invoke-"], r"(?i)^[^\r\n;|&]{0,80}(?:;|\|\|?|&&?|\n|`|\$\()\s*(?:getent\s+(?:hosts|passwd|group|shadow)\b|set\s+/a\s+\S|regedit(?:\.exe)?\s+/[a-z]\b|reg(?:\.exe)?\s+(?:query|add|save)\s+\S|iwmi\s+-|invoke-(?:expression|webrequest|restmethod|wmimethod|command)\b)"),
+            (("windows_batch_loop", RCE, 6.0), &["for /"], r"(?i)\bfor\s+/[dflr]\b.{0,120}%{1,2}[a-z]\s+in\s*\(.{0,200}\)\s*do\b"),
+            (("fork_bomb", RCE, 8.0), &["(){", "() {"], r":\s*\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}"),
+            // Perl code inside a string, and Node's own module loader
+            (("perl_interpolation", RCE, 8.0), &["@{"], r"(?i)@\{\s*\[\s*(?:system|exec|qx|open|eval|keys\s+%env|&\s*core::)"),
+            (("node_internals", RCE, 8.0), &["require.main", "_load(", "$$nd_func$$"], r"(?i)\brequire\.main\.constructor\b|\bconstructor\._load\s*\(|_\$\$nd_func\$\$_"),
+            // a dialog or `eval` called the long way round, to get past a filter on `alert(`
+            (("script_indirect_call", "Cross Site Scripting", 7.0), &["alert", "prompt", "confirm", "eval"], r"(?i)\b(?:alert|prompt|confirm|eval)\s*(?:\?\.\s*\(|\.\s*(?:call|apply)\s*\()|\beval\s*\(\s*atob\s*\("),
+            // `<` and `>` as the characters that become them in another character set
+            (("script_disguised_tag", "Cross Site Scripting", 7.0), &["%u00ab", "%u00bc", "«", "¼"], r"(?is)(?:%u00ab|%u00bc|«|¼)\s*script\b.{1,300}?(?:%u00ab|%u00bc|«|¼)\s*/\s*script\b"),
+            (("xml_include", "XML External Entity", 7.0), &["xinclude", "xi:include"], r"(?i)<\s*xi:include\b|xmlns:\w+\s*=\s*['\x22]https?://www\.w3\.org/2001/xinclude['\x22]"),
+            // more ways to write an address that only a server follows
+            (("ssrf_scheme", SSRF, 7.0), &["url:", "jar:file"], r"(?i)^\s*(?:url:(?:file|https?|ftp|jar)|jar:file):"),
+            (("ssrf_internal_address", SSRF, 5.0), &["://[f"], r"(?i)^\s*https?://\[(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):[0-9a-f:.]*(?:%[\w.-]+)?\](?::\d+)?(?:[/?#]\S*)?\s*$"),
+            (("ldap_password_match", LDAP, 7.0), &["userpassword:"], r"(?i)\buserpassword:\d+(?:\.\d+)+:="),
+            (("system_path", FILES, 7.0), &["proc/"], r"(?i)^\s*/proc/(?:interrupts|loadavg|modules|partitions|filesystems|kallsyms|iomem|ioports|stat|swaps|uptime|devices)\s*$"),
+            // a line break that only appears once the characters are cut down to one byte
+            (("encoded_header", "HTTP Response Splitting", 8.0), &["嘍", "嘊"], r"(?i)(?:嘍|嘊)\s*(?:set-cookie|location|content-type|refresh)\s*:"),
+            // -- more SQL
+            // Oracle's packages that reach other machines, and a delay whatever its argument
+            (("sql_server_access", SQL, 8.0), &["utl_", "httpuritype", "pg_sleep", "dbms_ldap"], r"(?i)\b(?:utl_http|utl_inaddr|utl_smtp|utl_tcp|dbms_ldap)\s*\.\s*\w|\bhttpuritype\s*\(|\bpg_sleep(?:_for|_until)?\s*\(\s*[\w'\[]"),
+            // a thing compared with itself, where a query chooses what to answer
+            (("sql_tautology", SQL, 6.0), &["when", "if(", "if (", "make_set", "elt(", "between"], r"(?i)\bcase\s+when\s*\(?\s*([\w\[\]]{1,24})\s*=\s*\1[\s)]|\b(?:iif|if|make_set|elt)\s*\(\s*([\w\[\]]{1,24})\s*=\s*\2\s*[,)]|^\s*['\x22)]*\s*or\s+\d+\s+between\s+\d+\s+and\s+\d+\s*(?:--.*|#.*)?$"),
+            (("sql_quote_disguised", SQL, 6.0), &["’", "‘"], r"(?i)(?:’|‘)\s*(?:or|and)\s*(?:’|‘)?\w{1,20}(?:’|‘)?\s*="),
+            (("sql_variable_assignment", SQL, 7.0), &["set @"], r"(?i);\s*set\s+@\w{1,40}\s*=\s*(?:b'[01]|0x[0-9a-f]|concat\b|\(?\s*select\b)"),
         ];
         let mut literals: Vec<&str> = Vec::new();
         let mut calls_for: Vec<u64> = Vec::new();
@@ -286,6 +352,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
     if wanted == 0 {
         return None;
     }
+    let value = &*short_spaces(value);
     TABLE.constructs.iter().enumerate().find(|(index, (_, re))| wanted & 1 << index != 0 && re.has_match(value)).map(|(_, (construct, _))| *construct)
 }
 
@@ -346,13 +413,17 @@ pub fn serialized_stream(bytes: &[u8]) -> bool {
         || matches!(bytes, [0x80, 2..=5, .., b'.']) && bytes.len() >= 8
 }
 
+/// How much of an address in a path is looked at. A path made of thousands of
+/// them would otherwise be read to its end once for each.
+const ADDRESS_LENGTH: usize = 1024;
+
 /// The places in a path where an address begins: `/fetch/http://10.0.0.1/`.
 /// What `construct` looks for at the start of a value begins there.
 pub fn addresses_in_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let scheme = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-');
     path.windows(3).enumerate().filter(|(_, w)| w == b"://").filter_map(move |(at, _)| {
         let start = at - path[..at].iter().rev().take_while(|c| scheme(c)).count();
-        (start < at && start > 0).then(|| &path[start..])
+        (start < at && start > 0).then(|| &path[start..path.len().min(start + ADDRESS_LENGTH)])
     })
 }
 
@@ -362,7 +433,7 @@ pub fn addresses_in_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub fn header_injection(value: &[u8]) -> bool {
     static HEADER: LazyLock<Single> =
         LazyLock::new(|| Single::new(r"(?i)[\r\n]\s*(?:set-cookie|location|content-(?:type|length|disposition)|refresh|x-[\w-]{1,40})\s*:").expect("built-in expression compiles"));
-    value.iter().any(|c| matches!(c, b'\r' | b'\n')) && HEADER.has_match(value)
+    value.iter().any(|c| matches!(c, b'\r' | b'\n')) && HEADER.has_match(&short_spaces(value))
 }
 
 /// What a name says when the name is the attack: of a parameter, a form
@@ -1011,6 +1082,108 @@ mod tests {
     }
 
     #[test]
+    fn attacks_other_test_sets_showed_us() {
+        let name = |value: &str| construct_or_command(value.as_bytes()).map(|(name, _, _)| name);
+        for (value, expected) in [
+            ("db.injection.insert({success:1});", "nosql_script"),
+            ("0;var date=new Date(); do{curDate = new Date();}while(curDate-date<10000)", "script_delay_loop"),
+            ("while(new Date);", "script_delay_loop"),
+            ("\nRCPT TO: test@evil.com\n", "mail_command"),
+            ("\r\nQUIT\r\n", "mail_command"),
+            ("\r\nV100 CAPABILITY\r\nV101 FETCH 4791", "mail_command"),
+            ("a@b.example\r\nEHLO test.com", "mail_command"),
+            (r"\\::1\c$\users\default\ntuser.dat", "windows_admin_share"),
+            (r"\\10.0.0.5\ADMIN$", "windows_admin_share"),
+            ("| set /a 3482*7301", "os_command_chain"),
+            ("|getent hosts somehost.example.&", "os_command_chain"),
+            (r"; regedit /E c:\ads\file.txt HKEY_CURRENT_USER", "os_command_chain"),
+            ("FOR /D %a IN (dirs) DO abc", "windows_batch_loop"),
+            (":(){ :|:& };:", "fork_bomb"),
+            ("@{[system 'whoami']}", "perl_interpolation"),
+            ("#{require.main.constructor._load(foo)}", "node_internals"),
+            ("alert.call(%20, \"XSS\");", "script_indirect_call"),
+            ("alert?.(document?.cookie)", "script_indirect_call"),
+            ("eval(atob(\"YWxlcnQoKQ==\"))", "script_indirect_call"),
+            ("%u00abscript%u00bballert(1)%u00ab/script%u00bb", "script_disguised_tag"),
+            ("<a xmlns:xi=\"http://www.w3.org/2001/XInclude\"><xi:include href=\"http://x.example/\"/></a>", "xml_include"),
+            ("url:file://foo.bar", "ssrf_scheme"),
+            ("http://[fe80::1%zone1]", "ssrf_internal_address"),
+            ("userPassword:2.5.13.18:=123", "ldap_password_match"),
+            ("/proc/interrupts", "system_path"),
+            ("/嘍Set-cookie:crlf=injection", "encoded_header"),
+            ("'||UTL_HTTP.REQUEST", "sql_server_access"),
+            ("pg_sleep(__TIME__)--", "sql_server_access"),
+            ("(CASE WHEN 51=51 THEN 51 ELSE NULL END)", "sql_tautology"),
+            (" or 2 between 1 and 3", "sql_tautology"),
+            ("1’ OR ’1’=’x’#", "sql_quote_disguised"),
+            ("mod(1,1);SET @a=b'0111001101", "sql_variable_assignment"),
+        ] {
+            assert_eq!(name(value), Some(expected), "{value}");
+        }
+        for ordinary in [
+            "please update the db. insert the new rows first",
+            "my db.find is slow",
+            "do { work } while (waiting)",
+            "I want to\nquit",
+            "Paper sizes:\nA4 list of printers\nA5 search results",
+            "Problems:\nauth login is broken\ntop 10 fixes",
+            "Hi,\nhelo is how he spells hello",
+            "Dear team,\nsearch for the invoice and fetch it",
+            r"\\fileserver\documents\report.docx",
+            "it costs 5$/month or 50$/year",
+            "set /a is how batch files do sums",
+            "waiting for /dev/sda",
+            "the alert calls a function; please confirm. Apply by Friday",
+            "confirm.\nCall me back",
+            "«Script» is a French word for scénario",
+            "https://[2001:db8::1]/",
+            "my userpassword: 12345",
+            "pg_sleep() is a function of PostgreSQL",
+            "3 or 4 between 5 and 6 pm",
+            "the case when a customer = a company",
+            "the boys’ or girls’ team",
+            "reset; set @ 5 o'clock",
+            "follow @{name} or @{[tag]}",
+            "java.lang.NullPointerException at com.example.Main",
+        ] {
+            assert_eq!(name(ordinary), None, "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn padding_does_not_make_the_expressions_slow() {
+        let started = std::time::Instant::now();
+        for word in ["case when", "\nquit", "bash", "log", "${", "*)(", "pg_sleep", "or 1 between", "\nset-cookie"] {
+            for pad in [" ", "\n", "\t ", "\r\n"] {
+                let pad = pad.repeat((512 << 10) / pad.len());
+                for value in [format!("{word}{pad}"), format!("{pad}{word}!"), format!("{word}{pad}!{word}")] {
+                    construct(value.as_bytes());
+                    sql_construct(value.as_bytes());
+                    header_injection(value.as_bytes());
+                }
+            }
+        }
+        // well under a second; without `short_spaces` it is many minutes
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn padding_does_not_hide_an_attack() {
+        let pad = " ".repeat(5000);
+        for (value, expected) in [
+            (format!("x;{pad}whoami"), "os_command_chain"),
+            (format!("{pad}http://169.254.169.254/latest/meta-data/"), "ssrf_cloud_metadata"),
+            (format!("a@b.example\r\n{pad}RCPT TO: x@y.example"), "mail_command"),
+            (format!("CASE{pad}WHEN{pad}({pad}5=5) THEN 1"), "sql_tautology"),
+        ] {
+            assert_eq!(construct(value.as_bytes()).map(|c| c.0), Some(expected), "{}", value.trim());
+        }
+        assert_eq!(sql_construct(format!("1 AND SLEEP{pad}({pad}5)").as_bytes()), Some("sql_time_delay"));
+        assert!(header_injection(format!("x\r\n{pad}Set-Cookie: a=b").as_bytes()));
+        assert_eq!(short_spaces(b"one two  three\n\nfour").as_ref(), b"one two  three\n\nfour");
+    }
+
+    #[test]
     fn names_that_are_attacks() {
         let name = |text: &str| name_construct(text).map(|(name, _, score)| (name, score));
         assert_eq!(name("__proto__.isAdmin"), Some(("prototype_key", 8.0)));
@@ -1045,5 +1218,7 @@ mod tests {
         let found: Vec<&[u8]> = addresses_in_path(b"/proxy/http://10.0.0.1/a/ftp://x").collect();
         assert_eq!(found, [&b"http://10.0.0.1/a/ftp://x"[..], b"ftp://x"]);
         assert_eq!(addresses_in_path(b"/plain/path").count(), 0);
+        let many = b"/x".iter().chain(b"zlib://".iter().cycle().take(1 << 20)).copied().collect::<Vec<u8>>();
+        assert!(addresses_in_path(&many).all(|address| address.len() <= ADDRESS_LENGTH));
     }
 }
