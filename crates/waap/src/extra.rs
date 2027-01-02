@@ -32,6 +32,7 @@
 //!   functions called the long way round (`alert?.(1)`).
 
 use crate::regex::Single;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Lookups resolved before giving up: a real payload needs a handful.
@@ -99,6 +100,32 @@ pub fn unwrap_mysql_comments(value: &[u8]) -> Option<Vec<u8>> {
     Some(COMMENT.sub(value, b" "))
 }
 
+/// The longest run of white space the expressions below are shown.
+const MAX_SPACES: usize = 32;
+
+/// `value` with long runs of white space cut short. Where an expression may
+/// skip white space in two places next to each other, or start at any of it, a
+/// run of n takes it n * n steps: 64 KB of spaces held a worker for a second,
+/// and a single expression cannot be stopped when the time for a request is up.
+/// What an attack says does not depend on how many spaces it says it with.
+fn short_spaces(value: &[u8]) -> Cow<'_, [u8]> {
+    let space = |c: &u8| matches!(c, b' ' | b'\t'..=b'\r');
+    let Some(first) = value.chunk_by(|a, b| space(a) && space(b)).position(|run| run.len() > MAX_SPACES) else {
+        return Cow::Borrowed(value);
+    };
+    let mut out = Vec::with_capacity(value.len());
+    for (at, run) in value.chunk_by(|a, b| space(a) && space(b)).enumerate() {
+        if at < first || run.len() <= MAX_SPACES {
+            out.extend_from_slice(run);
+        } else {
+            // both ends are kept, as a line break at either can be what matters
+            out.extend_from_slice(&run[..MAX_SPACES / 2]);
+            out.extend_from_slice(&run[run.len() - MAX_SPACES / 2..]);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// The SQL construct in `value`, if it holds one of those ordinary text does not.
 pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
     // Cheap test first: every construct holds one of these characters
@@ -122,6 +149,7 @@ pub fn sql_construct(value: &[u8]) -> Option<&'static str> {
         .map(|(name, pattern)| (name, Single::new(pattern).expect("built-in expression compiles")))
         .collect()
     });
+    let value = &*short_spaces(value);
     CONSTRUCTS.iter().find(|(_, re)| re.has_match(value)).map(|(name, _)| *name)
 }
 
@@ -324,6 +352,7 @@ pub fn construct(value: &[u8]) -> Option<Construct> {
     if wanted == 0 {
         return None;
     }
+    let value = &*short_spaces(value);
     TABLE.constructs.iter().enumerate().find(|(index, (_, re))| wanted & 1 << index != 0 && re.has_match(value)).map(|(_, (construct, _))| *construct)
 }
 
@@ -384,13 +413,17 @@ pub fn serialized_stream(bytes: &[u8]) -> bool {
         || matches!(bytes, [0x80, 2..=5, .., b'.']) && bytes.len() >= 8
 }
 
+/// How much of an address in a path is looked at. A path made of thousands of
+/// them would otherwise be read to its end once for each.
+const ADDRESS_LENGTH: usize = 1024;
+
 /// The places in a path where an address begins: `/fetch/http://10.0.0.1/`.
 /// What `construct` looks for at the start of a value begins there.
 pub fn addresses_in_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let scheme = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-');
     path.windows(3).enumerate().filter(|(_, w)| w == b"://").filter_map(move |(at, _)| {
         let start = at - path[..at].iter().rev().take_while(|c| scheme(c)).count();
-        (start < at && start > 0).then(|| &path[start..])
+        (start < at && start > 0).then(|| &path[start..path.len().min(start + ADDRESS_LENGTH)])
     })
 }
 
@@ -400,7 +433,7 @@ pub fn addresses_in_path(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub fn header_injection(value: &[u8]) -> bool {
     static HEADER: LazyLock<Single> =
         LazyLock::new(|| Single::new(r"(?i)[\r\n]\s*(?:set-cookie|location|content-(?:type|length|disposition)|refresh|x-[\w-]{1,40})\s*:").expect("built-in expression compiles"));
-    value.iter().any(|c| matches!(c, b'\r' | b'\n')) && HEADER.has_match(value)
+    value.iter().any(|c| matches!(c, b'\r' | b'\n')) && HEADER.has_match(&short_spaces(value))
 }
 
 /// What a name says when the name is the attack: of a parameter, a form
@@ -1118,6 +1151,39 @@ mod tests {
     }
 
     #[test]
+    fn padding_does_not_make_the_expressions_slow() {
+        let started = std::time::Instant::now();
+        for word in ["case when", "\nquit", "bash", "log", "${", "*)(", "pg_sleep", "or 1 between", "\nset-cookie"] {
+            for pad in [" ", "\n", "\t ", "\r\n"] {
+                let pad = pad.repeat((512 << 10) / pad.len());
+                for value in [format!("{word}{pad}"), format!("{pad}{word}!"), format!("{word}{pad}!{word}")] {
+                    construct(value.as_bytes());
+                    sql_construct(value.as_bytes());
+                    header_injection(value.as_bytes());
+                }
+            }
+        }
+        // well under a second; without `short_spaces` it is many minutes
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn padding_does_not_hide_an_attack() {
+        let pad = " ".repeat(5000);
+        for (value, expected) in [
+            (format!("x;{pad}whoami"), "os_command_chain"),
+            (format!("{pad}http://169.254.169.254/latest/meta-data/"), "ssrf_cloud_metadata"),
+            (format!("a@b.example\r\n{pad}RCPT TO: x@y.example"), "mail_command"),
+            (format!("CASE{pad}WHEN{pad}({pad}5=5) THEN 1"), "sql_tautology"),
+        ] {
+            assert_eq!(construct(value.as_bytes()).map(|c| c.0), Some(expected), "{}", value.trim());
+        }
+        assert_eq!(sql_construct(format!("1 AND SLEEP{pad}({pad}5)").as_bytes()), Some("sql_time_delay"));
+        assert!(header_injection(format!("x\r\n{pad}Set-Cookie: a=b").as_bytes()));
+        assert_eq!(short_spaces(b"one two  three\n\nfour").as_ref(), b"one two  three\n\nfour");
+    }
+
+    #[test]
     fn names_that_are_attacks() {
         let name = |text: &str| name_construct(text).map(|(name, _, score)| (name, score));
         assert_eq!(name("__proto__.isAdmin"), Some(("prototype_key", 8.0)));
@@ -1152,5 +1218,7 @@ mod tests {
         let found: Vec<&[u8]> = addresses_in_path(b"/proxy/http://10.0.0.1/a/ftp://x").collect();
         assert_eq!(found, [&b"http://10.0.0.1/a/ftp://x"[..], b"ftp://x"]);
         assert_eq!(addresses_in_path(b"/plain/path").count(), 0);
+        let many = b"/x".iter().chain(b"zlib://".iter().cycle().take(1 << 20)).copied().collect::<Vec<u8>>();
+        assert!(addresses_in_path(&many).all(|address| address.len() <= ADDRESS_LENGTH));
     }
 }
